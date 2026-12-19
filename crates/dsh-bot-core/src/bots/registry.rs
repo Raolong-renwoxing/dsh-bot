@@ -1,0 +1,527 @@
+use anyhow::Result;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+use crate::bots::types::{
+    BotActor, BotAvatar, BotModelSelection, BotProfile, BotToolGroups, ChatBinding,
+    PermissionPresetId, DEFAULT_MAIN_SOUL,
+};
+use crate::fs_util::{atomic_write_json, atomic_write_text, sanitize_slug};
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct BotPermissionError(pub String);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialToolGroups {
+    pub control: Option<bool>,
+    pub memory: Option<bool>,
+    pub schedule: Option<bool>,
+    pub collab: Option<bool>,
+    pub files: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertBotInput {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub role: Option<String>,
+    pub description: Option<String>,
+    pub avatar: Option<BotAvatar>,
+    pub is_main: Option<bool>,
+    pub default_model: Option<BotModelSelection>,
+    pub default_cwd: Option<String>,
+    pub permission_preset: Option<PermissionPresetId>,
+    pub tool_groups: Option<PartialToolGroups>,
+    pub memory_consolidation_enabled: Option<bool>,
+    pub consolidation_cron: Option<String>,
+    pub soul: Option<String>,
+}
+
+const AVATAR_PALETTE: &[(&str, &str)] = &[
+    ("🤖", "#3b82f6"),
+    ("🧠", "#8b5cf6"),
+    ("🛠️", "#10b981"),
+    ("🔍", "#f59e0b"),
+    ("📝", "#ec4899"),
+    ("⚡", "#06b6d4"),
+];
+
+/// Persistent DS-Bot style registry compatible with existing `$DSH_HOME/dsh-bot/` layout.
+pub struct BotRegistry {
+    bots_file: PathBuf,
+    bindings_file: PathBuf,
+    bots_dir: PathBuf,
+    bots: HashMap<String, BotProfile>,
+    bindings: HashMap<String, ChatBinding>,
+}
+
+impl BotRegistry {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            bots_file: data_dir.join("bots.json"),
+            bindings_file: data_dir.join("chat-bindings.json"),
+            bots_dir: data_dir.join("memory").join("bots"),
+            bots: HashMap::new(),
+            bindings: HashMap::new(),
+        }
+    }
+
+    pub fn load(&mut self) -> Result<()> {
+        if self.bots_file.exists() {
+            if let Ok(raw) = fs::read_to_string(&self.bots_file) {
+                if let Ok(list) = serde_json::from_str::<Vec<BotProfile>>(&raw) {
+                    self.bots.clear();
+                    for bot in list {
+                        if !bot.id.is_empty() {
+                            self.bots.insert(bot.id.clone(), bot);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.bindings_file.exists() {
+            if let Ok(raw) = fs::read_to_string(&self.bindings_file) {
+                if let Ok(list) = serde_json::from_str::<Vec<ChatBinding>>(&raw) {
+                    self.bindings.clear();
+                    for b in list {
+                        if !b.chat_key.is_empty() {
+                            self.bindings.insert(b.chat_key.clone(), b);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.bots.is_empty() {
+            let now = Utc::now().to_rfc3339();
+            let main = BotProfile {
+                id: "main".to_string(),
+                name: "主助理".to_string(),
+                role: "Main Bot · 团队调度".to_string(),
+                description: "默认企微总入口，负责自然语言控制 DSH、管理记忆、定时任务与调度其他专家 Bot。".to_string(),
+                avatar: BotAvatar::default(),
+                is_main: true,
+                default_model: None,
+                default_cwd: None,
+                permission_preset: PermissionPresetId::WorkspaceWrite,
+                tool_groups: BotToolGroups::default(),
+                memory_consolidation_enabled: false,
+                consolidation_cron: None,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            self.bots.insert(main.id.clone(), main);
+            self.save_bots()?;
+            self.write_soul("main", DEFAULT_MAIN_SOUL)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn soul_path(&self, bot_id: &str) -> PathBuf {
+        self.bots_dir.join(sanitize_slug(bot_id, "bot")).join("SOUL.md")
+    }
+
+    pub fn list_bots(&self) -> Vec<BotProfile> {
+        let mut list: Vec<BotProfile> = self.bots.values().cloned().collect();
+        list.sort_by(|a, b| match (a.is_main, b.is_main) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.created_at.cmp(&b.created_at),
+        });
+        list
+    }
+
+    pub fn get_bot(&self, bot_id: Option<&str>) -> Option<BotProfile> {
+        match bot_id {
+            Some(id) if !id.is_empty() => self.bots.get(id).cloned(),
+            _ => Some(self.get_main_bot()),
+        }
+    }
+
+    pub fn get_main_bot(&self) -> BotProfile {
+        self.bots
+            .values()
+            .find(|b| b.is_main)
+            .cloned()
+            .or_else(|| self.bots.values().next().cloned())
+            .expect("BotRegistry must contain at least one bot")
+    }
+
+    pub fn find_bot_by_query(&self, query: &str) -> Option<BotProfile> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let bots = self.list_bots();
+        bots.iter()
+            .find(|b| b.id.to_lowercase() == q || b.name.to_lowercase() == q)
+            .or_else(|| {
+                bots.iter()
+                    .find(|b| b.name.to_lowercase().contains(&q) || b.role.to_lowercase().contains(&q))
+            })
+            .cloned()
+    }
+
+    pub fn create_bot(&mut self, input: UpsertBotInput, actor: &BotActor) -> Result<BotProfile> {
+        if let BotActor::Bot { is_main: false, .. } = actor {
+            return Err(BotPermissionError("只有 Main Bot 或人类管理员可以创建新的 Bot".into()).into());
+        }
+        if matches!(actor, BotActor::Bot { .. }) && input.is_main == Some(true) {
+            return Err(BotPermissionError("Bot 无权授予 isMain 主控权限，仅人类可在设置页修改".into()).into());
+        }
+        if matches!(actor, BotActor::Bot { .. })
+            && input.permission_preset == Some(PermissionPresetId::DangerFullAccess)
+        {
+            return Err(
+                BotPermissionError("Bot 创建子 Bot 时不允许直接赋予 danger-full-access 权限".into()).into(),
+            );
+        }
+
+        let name = input.name.clone().unwrap_or_default().trim().to_string();
+        let seed = input
+            .id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&name);
+        let base_id = sanitize_slug(seed, "bot");
+        let mut id = base_id.clone();
+        let mut suffix = 2usize;
+        while self.bots.contains_key(&id) {
+            id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let (emoji, color) = AVATAR_PALETTE[self.bots.len() % AVATAR_PALETTE.len()];
+        let avatar = input.avatar.unwrap_or_else(|| BotAvatar {
+            emoji: emoji.to_string(),
+            color: color.to_string(),
+        });
+
+        let mut tool_groups = BotToolGroups::default();
+        if let Some(tg) = input.tool_groups {
+            if let Some(v) = tg.control { tool_groups.control = v; }
+            if let Some(v) = tg.memory { tool_groups.memory = v; }
+            if let Some(v) = tg.schedule { tool_groups.schedule = v; }
+            if let Some(v) = tg.collab { tool_groups.collab = v; }
+            if let Some(v) = tg.files { tool_groups.files = v; }
+        }
+
+        let bot = BotProfile {
+            id: id.clone(),
+            name: if name.is_empty() { id.clone() } else { name },
+            role: input
+                .role
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "专业助理".to_string()),
+            description: input.description.unwrap_or_default().trim().to_string(),
+            avatar,
+            is_main: matches!(actor, BotActor::Human) && input.is_main.unwrap_or(false),
+            default_model: input.default_model,
+            default_cwd: input.default_cwd.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            permission_preset: input.permission_preset.unwrap_or(PermissionPresetId::WorkspaceWrite),
+            tool_groups,
+            memory_consolidation_enabled: input.memory_consolidation_enabled.unwrap_or(false),
+            consolidation_cron: input.consolidation_cron,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        self.bots.insert(bot.id.clone(), bot.clone());
+        self.save_bots()?;
+
+        let soul = input.soul.unwrap_or_else(|| {
+            format!(
+                "# {}\n\n角色：{}\n\n{}\n",
+                bot.name,
+                bot.role,
+                if bot.description.is_empty() {
+                    "请在这里描述该 Bot 的职责、工作方式、语气和边界。"
+                } else {
+                    &bot.description
+                }
+            )
+        });
+        self.write_soul(&bot.id, &soul)?;
+        Ok(bot)
+    }
+
+    pub fn update_bot(
+        &mut self,
+        bot_id: &str,
+        patch: UpsertBotInput,
+        actor: &BotActor,
+    ) -> Result<BotProfile> {
+        let existing = self
+            .bots
+            .get(bot_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Bot not found: {bot_id}"))?;
+
+        if let BotActor::Bot { is_main, .. } = actor {
+            if !is_main {
+                return Err(BotPermissionError("只有 Main Bot 或人类管理员可以修改 Bot 配置".into()).into());
+            }
+            if let Some(next_main) = patch.is_main {
+                if next_main != existing.is_main {
+                    return Err(BotPermissionError("仅人类可在桌面端设置页修改 isMain 主控权限".into()).into());
+                }
+            }
+            if patch.permission_preset == Some(PermissionPresetId::DangerFullAccess)
+                && existing.permission_preset != PermissionPresetId::DangerFullAccess
+            {
+                return Err(BotPermissionError(
+                    "Bot 无权自行提升权限至 danger-full-access，请由人类确认".into(),
+                )
+                .into());
+            }
+        }
+
+        let mut tg = existing.tool_groups.clone();
+        if let Some(p) = patch.tool_groups {
+            if let Some(v) = p.control { tg.control = v; }
+            if let Some(v) = p.memory { tg.memory = v; }
+            if let Some(v) = p.schedule { tg.schedule = v; }
+            if let Some(v) = p.collab { tg.collab = v; }
+            if let Some(v) = p.files { tg.files = v; }
+        }
+
+        let updated = BotProfile {
+            id: existing.id.clone(),
+            name: patch
+                .name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(existing.name),
+            role: patch.role.map(|s| s.trim().to_string()).unwrap_or(existing.role),
+            description: patch
+                .description
+                .map(|s| s.trim().to_string())
+                .unwrap_or(existing.description),
+            avatar: patch.avatar.unwrap_or(existing.avatar),
+            is_main: if matches!(actor, BotActor::Human) {
+                patch.is_main.unwrap_or(existing.is_main)
+            } else {
+                existing.is_main
+            },
+            default_model: patch.default_model.or(existing.default_model),
+            default_cwd: match patch.default_cwd {
+                Some(s) => {
+                    let t = s.trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                }
+                None => existing.default_cwd,
+            },
+            permission_preset: patch.permission_preset.unwrap_or(existing.permission_preset),
+            tool_groups: tg,
+            memory_consolidation_enabled: patch
+                .memory_consolidation_enabled
+                .unwrap_or(existing.memory_consolidation_enabled),
+            consolidation_cron: patch.consolidation_cron.or(existing.consolidation_cron),
+            created_at: existing.created_at,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+
+        self.bots.insert(bot_id.to_string(), updated.clone());
+        self.save_bots()?;
+        if let Some(soul) = patch.soul {
+            self.write_soul(bot_id, &soul)?;
+        }
+        Ok(updated)
+    }
+
+    pub fn delete_bot(&mut self, bot_id: &str, actor: &BotActor) -> Result<()> {
+        if !matches!(actor, BotActor::Human) {
+            return Err(BotPermissionError("遵循安全策略，仅人类用户可在桌面端删除 Bot".into()).into());
+        }
+        let Some(existing) = self.bots.get(bot_id).cloned() else {
+            return Ok(());
+        };
+        if existing.is_main && self.bots.values().filter(|b| b.is_main).count() <= 1 {
+            anyhow::bail!("至少需要保留一个 Main Bot");
+        }
+        self.bots.remove(bot_id);
+        self.save_bots()?;
+
+        let fallback = self.get_main_bot();
+        let mut dirty = false;
+        let now = Utc::now().to_rfc3339();
+        for b in self.bindings.values_mut() {
+            if b.bot_id == bot_id {
+                b.bot_id = fallback.id.clone();
+                b.session_id = None;
+                b.updated_at = now.clone();
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.save_bindings()?;
+        }
+        let _ = fs::remove_dir_all(self.bots_dir.join(sanitize_slug(bot_id, "bot")));
+        Ok(())
+    }
+
+    pub fn read_soul(&self, bot_id: &str) -> String {
+        let p = self.soul_path(bot_id);
+        fs::read_to_string(p).unwrap_or_default()
+    }
+
+    pub fn write_soul(&self, bot_id: &str, content: &str) -> Result<()> {
+        atomic_write_text(&self.soul_path(bot_id), content)
+    }
+
+    // ---- Chat bindings ----
+
+    pub fn make_chat_key(channel_id: &str, chat_type: &str, chat_id: &str) -> String {
+        format!("{channel_id}:{chat_type}:{chat_id}")
+    }
+
+    pub fn get_binding(&self, chat_key: &str) -> Option<ChatBinding> {
+        self.bindings.get(chat_key).cloned()
+    }
+
+    pub fn find_binding_by_session_id(&self, session_id: &str) -> Option<ChatBinding> {
+        self.bindings
+            .values()
+            .find(|b| b.session_id.as_deref() == Some(session_id))
+            .cloned()
+    }
+
+    pub fn list_bindings(&self) -> Vec<ChatBinding> {
+        let mut list: Vec<ChatBinding> = self.bindings.values().cloned().collect();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list
+    }
+
+    pub fn upsert_binding(&mut self, mut binding: ChatBinding) -> Result<ChatBinding> {
+        binding.updated_at = Utc::now().to_rfc3339();
+        self.bindings.insert(binding.chat_key.clone(), binding.clone());
+        self.save_bindings()?;
+        Ok(binding)
+    }
+
+    pub fn clear_binding_session(&mut self, chat_key: &str) -> Result<Option<ChatBinding>> {
+        let Some(b) = self.bindings.get_mut(chat_key) else {
+            return Ok(None);
+        };
+        b.session_id = None;
+        b.updated_at = Utc::now().to_rfc3339();
+        let out = b.clone();
+        self.save_bindings()?;
+        Ok(Some(out))
+    }
+
+    fn save_bots(&self) -> Result<()> {
+        atomic_write_json(&self.bots_file, &self.list_bots())
+    }
+
+    fn save_bindings(&self) -> Result<()> {
+        atomic_write_json(&self.bindings_file, &self.list_bindings())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn bootstraps_main_bot_and_enforces_invariants() {
+        let dir = tempdir().unwrap();
+        let mut reg = BotRegistry::new(dir.path());
+        reg.load().unwrap();
+
+        let main = reg.get_main_bot();
+        assert_eq!(main.id, "main");
+        assert!(main.is_main);
+
+        // Non-main bot cannot create bots
+        let sub_actor = BotActor::Bot {
+            bot_id: "helper".into(),
+            is_main: false,
+        };
+        assert!(reg
+            .create_bot(
+                UpsertBotInput {
+                    name: Some("Rogue".into()),
+                    ..Default::default()
+                },
+                &sub_actor,
+            )
+            .is_err());
+
+        // Main bot cannot grant isMain or danger-full-access
+        let main_actor = BotActor::Bot {
+            bot_id: "main".into(),
+            is_main: true,
+        };
+        assert!(reg
+            .create_bot(
+                UpsertBotInput {
+                    name: Some("Boss".into()),
+                    is_main: Some(true),
+                    ..Default::default()
+                },
+                &main_actor,
+            )
+            .is_err());
+        assert!(reg
+            .create_bot(
+                UpsertBotInput {
+                    name: Some("Unsafe".into()),
+                    permission_preset: Some(PermissionPresetId::DangerFullAccess),
+                    ..Default::default()
+                },
+                &main_actor,
+            )
+            .is_err());
+
+        // Main bot can create normal worker
+        let worker = reg
+            .create_bot(
+                UpsertBotInput {
+                    name: Some("代码审查".into()),
+                    role: Some("Reviewer".into()),
+                    ..Default::default()
+                },
+                &main_actor,
+            )
+            .unwrap();
+
+        // Bots cannot delete bots
+        assert!(reg.delete_bot(&worker.id, &main_actor).is_err());
+
+        // Cannot delete last main bot
+        assert!(reg.delete_bot("main", &BotActor::Human).is_err());
+
+        // Deleting worker repoints binding back to main
+        reg.upsert_binding(ChatBinding {
+            chat_key: "ch1:single:u1".into(),
+            channel_id: "ch1".into(),
+            chat_type: "single".into(),
+            chat_id: "u1".into(),
+            user_id: Some("u1".into()),
+            bot_id: worker.id.clone(),
+            session_id: Some("sess-123".into()),
+            override_cwd: None,
+            override_model: None,
+            updated_at: String::new(),
+        })
+        .unwrap();
+
+        reg.delete_bot(&worker.id, &BotActor::Human).unwrap();
+        let rebound = reg.get_binding("ch1:single:u1").unwrap();
+        assert_eq!(rebound.bot_id, "main");
+        assert!(rebound.session_id.is_none());
+    }
+}

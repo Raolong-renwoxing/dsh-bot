@@ -1,0 +1,1936 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, RwLock};
+use uuid::Uuid;
+
+use crate::bots::{
+    build_bot_context_prompt, BotActor, BotProfile, BotRegistry, ChatBinding,
+    PromptContextInfo,
+};
+use crate::config::{
+    detect_legacy_wecom_channels, mask_secret_id, parse_dsh_launch_url, AppConfig,
+    DshConnectionConfig, DshConnectionMode, GroupPolicy, PolicyConfig, WeComChannelConfig,
+    WeComRoutingMode,
+};
+use crate::dsh::{
+    DirectoryListingView, DshConnectionState, DshInboundEvent, DshModelInfo,
+    DshPermissionPresetInfo, DshProcessManager, DshStatusSnapshot, DshWebClient,
+    RemoteEventOutcome,
+};
+use crate::fs_util::{resolve_data_dir, resolve_dsh_home, InstanceLock};
+use crate::gateway::approval::{ApprovalBroker, ApprovalDecision, ApprovalRequest, PendingApprovalView};
+use crate::gateway::audit::{AuditEntry, AuditLog};
+use crate::gateway::escape::{parse_escape_command, EscapeCommand};
+use crate::gateway::merge::{ChatMessageMerger, MergedSubmission};
+use crate::gateway::questions::{QuestionBroker, QuestionOption, QuestionOutcome, QuestionPromptItem};
+use crate::gateway::stream::{PendingDelegationReport, StreamDispatcher};
+use crate::gateway::workspace_guard::{resolve_effective_cwd, WorkspaceCandidate};
+use crate::memory::MemoryStore;
+use crate::schedule::bridge::format_schedule_push_markdown;
+use crate::schedule::ScheduleBridge;
+use crate::wecom::{
+    format_error_block, ChannelStatusSnapshot, WeComCallbacks, WeComCardEvent, WeComChannel,
+    WeComEnterChatEvent, WeComInboundMessage, WeComQrManager,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStatusSnapshot {
+    pub enabled: bool,
+    pub running: bool,
+    pub url: String,
+    pub port: u16,
+    pub token: String,
+    pub registered_in_dsh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppOverview {
+    pub dsh: DshStatusSnapshot,
+    pub mcp: McpStatusSnapshot,
+    pub channels: Vec<ChannelStatusSnapshot>,
+    pub bots_count: usize,
+    pub schedules_count: usize,
+    pub active_schedules_count: usize,
+    pub pending_approvals: Vec<PendingApprovalView>,
+    pub pending_questions_count: usize,
+    pub recent_audit: Vec<AuditEntry>,
+    pub memory_count: usize,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogsView {
+    pub models: Vec<DshModelInfo>,
+    pub permission_presets: Vec<DshPermissionPresetInfo>,
+    pub workspaces: Vec<WorkspaceCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeComChannelUpsertInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    pub bot_id: Option<String>,
+    pub secret: Option<String>,
+    pub routing_mode: Option<WeComRoutingMode>,
+    pub default_bot_id: Option<String>,
+    pub group_policy: Option<GroupPolicy>,
+    pub group_allow_from: Option<Vec<String>>,
+    pub allow_all_users: Option<bool>,
+    pub allowed_user_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum GatewayEvent {
+    StateChanged { reason: String },
+    DshLog { line: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionRuntimeMeta {
+    pub chat_key: Option<String>,
+    pub channel_id: Option<String>,
+    pub chat_id: Option<String>,
+    pub chat_type: Option<String>,
+    pub bot_id: String,
+    pub hop_count: u32,
+}
+
+pub struct GatewayService {
+    pub dsh_home: PathBuf,
+    pub data_dir: PathBuf,
+    pub attachments_dir: PathBuf,
+    pub config_path: PathBuf,
+
+    pub config: RwLock<AppConfig>,
+    pub bots: Mutex<BotRegistry>,
+    pub memory: Mutex<MemoryStore>,
+    pub schedules: tokio::sync::Mutex<ScheduleBridge>,
+    pub audit: Arc<AuditLog>,
+    pub qr: Arc<WeComQrManager>,
+    pub dsh: Arc<DshWebClient>,
+    pub dsh_process: DshProcessManager,
+    pub approvals: Arc<ApprovalBroker>,
+    pub questions: Arc<QuestionBroker>,
+    pub dispatcher: Arc<StreamDispatcher>,
+
+    channels: RwLock<HashMap<String, Arc<WeComChannel>>>,
+    session_meta: Mutex<HashMap<String, SessionRuntimeMeta>>,
+    injected_sessions: Mutex<HashSet<String>>,
+    last_active_session: Mutex<Option<String>>,
+    pending_approval_events: Mutex<HashMap<String, String>>, // dsh event_id -> approval_id
+    pending_question_events: Mutex<HashMap<String, String>>, // dsh event_id -> call_id
+    dsh_state: Mutex<(DshConnectionState, Option<String>, String)>,
+    mcp_runtime: Mutex<(bool, u16, bool)>, // (running, bound_port, registered_in_dsh)
+    lock: Mutex<Option<InstanceLock>>,
+    events_tx: broadcast::Sender<GatewayEvent>,
+    merger: Mutex<Option<Arc<ChatMessageMerger<WeComInboundMessage>>>>,
+}
+
+impl GatewayService {
+    pub fn new(custom_data_dir: Option<PathBuf>) -> Result<Arc<Self>> {
+        let dsh_home = resolve_dsh_home();
+        let data_dir = custom_data_dir.unwrap_or_else(resolve_data_dir);
+        let attachments_dir = data_dir.join("attachments");
+        let config_path = data_dir.join("app-config.json");
+
+        std::fs::create_dir_all(&data_dir)?;
+        let cfg = AppConfig::load(&config_path).unwrap_or_default();
+        // Ensure MCP token exists
+        let mut cfg = cfg;
+        if cfg.mcp.token.trim().is_empty() {
+            cfg.mcp.token = crate::config::generate_mcp_token();
+            let _ = cfg.save(&config_path);
+        }
+
+        let mut bots = BotRegistry::new(&data_dir);
+        bots.load()?;
+        let memory = MemoryStore::new(&data_dir);
+        memory.ensure_layout()?;
+        let mut schedules = ScheduleBridge::new(&data_dir);
+        schedules.load()?;
+
+        let audit = Arc::new(AuditLog::new(&data_dir));
+        let qr = Arc::new(WeComQrManager::new());
+        let dsh = Arc::new(DshWebClient::new());
+        let dsh_process = DshProcessManager::new(data_dir.clone());
+        let (events_tx, _) = broadcast::channel(256);
+
+        let initial_throttle = cfg.policy.stream_throttle_ms;
+        let initial_appr_to = cfg.policy.approval_timeout_secs;
+        let initial_q_to = cfg.policy.question_timeout_secs;
+
+        let svc = Arc::new_cyclic(|weak: &std::sync::Weak<GatewayService>| {
+            let w_thr = weak.clone();
+            let dispatcher = Arc::new(StreamDispatcher::new(move || {
+                w_thr
+                    .upgrade()
+                    .and_then(|s| s.config.try_read().ok().map(|c| c.policy.stream_throttle_ms))
+                    .unwrap_or(initial_throttle)
+            }));
+
+            let w_ato = weak.clone();
+            let w_acard = weak.clone();
+            let approvals = Arc::new(ApprovalBroker::new(
+                move || {
+                    w_ato
+                        .upgrade()
+                        .and_then(|s| s.config.try_read().ok().map(|c| c.policy.approval_timeout_secs))
+                        .unwrap_or(initial_appr_to)
+                },
+                move |ch_id, chat_id, card| {
+                    if let Some(s) = w_acard.upgrade() {
+                        tokio::spawn(async move {
+                            if let Some(ch) = s.get_channel(&ch_id).await {
+                                let _ = ch.send_template_card(&chat_id, &card, None).await;
+                            }
+                        });
+                    }
+                },
+            ));
+
+            let w_qto = weak.clone();
+            let w_qcard = weak.clone();
+            let w_qmd = weak.clone();
+            let questions = Arc::new(QuestionBroker::new(
+                move || {
+                    w_qto
+                        .upgrade()
+                        .and_then(|s| s.config.try_read().ok().map(|c| c.policy.question_timeout_secs))
+                        .unwrap_or(initial_q_to)
+                },
+                move |ch_id, chat_id, card| {
+                    if let Some(s) = w_qcard.upgrade() {
+                        tokio::spawn(async move {
+                            if let Some(ch) = s.get_channel(&ch_id).await {
+                                let _ = ch.send_template_card(&chat_id, &card, None).await;
+                            }
+                        });
+                    }
+                },
+                move |ch_id, chat_id, md| {
+                    if let Some(s) = w_qmd.upgrade() {
+                        tokio::spawn(async move {
+                            if let Some(ch) = s.get_channel(&ch_id).await {
+                                let _ = ch.proactive_send_markdown(&chat_id, &md).await;
+                            }
+                        });
+                    }
+                },
+            ));
+
+            let init_port = cfg.mcp.port;
+            Self {
+                dsh_home,
+                data_dir,
+                attachments_dir,
+                config_path,
+                config: RwLock::new(cfg),
+                bots: Mutex::new(bots),
+                memory: Mutex::new(memory),
+                schedules: tokio::sync::Mutex::new(schedules),
+                audit,
+                qr,
+                dsh,
+                dsh_process,
+                approvals,
+                questions,
+                dispatcher,
+                channels: RwLock::new(HashMap::new()),
+                session_meta: Mutex::new(HashMap::new()),
+                injected_sessions: Mutex::new(HashSet::new()),
+                last_active_session: Mutex::new(None),
+                pending_approval_events: Mutex::new(HashMap::new()),
+                pending_question_events: Mutex::new(HashMap::new()),
+                dsh_state: Mutex::new((DshConnectionState::Disconnected, None, "未连接".into())),
+                mcp_runtime: Mutex::new((false, init_port, false)),
+                lock: Mutex::new(None),
+                events_tx,
+                merger: Mutex::new(None),
+            }
+        });
+
+        // Wire message merger
+        let svc_merge = svc.clone();
+        let svc_to = svc.clone();
+        let merger = Arc::new(ChatMessageMerger::new(
+            move || {
+                let secs = svc_to
+                    .config
+                    .try_read()
+                    .map(|c| c.policy.merge_timeout_secs)
+                    .unwrap_or(2.5);
+                Duration::from_millis((secs.max(0.0) * 1000.0) as u64)
+            },
+            move |sub: MergedSubmission<WeComInboundMessage>| {
+                let s = svc_merge.clone();
+                tokio::spawn(async move {
+                    s.dispatch_merged_message(sub.text, sub.last_meta, sub.items)
+                        .await;
+                });
+            },
+        ));
+        *svc.merger.lock().unwrap() = Some(merger);
+
+        // Wire DSH process log forwarding
+        let tx_log = svc.events_tx.clone();
+        svc.dsh_process.set_log_callback(Arc::new(move |line| {
+            let _ = tx_log.send(GatewayEvent::DshLog { line });
+        }));
+
+        Ok(svc)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<GatewayEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn notify_state_changed(&self, reason: &str) {
+        let _ = self.events_tx.send(GatewayEvent::StateChanged {
+            reason: reason.to_string(),
+        });
+    }
+
+    pub fn set_mcp_runtime(&self, running: bool, port: u16, registered: bool) {
+        *self.mcp_runtime.lock().unwrap() = (running, port, registered);
+        self.notify_state_changed("mcp");
+    }
+
+    pub async fn mcp_status(&self) -> McpStatusSnapshot {
+        let cfg = self.config.read().await.mcp.clone();
+        let (running, bound_port, registered) = *self.mcp_runtime.lock().unwrap();
+        let port = if bound_port > 0 { bound_port } else { cfg.port };
+        McpStatusSnapshot {
+            enabled: cfg.enabled,
+            running,
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            port,
+            token: cfg.token,
+            registered_in_dsh: registered,
+        }
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<()> {
+        let lock = InstanceLock::acquire(self.data_dir.join("gateway.lock"))?;
+        *self.lock.lock().unwrap() = Some(lock);
+
+        self.spawn_dsh_event_loop();
+
+        let cfg = self.config.read().await.clone();
+        self.sync_channels(&cfg.channels).await?;
+
+        if cfg.dsh.mode == DshConnectionMode::Managed && cfg.dsh.auto_start_managed {
+            let me = self.clone();
+            tokio::spawn(async move {
+                if let Err(err) = me.start_managed_dsh().await {
+                    tracing::error!("[dsh-bot] auto-start managed dsh failed: {err}");
+                }
+            });
+        } else if cfg.dsh.mode == DshConnectionMode::DesktopBridge {
+            self.set_dsh_state(
+                DshConnectionState::Disconnected,
+                None,
+                "等待 DSH Desktop 桥接插件连入…",
+            );
+        } else if cfg.dsh.mode == DshConnectionMode::External
+            && !cfg.dsh.external_url.trim().is_empty()
+            && (!cfg.dsh.external_token.trim().is_empty()
+                || cfg.dsh.external_url.contains("token="))
+        {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let _ = me
+                    .connect_dsh(&cfg.dsh.external_url, Some(&cfg.dsh.external_token))
+                    .await;
+            });
+        }
+
+        tracing::info!("[dsh-bot] GatewayService started at {}", self.data_dir.display());
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        if let Some(m) = self.merger.lock().unwrap().as_ref() {
+            m.clear_all();
+        }
+        let channels: Vec<_> = self.channels.read().await.values().cloned().collect();
+        for ch in channels {
+            ch.stop().await;
+        }
+        self.channels.write().await.clear();
+        self.dsh.disconnect().await;
+        self.dsh_process.stop().await;
+        *self.lock.lock().unwrap() = None;
+    }
+
+    pub async fn save_config(&self, next: AppConfig) -> Result<()> {
+        next.save(&self.config_path)?;
+        *self.config.write().await = next;
+        self.notify_state_changed("config");
+        Ok(())
+    }
+
+    // ---- DSH connection & process lifecycle ----
+
+    pub async fn dsh_status(&self) -> DshStatusSnapshot {
+        let mode = self.config.read().await.dsh.mode;
+        let (state, last_err, detail) = self.dsh_state.lock().unwrap().clone();
+        let conn = self.dsh.connection_info().await;
+        let (_, _, registered) = *self.mcp_runtime.lock().unwrap();
+        DshStatusSnapshot {
+            mode,
+            state: if self.dsh.is_connected() {
+                DshConnectionState::Connected
+            } else {
+                state
+            },
+            managed_running: self.dsh_process.is_running(),
+            managed_pid: self.dsh_process.pid(),
+            base_url: conn.as_ref().map(|c| c.0.clone()),
+            host_home: conn.as_ref().map(|c| c.2.clone()),
+            client_id: conn.as_ref().map(|c| c.1.clone()),
+            mcp_registered: registered,
+            last_error: last_err,
+            detail,
+            updated_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    pub async fn update_dsh_config(&self, next_dsh: DshConnectionConfig) -> Result<DshStatusSnapshot> {
+        let mut cfg = self.config.read().await.clone();
+        cfg.dsh = next_dsh;
+        self.save_config(cfg).await?;
+        Ok(self.dsh_status().await)
+    }
+
+    pub async fn start_managed_dsh(self: &Arc<Self>) -> Result<DshStatusSnapshot> {
+        let cfg = self.config.read().await.clone();
+        self.set_dsh_state(DshConnectionState::Starting, None, "正在启动托管 dsh web…");
+
+        let mcp = self.mcp_status().await;
+        let overlay = if mcp.enabled && mcp.running {
+            Some(self.dsh_process.write_mcp_overlay(&mcp.url, &mcp.token)?)
+        } else {
+            None
+        };
+
+        let (base_url, token) = match self
+            .dsh_process
+            .start_managed(&cfg.dsh.dsh_command, cfg.dsh.managed_port, overlay.as_deref())
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.set_dsh_state(DshConnectionState::Error, Some(err.to_string()), "启动失败");
+                return Err(err);
+            }
+        };
+
+        if overlay.is_some() {
+            let (r, p, _) = *self.mcp_runtime.lock().unwrap();
+            *self.mcp_runtime.lock().unwrap() = (r, p, true);
+        }
+
+        let _ = self.connect_dsh(&base_url, Some(&token)).await?;
+        self.audit
+            .record("info", "dsh", "desktop-ui", format!("已启动托管 dsh web: {base_url}"), None)
+            .await;
+        Ok(self.dsh_status().await)
+    }
+
+    pub async fn stop_managed_dsh(&self) -> Result<DshStatusSnapshot> {
+        self.dsh.disconnect().await;
+        self.dsh_process.stop().await;
+        let (r, p, _) = *self.mcp_runtime.lock().unwrap();
+        *self.mcp_runtime.lock().unwrap() = (r, p, false);
+        self.set_dsh_state(DshConnectionState::Disconnected, None, "托管 dsh web 已停止");
+        Ok(self.dsh_status().await)
+    }
+
+    pub async fn connect_dsh(self: &Arc<Self>, raw_url: &str, raw_token: Option<&str>) -> Result<DshStatusSnapshot> {
+        self.set_dsh_state(DshConnectionState::Connecting, None, "正在连接 dsh web…");
+        let (base_url, extracted_tok) = parse_dsh_launch_url(raw_url);
+        match self.dsh.connect(&base_url, raw_token.or(extracted_tok.as_deref())).await {
+            Ok((_client_id, host_home)) => {
+                self.set_dsh_state(
+                    DshConnectionState::Connected,
+                    None,
+                    &format!("已连接 {base_url}（{host_home}）"),
+                );
+                let auto_reg = self.config.read().await.dsh.auto_register_mcp;
+                let mcp = self.mcp_status().await;
+                if auto_reg && mcp.enabled && mcp.running && !mcp.registered_in_dsh {
+                    let _ = self.register_mcp_in_dsh().await;
+                }
+                Ok(self.dsh_status().await)
+            }
+            Err(err) => {
+                self.set_dsh_state(DshConnectionState::Error, Some(err.to_string()), "连接失败");
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn accept_desktop_bridge(self: &Arc<Self>, socket: axum::extract::ws::WebSocket) {
+        self.set_dsh_state(
+            DshConnectionState::Connecting,
+            None,
+            "DSH Desktop 桥接插件接入中…",
+        );
+        match self.dsh.attach_bridge(socket).await {
+            Ok((_cid, host_home)) => {
+                self.set_dsh_state(
+                    DshConnectionState::Connected,
+                    None,
+                    &format!("已桥接 DSH Desktop（{host_home}）"),
+                );
+                self.audit
+                    .record(
+                        "info",
+                        "dsh",
+                        "desktop-bridge",
+                        format!("DSH Desktop 桥接插件已接入（{host_home}）"),
+                        None,
+                    )
+                    .await;
+                let auto_reg = self.config.read().await.dsh.auto_register_mcp;
+                let mcp = self.mcp_status().await;
+                if auto_reg && mcp.enabled && mcp.running && !mcp.registered_in_dsh {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = me.register_mcp_in_dsh().await {
+                            tracing::warn!("[dsh-bot] auto-register MCP on desktop bridge failed: {err}");
+                        }
+                    });
+                }
+            }
+            Err(err) => {
+                self.set_dsh_state(
+                    DshConnectionState::Error,
+                    Some(err.to_string()),
+                    "DSH Desktop 桥接失败",
+                );
+            }
+        }
+    }
+
+    pub async fn disconnect_dsh(&self) -> DshStatusSnapshot {
+        self.dsh.disconnect().await;
+        self.set_dsh_state(DshConnectionState::Disconnected, None, "已断开连接");
+        self.dsh_status().await
+    }
+
+    pub async fn register_mcp_in_dsh(&self) -> Result<String> {
+        let mcp = self.mcp_status().await;
+        if !mcp.running {
+            anyhow::bail!("内置 MCP Server 尚未启动");
+        }
+        let ns = self.dsh.register_mcp_server(&mcp.url, &mcp.token).await?;
+        let (r, p, _) = *self.mcp_runtime.lock().unwrap();
+        *self.mcp_runtime.lock().unwrap() = (r, p, true);
+        self.audit
+            .record("info", "dsh", "desktop-ui", format!("已将内置 MCP 注入 DSH ({ns})"), None)
+            .await;
+        self.notify_state_changed("mcp");
+        Ok(ns)
+    }
+
+    fn set_dsh_state(&self, state: DshConnectionState, err: Option<String>, detail: &str) {
+        *self.dsh_state.lock().unwrap() = (state, err, detail.to_string());
+        self.notify_state_changed("dsh");
+    }
+
+    // ---- Channels ----
+
+    pub async fn list_channel_statuses(&self) -> Vec<ChannelStatusSnapshot> {
+        let map = self.channels.read().await;
+        let mut out: Vec<_> = map.values().map(|c| c.status()).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub async fn get_channel(&self, id: &str) -> Option<Arc<WeComChannel>> {
+        self.channels.read().await.get(id).cloned()
+    }
+
+    pub async fn sync_channels(self: &Arc<Self>, configs: &[WeComChannelConfig]) -> Result<()> {
+        let incoming: HashSet<String> = configs.iter().map(|c| c.id.clone()).collect();
+        let to_remove: Vec<(String, Arc<WeComChannel>)> = {
+            let mut map = self.channels.write().await;
+            let keys: Vec<String> = map
+                .keys()
+                .filter(|k| !incoming.contains(*k))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| map.remove(&k).map(|v| (k, v)))
+                .collect()
+        };
+        for (_, ch) in to_remove {
+            ch.stop().await;
+        }
+
+        for cfg in configs {
+            let existing = self.channels.read().await.get(&cfg.id).cloned();
+            if let Some(ch) = existing {
+                ch.update_config(cfg.clone()).await?;
+            } else {
+                let cb = Arc::new(GatewayWeComCallbacks {
+                    gw: self.clone(),
+                });
+                let ch = WeComChannel::new(cfg.clone(), self.attachments_dir.clone(), cb);
+                self.channels.write().await.insert(cfg.id.clone(), ch.clone());
+                if cfg.enabled {
+                    let ch_bg = ch.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = ch_bg.start().await {
+                            tracing::error!("[wecom:{}] start failed: {err}", ch_bg.id());
+                        }
+                    });
+                }
+            }
+        }
+        self.notify_state_changed("channels");
+        Ok(())
+    }
+
+    pub async fn upsert_channel(self: &Arc<Self>, input: WeComChannelUpsertInput) -> Result<Value> {
+        let mut cfg = self.config.read().await.clone();
+        let id = input
+            .id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("wecom-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        let pos = cfg.channels.iter().position(|c| c.id == id);
+        let prev = pos.map(|i| cfg.channels[i].clone());
+
+        let next = WeComChannelConfig {
+            id: id.clone(),
+            name: if input.name.trim().is_empty() {
+                "企业微信机器人".into()
+            } else {
+                input.name.trim().to_string()
+            },
+            enabled: input.enabled,
+            bot_id: input
+                .bot_id
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .or_else(|| prev.as_ref().map(|p| p.bot_id.clone()))
+                .unwrap_or_default(),
+            secret: input
+                .secret
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .or_else(|| prev.as_ref().map(|p| p.secret.clone()))
+                .unwrap_or_default(),
+            routing_mode: input
+                .routing_mode
+                .or_else(|| prev.as_ref().map(|p| p.routing_mode))
+                .unwrap_or(WeComRoutingMode::Portal),
+            default_bot_id: input
+                .default_bot_id
+                .or_else(|| prev.as_ref().map(|p| p.default_bot_id.clone()))
+                .unwrap_or_default(),
+            group_policy: input
+                .group_policy
+                .or_else(|| prev.as_ref().map(|p| p.group_policy))
+                .unwrap_or(GroupPolicy::Open),
+            group_allow_from: input
+                .group_allow_from
+                .or_else(|| prev.as_ref().map(|p| p.group_allow_from.clone()))
+                .unwrap_or_default(),
+            allow_all_users: input
+                .allow_all_users
+                .or_else(|| prev.as_ref().map(|p| p.allow_all_users))
+                .unwrap_or(false),
+            allowed_user_ids: input
+                .allowed_user_ids
+                .or_else(|| prev.as_ref().map(|p| p.allowed_user_ids.clone()))
+                .unwrap_or_default(),
+        };
+
+        let is_update = pos.is_some();
+        if let Some(i) = pos {
+            cfg.channels[i] = next.clone();
+        } else {
+            cfg.channels.push(next.clone());
+        }
+        let channels_clone = cfg.channels.clone();
+        self.save_config(cfg).await?;
+        self.sync_channels(&channels_clone).await?;
+
+        self.audit
+            .record(
+                "info",
+                "wecom",
+                "desktop-ui",
+                format!(
+                    "{}企微通道：{} ({})",
+                    if is_update { "更新" } else { "添加" },
+                    next.name,
+                    mask_secret_id(&next.bot_id)
+                ),
+                None,
+            )
+            .await;
+
+        Ok(json!({
+            "ok": true,
+            "channel": {
+                "id": next.id,
+                "name": next.name,
+                "maskedBotId": mask_secret_id(&next.bot_id),
+                "hasSecret": !next.secret.is_empty(),
+            }
+        }))
+    }
+
+    pub async fn delete_channel(self: &Arc<Self>, id: &str) -> Result<()> {
+        let mut cfg = self.config.read().await.clone();
+        cfg.channels.retain(|c| c.id != id);
+        let list = cfg.channels.clone();
+        self.save_config(cfg).await?;
+        self.sync_channels(&list).await?;
+        self.audit
+            .record("warn", "wecom", "desktop-ui", format!("删除企微通道：{id}"), None)
+            .await;
+        Ok(())
+    }
+
+    pub async fn import_legacy_channels(self: &Arc<Self>) -> Result<usize> {
+        let found = detect_legacy_wecom_channels(&self.dsh_home);
+        if found.is_empty() {
+            return Ok(0);
+        }
+        let mut cfg = self.config.read().await.clone();
+        let existing_ids: HashSet<String> = cfg.channels.iter().map(|c| c.id.clone()).collect();
+        let mut imported = 0usize;
+        for ch in found {
+            if !existing_ids.contains(&ch.id) {
+                cfg.channels.push(ch);
+                imported += 1;
+            }
+        }
+        if imported > 0 {
+            let list = cfg.channels.clone();
+            self.save_config(cfg).await?;
+            self.sync_channels(&list).await?;
+        }
+        Ok(imported)
+    }
+
+    // ---- Overview / Catalogs / Policy ----
+
+    pub async fn get_overview(&self) -> AppOverview {
+        let dsh = self.dsh_status().await;
+        let mcp = self.mcp_status().await;
+        let channels = self.list_channel_statuses().await;
+        let bots_count = self.bots.lock().unwrap().list_bots().len();
+        let memory_count = self.memory.lock().unwrap().list_visible(&BotActor::Human, None).len();
+        let schedules = if self.dsh.is_connected() {
+            let items = self.dsh.schedule_catalog().await.unwrap_or_default();
+            self.schedules.lock().await.merge_catalog(items, None)
+        } else {
+            Vec::new()
+        };
+        let active_schedules_count = schedules.iter().filter(|s| s.status == "active").count();
+        AppOverview {
+            dsh,
+            mcp,
+            channels,
+            bots_count,
+            schedules_count: schedules.len(),
+            active_schedules_count,
+            pending_approvals: self.approvals.list_pending(),
+            pending_questions_count: self.questions.pending_count(),
+            recent_audit: self.audit.list_recent(15, None),
+            memory_count,
+            data_dir: self.data_dir.to_string_lossy().to_string(),
+        }
+    }
+
+    pub async fn list_catalogs(&self) -> CatalogsView {
+        let fallback_presets = vec![
+            DshPermissionPresetInfo {
+                id: "read-only".into(),
+                name: "只读 (read-only)".into(),
+                description: Some("仅浏览和检索，不修改文件".into()),
+            },
+            DshPermissionPresetInfo {
+                id: "workspace-write".into(),
+                name: "工作区读写 (workspace-write)".into(),
+                description: Some("默认推荐：工作区内读写，高危需审批".into()),
+            },
+            DshPermissionPresetInfo {
+                id: "danger-full-access".into(),
+                name: "完全访问 (danger-full-access)".into(),
+                description: Some("无限制执行，谨慎开启".into()),
+            },
+        ];
+        let (models, permission_presets) = if self.dsh.is_connected() {
+            let m = self.dsh.models_catalog().await.unwrap_or_default();
+            let p = self
+                .dsh
+                .permission_presets_catalog()
+                .await
+                .unwrap_or_else(|_| fallback_presets.clone());
+            (m, if p.is_empty() { fallback_presets } else { p })
+        } else {
+            (Vec::new(), fallback_presets)
+        };
+        let workspaces = self.collect_workspace_candidates().await;
+        CatalogsView {
+            models,
+            permission_presets,
+            workspaces,
+        }
+    }
+
+    pub async fn collect_workspace_candidates(&self) -> Vec<WorkspaceCandidate> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |c: WorkspaceCandidate| {
+            let key = if cfg!(windows) {
+                c.path.replace('/', "\\").to_lowercase()
+            } else {
+                c.path.clone()
+            };
+            if seen.insert(key) {
+                out.push(c);
+            }
+        };
+
+        for ws in self.dsh.workspaces_snapshot().await {
+            push(WorkspaceCandidate {
+                id: Some(ws.id),
+                name: ws.name,
+                path: ws.path,
+                source: "dsh-workspace".into(),
+            });
+        }
+
+        for ws in load_local_dsh_workspaces(&self.dsh_home) {
+            push(WorkspaceCandidate {
+                id: Some(ws.id),
+                name: ws.name,
+                path: ws.path,
+                source: "dsh-workspace".into(),
+            });
+        }
+
+        let roots = self.config.read().await.policy.allowed_workspace_roots.clone();
+        for root in roots {
+            let p = Path::new(&root);
+            if root.trim().is_empty() || !p.exists() {
+                continue;
+            }
+            let rname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&root)
+                .to_string();
+            push(WorkspaceCandidate {
+                id: None,
+                name: rname,
+                path: root.clone(),
+                source: "allowed-root".into(),
+            });
+            if let Ok(entries) = std::fs::read_dir(p) {
+                for entry in entries.flatten() {
+                    let ep = entry.path();
+                    if !ep.is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') || name == "node_modules" {
+                        continue;
+                    }
+                    push(WorkspaceCandidate {
+                        id: None,
+                        name,
+                        path: ep.to_string_lossy().to_string(),
+                        source: "allowed-root".into(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub async fn list_directory(&self, path: Option<&str>) -> Result<DirectoryListingView> {
+        if self.dsh.is_connected() {
+            if let Ok(listing) = self.dsh.directory_picker_list(path).await {
+                return Ok(listing);
+            }
+        }
+        // Fallback: local filesystem browse
+        let target = path
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let parent = target.parent().map(|p| p.to_string_lossy().to_string());
+        let mut entries = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&target) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    entries.push(crate::dsh::DirectoryEntryView {
+                        name: e.file_name().to_string_lossy().to_string(),
+                        path: p.to_string_lossy().to_string(),
+                    });
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(DirectoryListingView {
+            path: target.to_string_lossy().to_string(),
+            parent,
+            entries,
+        })
+    }
+
+    pub async fn get_policy(&self) -> PolicyConfig {
+        self.config.read().await.policy.clone()
+    }
+
+    pub async fn update_policy(&self, next: PolicyConfig) -> Result<PolicyConfig> {
+        let mut cfg = self.config.read().await.clone();
+        cfg.policy = next.clone();
+        self.save_config(cfg).await?;
+        self.audit
+            .record("info", "permission", "desktop-ui", "更新安全与运行时策略", None)
+            .await;
+        Ok(next)
+    }
+
+    // ---- Session helpers ----
+
+    pub fn get_session_meta(&self, session_id: Option<&str>) -> Option<SessionRuntimeMeta> {
+        let sid = session_id?;
+        if let Some(m) = self.session_meta.lock().unwrap().get(sid).cloned() {
+            return Some(m);
+        }
+        let binding = self.bots.lock().unwrap().find_binding_by_session_id(sid)?;
+        let info = SessionRuntimeMeta {
+            chat_key: Some(binding.chat_key),
+            channel_id: Some(binding.channel_id),
+            chat_id: Some(binding.chat_id),
+            chat_type: Some(binding.chat_type),
+            bot_id: binding.bot_id,
+            hop_count: 0,
+        };
+        self.session_meta.lock().unwrap().insert(sid.to_string(), info.clone());
+        Some(info)
+    }
+
+    pub fn resolve_active_session_id(&self, explicit: Option<&str>) -> Option<String> {
+        if let Some(s) = explicit.filter(|s| !s.trim().is_empty()) {
+            return Some(s.trim().to_string());
+        }
+        self.last_active_session.lock().unwrap().clone()
+    }
+
+    pub fn set_session_meta(&self, session_id: &str, meta: SessionRuntimeMeta) {
+        self.session_meta.lock().unwrap().insert(session_id.to_string(), meta);
+    }
+
+    pub fn mark_prompt_dirty(&self) {
+        self.injected_sessions.lock().unwrap().clear();
+    }
+
+    pub fn clear_session_injected(&self, session_id: &str) {
+        self.injected_sessions.lock().unwrap().remove(session_id);
+    }
+
+    pub fn get_bot_for_session(&self, session_id: Option<&str>) -> BotProfile {
+        let bot_id = self.get_session_meta(session_id).map(|m| m.bot_id);
+        let reg = self.bots.lock().unwrap();
+        reg.get_bot(bot_id.as_deref()).unwrap_or_else(|| reg.get_main_bot())
+    }
+
+    pub async fn create_session_in(
+        &self,
+        cwd: &str,
+        mut binding: ChatBinding,
+        bot: &BotProfile,
+    ) -> Result<String> {
+        let target_cwd = if Path::new(cwd).exists() { Some(cwd) } else { None };
+        let matched_workspace_id = self
+            .collect_workspace_candidates()
+            .await
+            .into_iter()
+            .find(|c| {
+                c.source == "dsh-workspace"
+                    && c.id.is_some()
+                    && crate::gateway::workspace_guard::same_directory(&c.path, cwd)
+            })
+            .and_then(|c| c.id);
+        let session_id = if let Some(wid) = matched_workspace_id.as_deref() {
+            match self.dsh.session_create(Some(wid), None).await {
+                Ok(id) => id,
+                Err(_) => self.dsh.session_create(None, target_cwd).await?,
+            }
+        } else {
+            self.dsh.session_create(None, target_cwd).await?
+        };
+
+        binding.bot_id = bot.id.clone();
+        binding.session_id = Some(session_id.clone());
+        if let Some(c) = target_cwd {
+            binding.override_cwd = Some(c.to_string());
+        }
+        self.bots.lock().unwrap().upsert_binding(binding.clone())?;
+        self.set_session_meta(
+            &session_id,
+            SessionRuntimeMeta {
+                chat_key: Some(binding.chat_key.clone()),
+                channel_id: Some(binding.channel_id.clone()),
+                chat_id: Some(binding.chat_id.clone()),
+                chat_type: Some(binding.chat_type.clone()),
+                bot_id: bot.id.clone(),
+                hop_count: 0,
+            },
+        );
+        self.injected_sessions.lock().unwrap().remove(&session_id);
+
+        if let Some(model) = binding.override_model.as_ref().or(bot.default_model.as_ref()) {
+            let _ = self
+                .dsh
+                .session_select_model(
+                    &session_id,
+                    &model.provider,
+                    &model.model,
+                    model.reasoning_effort.as_deref(),
+                )
+                .await;
+        }
+        let _ = self
+            .dsh
+            .permission_presets_set(&session_id, bot.permission_preset.as_str())
+            .await;
+        let _ = self
+            .dsh
+            .session_rename(&session_id, &format!("[{}] 企微对话", bot.name))
+            .await;
+
+        Ok(session_id)
+    }
+
+    pub async fn ensure_session_for_binding(&self, binding: &ChatBinding, bot: &BotProfile) -> Result<String> {
+        let cwd = resolve_effective_cwd(Some(binding), bot);
+        if let Some(sid) = binding.session_id.as_deref().filter(|s| !s.is_empty()) {
+            self.set_session_meta(
+                sid,
+                SessionRuntimeMeta {
+                    chat_key: Some(binding.chat_key.clone()),
+                    channel_id: Some(binding.channel_id.clone()),
+                    chat_id: Some(binding.chat_id.clone()),
+                    chat_type: Some(binding.chat_type.clone()),
+                    bot_id: bot.id.clone(),
+                    hop_count: 0,
+                },
+            );
+            return Ok(sid.to_string());
+        }
+        self.create_session_in(&cwd, binding.clone(), bot).await
+    }
+
+    pub async fn delegate_to_bot(
+        &self,
+        from_bot: &BotProfile,
+        target_bot: &BotProfile,
+        message: &str,
+        mode: &str,
+        source_channel_id: Option<String>,
+        source_chat_id: Option<String>,
+        hop_count: u32,
+    ) -> Result<Value> {
+        let max_hops = self.config.read().await.policy.max_bot_hops;
+        if hop_count >= max_hops {
+            anyhow::bail!("Bot 间协作跳数已达上限（maxBotHops={max_hops}），已阻止潜在死循环");
+        }
+        let cwd = target_bot
+            .default_cwd
+            .as_deref()
+            .filter(|p| Path::new(p).exists());
+        let matched_workspace_id = if let Some(c) = cwd {
+            self.collect_workspace_candidates()
+                .await
+                .into_iter()
+                .find(|ws| {
+                    ws.source == "dsh-workspace"
+                        && ws.id.is_some()
+                        && crate::gateway::workspace_guard::same_directory(&ws.path, c)
+                })
+                .and_then(|ws| ws.id)
+        } else {
+            None
+        };
+        let session_id = if let Some(wid) = matched_workspace_id.as_deref() {
+            match self.dsh.session_create(Some(wid), None).await {
+                Ok(id) => id,
+                Err(_) => self.dsh.session_create(None, cwd).await?,
+            }
+        } else {
+            self.dsh.session_create(None, cwd).await?
+        };
+        self.set_session_meta(
+            &session_id,
+            SessionRuntimeMeta {
+                chat_key: None,
+                channel_id: source_channel_id.clone(),
+                chat_id: source_chat_id.clone(),
+                chat_type: None,
+                bot_id: target_bot.id.clone(),
+                hop_count: hop_count + 1,
+            },
+        );
+        if let Some(m) = &target_bot.default_model {
+            let _ = self
+                .dsh
+                .session_select_model(&session_id, &m.provider, &m.model, m.reasoning_effort.as_deref())
+                .await;
+        }
+        let _ = self
+            .dsh
+            .permission_presets_set(&session_id, target_bot.permission_preset.as_str())
+            .await;
+        let _ = self
+            .dsh
+            .session_rename(&session_id, &format!("[{}→{}] 协作", from_bot.name, target_bot.name))
+            .await;
+
+        let max_mem = self.config.read().await.policy.memory_index_max_chars;
+        let ctx_block = {
+            let reg = self.bots.lock().unwrap();
+            let mut mem = self.memory.lock().unwrap();
+            build_bot_context_prompt(
+                PromptContextInfo {
+                    bot: target_bot,
+                    binding: None,
+                    session_id: &session_id,
+                    cwd,
+                    model_label: None,
+                    max_memory_chars: max_mem,
+                },
+                &reg,
+                &mut mem,
+            )
+        };
+        let prompt = format!(
+            "{ctx_block}\n\n[来自同事 Bot「{}」的协作请求]\n\n{message}",
+            from_bot.name
+        );
+
+        let _ = self.dsh.ensure_follow_session(&session_id).await;
+        if mode == "async" {
+            if let (Some(ch), Some(chat)) = (source_channel_id, source_chat_id) {
+                self.dispatcher.register_delegation(
+                    &session_id,
+                    PendingDelegationReport {
+                        source_channel_id: ch,
+                        source_chat_id: chat,
+                        target_bot_name: target_bot.name.clone(),
+                    },
+                );
+            }
+        }
+        *self.last_active_session.lock().unwrap() = Some(session_id.clone());
+        let _ = self.dsh.session_prompt(&session_id, &prompt, None).await?;
+
+        if mode == "sync" {
+            let waited = self.dsh.session_wait(&session_id, 120_000).await?;
+            let reply = waited["output"]
+                .as_str()
+                .or_else(|| waited["assistantText"].as_str())
+                .unwrap_or("")
+                .to_string();
+            return Ok(json!({
+                "sessionId": session_id,
+                "status": "completed",
+                "reply": reply,
+            }));
+        }
+        Ok(json!({ "sessionId": session_id, "status": "queued" }))
+    }
+
+    // ---- Inbound WeCom handling ----
+
+    async fn is_authorized(&self, msg: &WeComInboundMessage, ch_cfg: &WeComChannelConfig) -> bool {
+        if msg.chat_type == "group" {
+            match ch_cfg.group_policy {
+                GroupPolicy::Disabled => return false,
+                GroupPolicy::Allowlist => {
+                    if !ch_cfg.group_allow_from.contains(&msg.chat_id) {
+                        return false;
+                    }
+                }
+                GroupPolicy::Open => {}
+            }
+        }
+        let policy = self.config.read().await.policy.clone();
+        if ch_cfg.allow_all_users || policy.allow_all_users {
+            return true;
+        }
+        let mut allowed = ch_cfg.allowed_user_ids.clone();
+        if let Some(wild) = policy.allowed_user_ids.get("*") {
+            allowed.extend(wild.clone());
+        }
+        if let Some(ch_list) = policy.allowed_user_ids.get(&ch_cfg.id) {
+            allowed.extend(ch_list.clone());
+        }
+        if allowed.is_empty() {
+            return false; // fail closed
+        }
+        allowed.contains(&msg.user_id)
+    }
+
+    async fn handle_inbound_message(self: &Arc<Self>, msg: WeComInboundMessage) {
+        let Some(ch) = self.get_channel(&msg.channel_id).await else {
+            return;
+        };
+        let ch_cfg = ch.current_config();
+        if !self.is_authorized(&msg, &ch_cfg).await {
+            self.audit
+                .record(
+                    "warn",
+                    "wecom",
+                    &msg.user_id,
+                    format!("拒绝未授权用户消息 ({})", ch_cfg.name),
+                    Some(json!({ "chatType": msg.chat_type, "chatId": msg.chat_id })),
+                )
+                .await;
+            let _ = ch
+                .reply_markdown(
+                    &msg.frame,
+                    &msg.chat_id,
+                    &format_error_block(
+                        "当前账号未获授权",
+                        &format!("账号 `{}` 不在机器人白名单中", msg.user_id),
+                        Some("请在 DSH Bot 桌面端 → 企业微信 / 安全策略中添加授权。"),
+                    ),
+                )
+                .await;
+            return;
+        }
+
+        let chat_key = BotRegistry::make_chat_key(&msg.channel_id, &msg.chat_type, &msg.chat_id);
+
+        if self.approvals.has_pending_for_chat(&chat_key) {
+            let (handled, summary) = self.approvals.try_handle_text(&chat_key, &msg.text);
+            if handled {
+                if let Some(s) = summary {
+                    let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &s).await;
+                }
+                return;
+            }
+        }
+
+        if self.questions.has_pending_for_chat(&chat_key) {
+            let (handled, summary) = self.questions.try_handle_text(&chat_key, &msg.text);
+            if handled {
+                if let Some(s) = summary {
+                    let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &s).await;
+                }
+                return;
+            }
+        }
+
+        let escape_enabled = self.config.read().await.policy.escape_commands_enabled;
+        if escape_enabled {
+            if let Some(esc) = parse_escape_command(&msg.text) {
+                self.handle_escape_command(esc, &msg, &chat_key, &ch).await;
+                return;
+            }
+        }
+
+        let immediate = !msg.attachments.is_empty();
+        if let Some(merger) = self.merger.lock().unwrap().clone() {
+            merger.push(chat_key, msg.text.clone(), msg, immediate);
+        }
+    }
+
+    async fn handle_card_event(&self, evt: WeComCardEvent) {
+        let Some(ch) = self.get_channel(&evt.channel_id).await else {
+            return;
+        };
+        let (handled, summary) = self.approvals.try_handle_card_key(&evt.event_key);
+        if handled {
+            self.audit
+                .record(
+                    "info",
+                    "approval",
+                    &evt.user_id,
+                    format!("企微卡片审批：{}", summary.as_deref().unwrap_or(&evt.event_key)),
+                    None,
+                )
+                .await;
+            if let Some(s) = summary {
+                let _ = ch.reply_markdown(&evt.frame, &evt.chat_id, &s).await;
+            }
+            return;
+        }
+        let (q_handled, q_summary) = self.questions.try_handle_card_key(&evt.event_key);
+        if q_handled {
+            if let Some(s) = q_summary {
+                let _ = ch.reply_markdown(&evt.frame, &evt.chat_id, &s).await;
+            }
+        }
+    }
+
+    async fn handle_escape_command(
+        &self,
+        cmd: EscapeCommand,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+    ) {
+        let binding = self.bots.lock().unwrap().get_binding(chat_key);
+        let ch_cfg = ch.current_config();
+        let bot = self.resolve_bot_for_channel(binding.as_ref(), &ch_cfg);
+
+        match cmd {
+            EscapeCommand::Stop => {
+                if let Some(sid) = binding.as_ref().and_then(|b| b.session_id.as_deref()) {
+                    self.dispatcher.abort_stream(sid);
+                    let _ = self.dsh.session_cancel(sid).await;
+                    self.audit
+                        .record("info", "escape", &msg.user_id, format!("执行 /stop 中止会话 {sid}"), None)
+                        .await;
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            "🛑 **已中止当前任务**\n原因：收到 `/stop` 指令\n👉 直接发新消息即可开始下一轮。",
+                        )
+                        .await;
+                } else {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            "ℹ️ **当前没有正在执行的任务**\n👉 直接发消息就能开始新一轮。",
+                        )
+                        .await;
+                }
+            }
+            EscapeCommand::Reset => {
+                if let Some(sid) = binding.as_ref().and_then(|b| b.session_id.as_deref()) {
+                    self.dispatcher.abort_stream(sid);
+                    self.injected_sessions.lock().unwrap().remove(sid);
+                }
+                let _ = self.bots.lock().unwrap().clear_binding_session(chat_key);
+                self.audit
+                    .record("info", "escape", &msg.user_id, format!("执行 /reset 重置会话 ({})", bot.name), None)
+                    .await;
+                let _ = ch
+                    .reply_markdown(
+                        &msg.frame,
+                        &msg.chat_id,
+                        &format!(
+                            "♻️ **已开启干净上下文**\n- 保留：长期记忆 `MEMORY.md` / 人设 `SOUL.md`\n- 清空：本会话的对话历史\n\n👉 直接发消息继续和 **{}** 对话。",
+                            bot.name
+                        ),
+                    )
+                    .await;
+            }
+            EscapeCommand::Status => {
+                let st = ch.status();
+                let dsh_st = self.dsh_status().await;
+                let model = binding
+                    .as_ref()
+                    .and_then(|b| b.override_model.as_ref())
+                    .or(bot.default_model.as_ref())
+                    .map(|m| format!("{}/{}", m.provider, m.model))
+                    .unwrap_or_else(|| "跟随 DSH 默认".into());
+                let cwd = resolve_effective_cwd(binding.as_ref(), &bot);
+                let sid = binding
+                    .as_ref()
+                    .and_then(|b| b.session_id.as_deref())
+                    .unwrap_or("尚未创建");
+                let text = format!(
+                    "### 📊 DSH Bot 状态快照\n\n- DSH 引擎：{}\n- 企微通道：{}（{}）\n- 当前 Bot：**{}**（`{}` / {}）\n- 绑定会话：`{sid}`\n- 工作目录：`{cwd}`\n- 模型：`{model}`\n- 权限预设：`{}`\n- 待处理：审批 {} 条 · 提问 {} 条\n\n> 💡 平时无需输入任何斜杠命令，直接用自然语言告诉我需求即可。",
+                    if dsh_st.state == DshConnectionState::Connected { "🟢 已连接" } else { "🔴 未连接" },
+                    st.name,
+                    if st.state == crate::wecom::ChannelConnectionState::Connected { "🟢 已连接" } else { "🔴 未连接" },
+                    bot.name,
+                    bot.id,
+                    bot.role,
+                    bot.permission_preset.as_str(),
+                    self.approvals.pending_count(),
+                    self.questions.pending_count(),
+                );
+                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &text).await;
+            }
+        }
+    }
+
+    async fn dispatch_merged_message(
+        &self,
+        merged_text: String,
+        msg: WeComInboundMessage,
+        items: Vec<WeComInboundMessage>,
+    ) {
+        let Some(ch) = self.get_channel(&msg.channel_id).await else {
+            return;
+        };
+        if !self.dsh.is_connected() {
+            let _ = ch
+                .reply_markdown(
+                    &msg.frame,
+                    &msg.chat_id,
+                    &format_error_block(
+                        "DSH 引擎未连接",
+                        "DSH Bot 桌面端尚未连接到 dsh web",
+                        Some("请在桌面端「DSH 连接」页启动托管 dsh web 或粘贴外部链接接入。"),
+                    ),
+                )
+                .await;
+            return;
+        }
+
+        let chat_key = BotRegistry::make_chat_key(&msg.channel_id, &msg.chat_type, &msg.chat_id);
+        let ch_cfg = ch.current_config();
+        let existing_binding = self.bots.lock().unwrap().get_binding(&chat_key);
+        let bot = self.resolve_bot_for_channel(existing_binding.as_ref(), &ch_cfg);
+        let binding = match existing_binding {
+            Some(b) => b,
+            None => {
+                let created = ChatBinding {
+                    chat_key: chat_key.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    chat_type: msg.chat_type.clone(),
+                    chat_id: msg.chat_id.clone(),
+                    user_id: Some(msg.user_id.clone()),
+                    bot_id: bot.id.clone(),
+                    session_id: None,
+                    override_cwd: None,
+                    override_model: None,
+                    updated_at: Utc::now().to_rfc3339(),
+                };
+                match self.bots.lock().unwrap().upsert_binding(created.clone()) {
+                    Ok(b) => b,
+                    Err(_) => created,
+                }
+            }
+        };
+
+        let mut parts = Vec::new();
+        if let Some(q) = msg.quote_text.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("> 引用消息：{q}"));
+        }
+        if !merged_text.trim().is_empty() {
+            parts.push(merged_text.trim().to_string());
+        }
+        for item in &items {
+            for att in &item.attachments {
+                if let Some(lp) = &att.local_path {
+                    parts.push(format!(
+                        "[收到企微{:?}附件：{}，本地路径：{lp}]",
+                        att.kind,
+                        att.filename.as_deref().unwrap_or("attachment")
+                    ));
+                } else if let Some(err) = &att.error {
+                    parts.push(format!("[企微{:?}附件下载失败：{err}]", att.kind));
+                }
+            }
+        }
+        let final_text = parts.join("\n\n").trim().to_string();
+        if final_text.is_empty() {
+            return;
+        }
+
+        let session_id = match self.ensure_session_for_binding(&binding, &bot).await {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = ch
+                    .reply_markdown(
+                        &msg.frame,
+                        &msg.chat_id,
+                        &format_error_block("创建 DSH 会话失败", &err.to_string(), None),
+                    )
+                    .await;
+                return;
+            }
+        };
+
+        // Prepend Bot context block on first turn or after persona/memory update
+        let should_inject = self.injected_sessions.lock().unwrap().insert(session_id.clone());
+        let outgoing = if should_inject {
+            let max_mem = self.config.read().await.policy.memory_index_max_chars;
+            let cwd = resolve_effective_cwd(Some(&binding), &bot);
+            let model_label = binding
+                .override_model
+                .as_ref()
+                .or(bot.default_model.as_ref())
+                .map(|m| format!("{}/{}", m.provider, m.model));
+            let ctx_block = {
+                let reg = self.bots.lock().unwrap();
+                let mut mem = self.memory.lock().unwrap();
+                build_bot_context_prompt(
+                    PromptContextInfo {
+                        bot: &bot,
+                        binding: Some(&binding),
+                        session_id: &session_id,
+                        cwd: Some(&cwd),
+                        model_label: model_label.as_deref(),
+                        max_memory_chars: max_mem,
+                    },
+                    &reg,
+                    &mut mem,
+                )
+            };
+            format!("{ctx_block}\n\n{final_text}")
+        } else {
+            final_text
+        };
+
+        let _ = self.dsh.ensure_follow_session(&session_id).await;
+        self.dispatcher
+            .register_turn_target(&session_id, &ch, &msg.chat_id, msg.frame.clone());
+        *self.last_active_session.lock().unwrap() = Some(session_id.clone());
+
+        if let Err(err) = self.dsh.session_prompt(&session_id, &outgoing, None).await {
+            self.dispatcher.abort_stream(&session_id);
+            let _ = ch
+                .reply_markdown(
+                    &msg.frame,
+                    &msg.chat_id,
+                    &format_error_block("这条消息没能送进 DSH", &err.to_string(), None),
+                )
+                .await;
+        }
+    }
+
+    fn resolve_bot_for_channel(&self, binding: Option<&ChatBinding>, cfg: &WeComChannelConfig) -> BotProfile {
+        let reg = self.bots.lock().unwrap();
+        if let Some(bid) = binding.map(|b| b.bot_id.as_str()) {
+            if let Some(b) = reg.get_bot(Some(bid)) {
+                return b;
+            }
+        }
+        if !cfg.default_bot_id.is_empty() {
+            if let Some(b) = reg.get_bot(Some(&cfg.default_bot_id)) {
+                return b;
+            }
+        }
+        reg.get_main_bot()
+    }
+
+    // ---- DSH `$events` & `session/follow` pump ----
+
+    fn spawn_dsh_event_loop(self: &Arc<Self>) {
+        let mut rx = self.dsh.subscribe();
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let evt = match rx.recv().await {
+                    Ok(e) => e,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                match evt {
+                    DshInboundEvent::Ready { host_home, .. } => {
+                        me.set_dsh_state(
+                            DshConnectionState::Connected,
+                            None,
+                            &format!("已连接（{host_home}）"),
+                        );
+                    }
+                    DshInboundEvent::Disconnected { reason } => {
+                        let mode = me.config.read().await.dsh.mode;
+                        let detail = if mode == DshConnectionMode::DesktopBridge {
+                            format!("DSH Desktop 桥接已断开，等待插件重连：{reason}")
+                        } else {
+                            format!("连接断开，自动重连中：{reason}")
+                        };
+                        me.set_dsh_state(
+                            DshConnectionState::Disconnected,
+                            Some(reason.clone()),
+                            &detail,
+                        );
+                    }
+                    DshInboundEvent::StreamItem { stream_id, value } => {
+                        let Some(session_id) = me.dsh.lookup_session_for_stream(&stream_id) else {
+                            continue;
+                        };
+                        let channels_snapshot = me.channels.read().await.clone();
+                        if let Some((sid, body)) = me
+                            .dispatcher
+                            .handle_follow_item(&session_id, &value, |cid| {
+                                channels_snapshot.get(cid).cloned()
+                            })
+                            .await
+                        {
+                            // Check if this turn belonged to a scheduled reminder push
+                            let pending = me.schedules.lock().await.pop_pending_for_push(&sid);
+                            if let Some(b) = pending {
+                                if b.push_mode != crate::schedule::SchedulePushMode::Silent {
+                                    if let Some(ch) = channels_snapshot.get(&b.channel_id) {
+                                        let payload = format_schedule_push_markdown(&b, &body);
+                                        match ch.proactive_send_markdown(&b.chat_id, &payload).await {
+                                            Ok(_) => {
+                                                me.schedules.lock().await.record_push_outcome(&b.schedule_id, true, None);
+                                            }
+                                            Err(e) => {
+                                                me.schedules.lock().await.record_push_outcome(
+                                                    &b.schedule_id,
+                                                    false,
+                                                    Some(e.to_string()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Also detect reminder entering session inbox
+                        if value["event"]["type"].as_str() == Some("user/message") {
+                            let src = &value["event"]["source"];
+                            if src["kind"].as_str() == Some("schedule") {
+                                if let Some(sched_id) = src["scheduleId"].as_str() {
+                                    me.schedules.lock().await.mark_delivery_pending(&session_id, sched_id);
+                                }
+                            }
+                        }
+                    }
+                    DshInboundEvent::StreamEnded { stream_id, .. } => {
+                        me.dsh.forget_follow_stream(&stream_id);
+                    }
+                    DshInboundEvent::Waterfall {
+                        event,
+                        event_id,
+                        agent_id: _,
+                        request,
+                    } => {
+                        let me2 = me.clone();
+                        tokio::spawn(async move {
+                            me2.handle_dsh_waterfall(event, event_id, request).await;
+                        });
+                    }
+                    DshInboundEvent::CancelWaterfall { event_id } => {
+                        if let Some(aid) = me.pending_approval_events.lock().unwrap().remove(&event_id) {
+                            me.approvals.cancel_by_id(&aid);
+                        }
+                        if let Some(cid) = me.pending_question_events.lock().unwrap().remove(&event_id) {
+                            me.questions.cancel_by_call_id(&cid);
+                        }
+                    }
+                    DshInboundEvent::Emit { .. } => {}
+                }
+            }
+        });
+    }
+
+    async fn handle_dsh_waterfall(&self, event: String, event_id: String, request: Value) {
+        let session_id = request["sessionId"]
+            .as_str()
+            .or_else(|| request["agent"]["session"]["id"].as_str())
+            .or_else(|| request["wait"]["sessionId"].as_str());
+        let meta = self.get_session_meta(session_id);
+        let (Some(chat_key), Some(channel_id), Some(chat_id)) = (
+            meta.as_ref().and_then(|m| m.chat_key.clone()),
+            meta.as_ref().and_then(|m| m.channel_id.clone()),
+            meta.as_ref().and_then(|m| m.chat_id.clone()),
+        ) else {
+            let _ = self
+                .dsh
+                .reply_remote_event(&event_id, RemoteEventOutcome::Next)
+                .await;
+            return;
+        };
+
+        if event == "approval/request" {
+            let tool_name = request["toolName"]
+                .as_str()
+                .or_else(|| request["tool"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let reason = request["reason"]
+                .as_str()
+                .unwrap_or("Agent 请求执行需要审批的操作")
+                .to_string();
+            let appr_id = self.approvals.next_id();
+            self.pending_approval_events
+                .lock()
+                .unwrap()
+                .insert(event_id.clone(), appr_id.clone());
+            let (appr_id, decision) = self
+                .approvals
+                .request(ApprovalRequest {
+                    id: Some(appr_id),
+                    chat_key,
+                    channel_id: channel_id.clone(),
+                    chat_id: chat_id.clone(),
+                    title: format!(
+                        "工具审批：{}",
+                        if tool_name.is_empty() { "敏感操作" } else { &tool_name }
+                    ),
+                    reason,
+                    tool_name: if tool_name.is_empty() { None } else { Some(tool_name.clone()) },
+                    danger: None,
+                    fields: vec![
+                        crate::wecom::TemplateCardField {
+                            key: "会话".into(),
+                            value: session_id.unwrap_or("—").into(),
+                        },
+                        crate::wecom::TemplateCardField {
+                            key: "通道".into(),
+                            value: channel_id,
+                        },
+                    ],
+                })
+                .await;
+            self.pending_approval_events.lock().unwrap().remove(&event_id);
+            let _ = appr_id;
+            let outcome = match decision {
+                ApprovalDecision::AllowedOnce => RemoteEventOutcome::Result {
+                    value: Some(json!("allowed-once")),
+                },
+                ApprovalDecision::Rejected => RemoteEventOutcome::Result {
+                    value: Some(json!("rejected")),
+                },
+                ApprovalDecision::Cancelled => RemoteEventOutcome::Result {
+                    value: Some(json!("cancelled")),
+                },
+                ApprovalDecision::Timeout => RemoteEventOutcome::Next,
+            };
+            let _ = self.dsh.reply_remote_event(&event_id, outcome).await;
+            return;
+        }
+
+        if event == "user-questions/request" {
+            let call_id = request["wait"]["callId"].as_str().map(str::to_string);
+            let items: Vec<QuestionPromptItem> = request["questions"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .map(|(i, q)| QuestionPromptItem {
+                            id: q["id"]
+                                .as_str()
+                                .or_else(|| q["header"].as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("q{}", i + 1)),
+                            question: q["question"]
+                                .as_str()
+                                .or_else(|| q["prompt"].as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            header: q["header"].as_str().map(str::to_string),
+                            options: q["options"]
+                                .as_array()
+                                .map(|opts| {
+                                    opts.iter()
+                                        .map(|o| QuestionOption {
+                                            label: o["label"]
+                                                .as_str()
+                                                .or_else(|| o["value"].as_str())
+                                                .or_else(|| o.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                            description: o["description"].as_str().map(str::to_string),
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            multi_select: q["multiSelect"].as_bool().unwrap_or(false),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if items.is_empty() {
+                let _ = self
+                    .dsh
+                    .reply_remote_event(&event_id, RemoteEventOutcome::Next)
+                    .await;
+                return;
+            }
+            if let Some(cid) = &call_id {
+                self.pending_question_events
+                    .lock()
+                    .unwrap()
+                    .insert(event_id.clone(), cid.clone());
+            }
+            let res = self
+                .questions
+                .ask(chat_key, channel_id, chat_id, items.clone(), call_id)
+                .await;
+            self.pending_question_events.lock().unwrap().remove(&event_id);
+
+            let outcome = match res {
+                QuestionOutcome::Answered(map) => {
+                    let answers: Vec<Value> = items
+                        .iter()
+                        .map(|it| {
+                            let selected: Vec<String> = map
+                                .get(&it.id)
+                                .map(|s| {
+                                    s.split(',')
+                                        .map(str::trim)
+                                        .filter(|x| !x.is_empty())
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            json!({ "id": it.id, "selected": selected })
+                        })
+                        .collect();
+                    RemoteEventOutcome::Result {
+                        value: Some(json!({ "answers": answers })),
+                    }
+                }
+                QuestionOutcome::Cancelled | QuestionOutcome::Timeout => RemoteEventOutcome::Next,
+            };
+            let _ = self.dsh.reply_remote_event(&event_id, outcome).await;
+            return;
+        }
+
+        let _ = self
+            .dsh
+            .reply_remote_event(&event_id, RemoteEventOutcome::Next)
+            .await;
+    }
+}
+
+struct GatewayWeComCallbacks {
+    gw: Arc<GatewayService>,
+}
+
+#[async_trait]
+impl WeComCallbacks for GatewayWeComCallbacks {
+    async fn on_message(&self, msg: WeComInboundMessage) {
+        self.gw.handle_inbound_message(msg).await;
+    }
+
+    async fn on_card_event(&self, evt: WeComCardEvent) {
+        self.gw.handle_card_event(evt).await;
+    }
+
+    async fn on_enter_chat(&self, evt: WeComEnterChatEvent) {
+        let Some(ch) = self.gw.get_channel(&evt.channel_id).await else {
+            return;
+        };
+        let cfg = ch.current_config();
+        let bot = self.gw.resolve_bot_for_channel(None, &cfg);
+        let welcome = format!(
+            "👋 你好！我是 **{}**（{}）。\n\n直接说你想让我做什么就行，**不用记斜杠命令**：\n- 切项目 / 换模型 → 「切到 demo 项目」「换成 deepseek」\n- 接管网页端对话 → 「把刚才那个会话接过来」\n- 记住偏好 → 「以后都用 pnpm」\n- 定时巡检 → 「每天 9 点报一次磁盘占用」\n- 找人协作 → 「让审查 Bot 看下这段代码」\n\n---\n> 极端情况保留硬中断逃生命令：`/stop`、`/reset`、`/status`",
+            bot.name, bot.role
+        );
+        let _ = ch.reply_markdown(&evt.frame, &evt.user_id, &welcome).await;
+    }
+
+    fn on_status_change(&self, _status: ChannelStatusSnapshot) {
+        self.gw.notify_state_changed("channels");
+    }
+}
+
+/// Read workspaces registered in `$DSH_HOME/storages/workspace.json` (ordered by `global.workspaceIds`).
+pub fn load_local_dsh_workspaces(dsh_home: &Path) -> Vec<crate::dsh::DshWorkspaceInfo> {
+    let path = dsh_home.join("storages").join("workspace.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(table) = val["tables"]["workspaces"].as_object() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_entry = |id: &str, entry: &Value| {
+        if !seen.insert(id.to_string()) {
+            return;
+        }
+        let Some(ws_path) = entry["path"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        let name = entry["title"]
+            .as_str()
+            .or_else(|| entry["name"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                Path::new(ws_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(ws_path)
+                    .to_string()
+            });
+        out.push(crate::dsh::DshWorkspaceInfo {
+            id: id.to_string(),
+            name,
+            path: ws_path.to_string(),
+        });
+    };
+
+    if let Some(order) = val["global"]["workspaceIds"].as_array() {
+        for id_val in order {
+            if let Some(id) = id_val.as_str() {
+                if let Some(entry) = table.get(id) {
+                    push_entry(id, entry);
+                }
+            }
+        }
+    }
+    for (id, entry) in table {
+        push_entry(id, entry);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_local_dsh_workspaces_in_global_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage_dir = dir.path().join("storages");
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let fixture = json!({
+            "unit": { "name": "workspace", "version": 2 },
+            "global": {
+                "workspaceIds": ["ws-b", "ws-a"]
+            },
+            "tables": {
+                "workspaces": {
+                    "ws-a": { "path": "E:\\projects\\alpha", "title": "alpha" },
+                    "ws-b": { "path": "E:\\dsh-bot", "title": "dsh-bot" },
+                    "ws-c": { "path": "E:\\projects\\temp" }
+                }
+            }
+        });
+        std::fs::write(
+            storage_dir.join("workspace.json"),
+            serde_json::to_string_pretty(&fixture).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_local_dsh_workspaces(dir.path());
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].id, "ws-b");
+        assert_eq!(loaded[0].name, "dsh-bot");
+        assert_eq!(loaded[1].id, "ws-a");
+        assert_eq!(loaded[1].name, "alpha");
+        assert_eq!(loaded[2].id, "ws-c");
+        assert_eq!(loaded[2].name, "temp");
+    }
+}

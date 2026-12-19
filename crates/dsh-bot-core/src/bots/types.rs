@@ -1,0 +1,180 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PermissionPresetId {
+    #[serde(rename = "read-only")]
+    ReadOnly,
+    #[serde(rename = "workspace-write")]
+    #[default]
+    WorkspaceWrite,
+    #[serde(rename = "danger-full-access")]
+    DangerFullAccess,
+}
+
+impl PermissionPresetId {
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::WorkspaceWrite => 1,
+            Self::DangerFullAccess => 2,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::DangerFullAccess => "danger-full-access",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "read-only" => Some(Self::ReadOnly),
+            "workspace-write" => Some(Self::WorkspaceWrite),
+            "danger-full-access" => Some(Self::DangerFullAccess),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolGroupKey {
+    Control,
+    Memory,
+    Schedule,
+    Collab,
+    Files,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotModelSelection {
+    pub provider: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotAvatar {
+    pub emoji: String,
+    pub color: String,
+}
+
+impl Default for BotAvatar {
+    fn default() -> Self {
+        Self {
+            emoji: "🤖".to_string(),
+            color: "#3b82f6".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotToolGroups {
+    #[serde(default = "default_true")]
+    pub control: bool,
+    #[serde(default = "default_true")]
+    pub memory: bool,
+    #[serde(default = "default_true")]
+    pub schedule: bool,
+    #[serde(default = "default_true")]
+    pub collab: bool,
+    #[serde(default = "default_true")]
+    pub files: bool,
+}
+
+impl Default for BotToolGroups {
+    fn default() -> Self {
+        Self {
+            control: true,
+            memory: true,
+            schedule: true,
+            collab: true,
+            files: true,
+        }
+    }
+}
+
+impl BotToolGroups {
+    pub fn is_enabled(&self, key: ToolGroupKey) -> bool {
+        match key {
+            ToolGroupKey::Control => self.control,
+            ToolGroupKey::Memory => self.memory,
+            ToolGroupKey::Schedule => self.schedule,
+            ToolGroupKey::Collab => self.collab,
+            ToolGroupKey::Files => self.files,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub avatar: BotAvatar,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<BotModelSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<String>,
+    #[serde(default)]
+    pub permission_preset: PermissionPresetId,
+    #[serde(default)]
+    pub tool_groups: BotToolGroups,
+    #[serde(default)]
+    pub memory_consolidation_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consolidation_cron: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBinding {
+    pub chat_key: String,
+    pub channel_id: String,
+    pub chat_type: String,
+    pub chat_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    pub bot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_model: Option<BotModelSelection>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotActor {
+    Human,
+    Bot { bot_id: String, is_main: bool },
+}
+
+pub const DEFAULT_MAIN_SOUL: &str = r#"# 角色定位
+你是团队的主助理（Main Bot），长期运行在用户本机的 DSH Bot 桌面应用中，通过企业微信随时接受指挥并操控 DeepSeek Harness (dsh)。
+
+# 工作风格
+- 像靠谱的数字同事一样直接用中文沟通，结论先行、简洁清晰、少废话。
+- 用户无需输入任何斜杠命令：当用户用自然语言表达切换项目/目录、更换模型、查找或接管历史会话、压缩上下文、停止任务、记住偏好、设定时提醒、或安排其他专家 Bot 协作时，主动调用对应 MCP 工具直接完成。
+- 涉及高风险操作（删除、越界目录、提权到完全访问）时，尊重审批流程并简洁说明风险与原因。
+- 积极维护人类可读的 Markdown 记忆：记住用户反复提及的偏好、项目约定和重要决定。
+"#;
+
+fn default_true() -> bool {
+    true
+}
