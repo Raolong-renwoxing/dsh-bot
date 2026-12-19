@@ -515,6 +515,10 @@ mod tests {
             session_id: Some("sess-123".into()),
             override_cwd: None,
             override_model: None,
+            workspace_id: None,
+            workspace_path: None,
+            harness_id: "dsh".into(),
+            last_route_at: None,
             updated_at: String::new(),
         })
         .unwrap();
@@ -524,4 +528,18 @@ mod tests {
         assert_eq!(rebound.bot_id, "main");
         assert!(rebound.session_id.is_none());
     }
+    #[test]
+    fn old_binding_json_without_routing_fields_loads() {
+        let raw = r#"[{
+            "chatKey":"wecom:single:u1","channelId":"c1","chatType":"single",
+            "chatId":"u1","userId":"u1","botId":"main","sessionId":"s1",
+            "updatedAt":"2026-01-01T00:00:00Z"
+        }]"#;
+        let list: Vec<ChatBinding> = serde_json::from_str(raw).unwrap();
+        assert_eq!(list[0].harness_id, "dsh");
+        assert!(list[0].workspace_id.is_none());
+        assert!(list[0].workspace_path.is_none());
+        assert!(list[0].last_route_at.is_none());
+    }
+
 }

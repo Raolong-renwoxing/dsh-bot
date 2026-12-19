@@ -156,6 +156,20 @@ pub struct ChatBinding {
     pub override_cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub override_model: Option<BotModelSelection>,
+    /// Bridge routing pointer: which workspace this chat currently points
+    /// at. Optional so old chat-bindings.json files keep loading; the
+    /// session remains the execution target, this is the switch target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    /// Which harness executes for this chat. Only "dsh" exists today;
+    /// recorded now so a future Claude Code/Codex adapter is a data
+    /// change, not a binding-format migration.
+    #[serde(default = "default_harness_id")]
+    pub harness_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_route_at: Option<String>,
     pub updated_at: String,
 }
 
@@ -177,4 +191,8 @@ pub const DEFAULT_MAIN_SOUL: &str = r#"# 角色定位
 
 fn default_true() -> bool {
     true
+}
+
+pub fn default_harness_id() -> String {
+    "dsh".to_string()
 }

@@ -12,3 +12,12 @@ acl-recovery/
 .env
 .env.*
 *.local
+
+# Local runtime state: contains channel secrets, translator API key,
+# chat bindings and audit logs. Never commit these.
+app-config.json
+bots.json
+chat-bindings.json
+audit.jsonl
+config.json
+state.json

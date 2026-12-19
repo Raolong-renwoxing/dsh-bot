@@ -9,8 +9,11 @@ use crate::fs_util::atomic_write_json;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum GroupPolicy {
-    #[default]
     Open,
+    /// New channels default to allowlist: unbound groups get no response
+    /// until the owner binds a user/group. Existing saved configs keep
+    /// whatever they already have.
+    #[default]
     Allowlist,
     Disabled,
 }
@@ -167,6 +170,10 @@ pub struct AppConfig {
     pub policy: PolicyConfig,
     #[serde(default)]
     pub channels: Vec<WeComChannelConfig>,
+    /// Bot-owned small-model translator. Independent from any harness
+    /// connector; absent in old app-config.json files, hence the default.
+    #[serde(default)]
+    pub translator: TranslatorConfig,
 }
 
 impl AppConfig {
@@ -181,6 +188,80 @@ impl AppConfig {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         atomic_write_json(path, self)
+    }
+}
+
+/// OpenAI-compatible small-model ("translator") configuration.
+///
+/// The translator only turns user language into a structured routing
+/// command and polishes the final reply. It never executes work itself.
+/// `enabled` defaults to false and an empty `api_key`/`base_url`/`model`
+/// also disables API calls, so an unconfigured install silently uses the
+/// deterministic rule router. The UI flips `enabled` on as soon as the
+/// user saves a provider preset + key ("配好即启用").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslatorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Preset id chosen in the UI (deepseek/qwen/openai/openrouter/custom).
+    /// Informational only; the wire protocol is always OpenAI-compatible.
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    /// Stored in app-config.json like the other channel secrets today.
+    /// Never sent back to the frontend in full (see Tauri commands).
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_translator_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Polish the final text reply. Facts (paths/numbers/errors) are
+    /// verified unchanged before a polished reply is used.
+    #[serde(default = "default_true")]
+    pub polish_output: bool,
+    /// Below this confidence a model-proposed switch needs confirmation.
+    #[serde(default = "default_translator_min_confidence")]
+    pub min_confidence: f64,
+}
+
+impl Default for TranslatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            timeout_ms: default_translator_timeout_ms(),
+            polish_output: true,
+            min_confidence: default_translator_min_confidence(),
+        }
+    }
+}
+
+impl TranslatorConfig {
+    /// True only when an API call is actually possible. Anything else
+    /// means "use the rule router", never an error for the user.
+    pub fn is_ready(&self) -> bool {
+        self.enabled
+            && !self.base_url.trim().is_empty()
+            && !self.model.trim().is_empty()
+            && !self.api_key.trim().is_empty()
+    }
+
+    pub fn clamped_timeout_ms(&self) -> u64 {
+        self.timeout_ms.clamp(500, 30_000)
+    }
+
+    pub fn clamped_min_confidence(&self) -> f64 {
+        if self.min_confidence.is_finite() {
+            self.min_confidence.clamp(0.0, 1.0)
+        } else {
+            default_translator_min_confidence()
+        }
     }
 }
 
@@ -321,6 +402,12 @@ fn default_max_bot_hops() -> u32 {
 fn default_memory_index_max_chars() -> usize {
     4000
 }
+fn default_translator_timeout_ms() -> u64 {
+    6_000
+}
+fn default_translator_min_confidence() -> f64 {
+    0.72
+}
 
 #[cfg(test)]
 mod tests {
@@ -331,6 +418,15 @@ mod tests {
         assert_eq!(mask_secret_id(""), "");
         assert_eq!(mask_secret_id("123456"), "***");
         assert_eq!(mask_secret_id("abcdef123456"), "abc***456");
+    }
+
+    #[test]
+    fn old_app_config_without_translator_still_loads() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.translator.enabled);
+        assert!(!cfg.translator.is_ready());
+        assert!(cfg.translator.polish_output);
+        assert_eq!(cfg.translator.timeout_ms, 6_000);
     }
 
     #[test]
