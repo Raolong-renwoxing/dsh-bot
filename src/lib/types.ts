@@ -67,7 +67,7 @@ export interface BotProfile {
   name: string
   role: string
   description: string
-  avatar: { emoji: string; color: string }
+  avatar: { emoji: string; color: string; avatarId?: string }
   isMain: boolean
   defaultModel?: { provider: string; model: string; reasoningEffort?: string }
   defaultCwd?: string

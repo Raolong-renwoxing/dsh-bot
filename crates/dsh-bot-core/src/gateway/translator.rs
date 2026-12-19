@@ -172,7 +172,8 @@ pub fn fact_tokens(text: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut push = |token: &str| {
         let token = token.trim().trim_matches(|c: char| matches!(c, '，' | ',' | '。' | '；' | ';' | '：' | ':'));
-        if token.chars().count() >= 2 && !tokens.iter().any(|t| t == token) {
+        let keep = token.chars().count() >= 2 || token.chars().all(|c| c.is_ascii_digit());
+        if keep && !token.is_empty() && !tokens.iter().any(|t| t == token) {
             tokens.push(token.to_string());
         }
     };
@@ -188,8 +189,11 @@ pub fn fact_tokens(text: &str) -> Vec<String> {
             None => break,
         }
     }
-    for word in text.split_whitespace() {
-        let w = word.trim_matches(|c: char| matches!(c, '，' | ',' | '。' | '；' | ';' | '（' | '）' | '(' | ')' | '“' | '”'));
+    // Split on whitespace and CJK punctuation so a fact glued to Chinese
+    // text ("`src/main.rs`，测试") is extracted as the bare path, not the
+    // whole glued chunk.
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '，' | '。' | '；' | '：' | '、')) {
+        let w = word.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '（' | '）' | '(' | ')' | '“' | '”' | '`'));
         if w.contains('/') || w.contains('\\') {
             push(w);
         } else if w.chars().any(|c| c.is_ascii_digit()) {

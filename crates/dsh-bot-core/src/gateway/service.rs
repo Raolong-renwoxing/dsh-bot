@@ -2695,9 +2695,14 @@ pub fn load_local_dsh_workspaces(dsh_home: &Path) -> Vec<crate::dsh::DshWorkspac
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                Path::new(ws_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
+                // Workspace paths may come from Windows (E:\\projects\\temp)
+                // even when this runs elsewhere; split on both separators
+                // instead of Path::file_name, which is platform-specific.
+                ws_path
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(ws_path)
                     .to_string()
             });

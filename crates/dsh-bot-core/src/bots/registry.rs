@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::bots::types::{
     BotActor, BotAvatar, BotModelSelection, BotProfile, BotToolGroups, ChatBinding,
-    PermissionPresetId, DEFAULT_MAIN_SOUL,
+    PermissionPresetId, BUILT_IN_AVATAR_IDS, DEFAULT_MAIN_SOUL,
 };
 use crate::fs_util::{atomic_write_json, atomic_write_text, sanitize_slug};
 
@@ -78,8 +78,11 @@ impl BotRegistry {
             if let Ok(raw) = fs::read_to_string(&self.bots_file) {
                 if let Ok(list) = serde_json::from_str::<Vec<BotProfile>>(&raw) {
                     self.bots.clear();
-                    for bot in list {
+                    for mut bot in list {
                         if !bot.id.is_empty() {
+                            // Old bots.json may lack avatarId or carry an
+                            // unknown one; fall back to the default avatar.
+                            bot.avatar = bot.avatar.normalized();
                             self.bots.insert(bot.id.clone(), bot);
                         }
                     }
@@ -202,10 +205,15 @@ impl BotRegistry {
 
         let now = Utc::now().to_rfc3339();
         let (emoji, color) = AVATAR_PALETTE[self.bots.len() % AVATAR_PALETTE.len()];
-        let avatar = input.avatar.unwrap_or_else(|| BotAvatar {
-            emoji: emoji.to_string(),
-            color: color.to_string(),
-        });
+        let avatar_id = BUILT_IN_AVATAR_IDS[self.bots.len() % BUILT_IN_AVATAR_IDS.len()];
+        let avatar = input
+            .avatar
+            .unwrap_or_else(|| BotAvatar {
+                emoji: emoji.to_string(),
+                color: color.to_string(),
+                avatar_id: Some(avatar_id.to_string()),
+            })
+            .normalized();
 
         let mut tool_groups = BotToolGroups::default();
         if let Some(tg) = input.tool_groups {
@@ -308,7 +316,7 @@ impl BotRegistry {
                 .description
                 .map(|s| s.trim().to_string())
                 .unwrap_or(existing.description),
-            avatar: patch.avatar.unwrap_or(existing.avatar),
+            avatar: patch.avatar.unwrap_or(existing.avatar).normalized(),
             is_main: if matches!(actor, BotActor::Human) {
                 patch.is_main.unwrap_or(existing.is_main)
             } else {
@@ -528,6 +536,79 @@ mod tests {
         assert_eq!(rebound.bot_id, "main");
         assert!(rebound.session_id.is_none());
     }
+    #[test]
+    fn old_bot_json_without_avatar_id_gets_default_and_unknown_falls_back() {
+        let raw = r##"[
+            {"id":"main","name":"主助理","avatar":{"emoji":"🤖","color":"#3b82f6"},
+             "isMain":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"x","name":"X","avatar":{"emoji":"🧠","color":"#8b5cf6","avatarId":"no-such-avatar"},
+             "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}
+        ]"##;
+        let list: Vec<BotProfile> = serde_json::from_str(raw).unwrap();
+        assert!(list[0].avatar.avatar_id.is_none());
+        assert_eq!(
+            list[0].avatar.clone().normalized().avatar_id.as_deref(),
+            Some(crate::bots::types::DEFAULT_AVATAR_ID)
+        );
+        assert_eq!(
+            list[1].avatar.clone().normalized().avatar_id.as_deref(),
+            Some(crate::bots::types::DEFAULT_AVATAR_ID)
+        );
+    }
+
+    #[test]
+    fn avatar_id_round_trips_through_create_update_and_reload() {
+        let dir = tempdir().unwrap();
+        let mut reg = BotRegistry::new(dir.path());
+        reg.load().unwrap();
+        assert_eq!(
+            reg.get_main_bot().avatar.avatar_id.as_deref(),
+            Some(crate::bots::types::DEFAULT_AVATAR_ID)
+        );
+
+        let worker = reg
+            .create_bot(
+                UpsertBotInput {
+                    name: Some("夜巡".into()),
+                    avatar: Some(BotAvatar {
+                        emoji: "🦇".into(),
+                        color: "#334155".into(),
+                        avatar_id: Some("bat-nightwatch".into()),
+                    }),
+                    ..Default::default()
+                },
+                &BotActor::Human,
+            )
+            .unwrap();
+        assert_eq!(worker.avatar.avatar_id.as_deref(), Some("bat-nightwatch"));
+
+        let updated = reg
+            .update_bot(
+                &worker.id,
+                UpsertBotInput {
+                    avatar: Some(BotAvatar {
+                        emoji: "🦇".into(),
+                        color: "#334155".into(),
+                        avatar_id: Some("bogus".into()),
+                    }),
+                    ..Default::default()
+                },
+                &BotActor::Human,
+            )
+            .unwrap();
+        assert_eq!(
+            updated.avatar.avatar_id.as_deref(),
+            Some(crate::bots::types::DEFAULT_AVATAR_ID)
+        );
+
+        let mut reg2 = BotRegistry::new(dir.path());
+        reg2.load().unwrap();
+        assert_eq!(
+            reg2.get_bot(Some(&worker.id)).unwrap().avatar.avatar_id.as_deref(),
+            Some(crate::bots::types::DEFAULT_AVATAR_ID)
+        );
+    }
+
     #[test]
     fn old_binding_json_without_routing_fields_loads() {
         let raw = r#"[{

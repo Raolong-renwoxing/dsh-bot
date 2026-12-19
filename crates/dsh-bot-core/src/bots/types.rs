@@ -56,11 +56,47 @@ pub struct BotModelSelection {
     pub reasoning_effort: Option<String>,
 }
 
+/// Built-in avatar ids shipped with the frontend (see src/lib/avatars.ts,
+/// the single source of truth for name/role/image). Kept in sync by hand:
+/// adding an avatar means adding it there and here.
+pub const DEFAULT_AVATAR_ID: &str = "whale-controller";
+pub const BUILT_IN_AVATAR_IDS: &[&str] = &[
+    "whale-controller",
+    "penguin-detective",
+    "pink-whale-engineer",
+    "octopus-social",
+    "crab-video",
+    "black-fox-terminal",
+    "panda-ops",
+    "sloth-scheduler",
+    "bee-growth",
+    "koala-support",
+    "bat-nightwatch",
+    "dragon-coordinator",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotAvatar {
     pub emoji: String,
     pub color: String,
+    /// Built-in avatar selection. Optional so old bots.json files without
+    /// it keep loading; normalized to a known id (default when missing or
+    /// unknown) by `normalized()` before saving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_id: Option<String>,
+}
+
+impl BotAvatar {
+    pub fn normalized(mut self) -> Self {
+        let known = self
+            .avatar_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| BUILT_IN_AVATAR_IDS.contains(id));
+        self.avatar_id = Some(known.unwrap_or(DEFAULT_AVATAR_ID).to_string());
+        self
+    }
 }
 
 impl Default for BotAvatar {
@@ -68,6 +104,7 @@ impl Default for BotAvatar {
         Self {
             emoji: "🤖".to_string(),
             color: "#3b82f6".to_string(),
+            avatar_id: Some(DEFAULT_AVATAR_ID.to_string()),
         }
     }
 }

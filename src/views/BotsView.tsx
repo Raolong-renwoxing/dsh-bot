@@ -3,6 +3,7 @@ import { Plus, FileText, Brain, Trash2, FolderOpen } from 'lucide-react'
 import { api } from '../lib/api'
 import type { BotProfile, CatalogsView, PermissionPresetId } from '../lib/types'
 import { DirectoryBrowserModal } from './components/DirectoryBrowserModal'
+import { BUILT_IN_AVATARS, DEFAULT_AVATAR_ID, resolveAvatar } from '../lib/avatars'
 
 interface BotDraft {
   id?: string
@@ -11,6 +12,7 @@ interface BotDraft {
   description: string
   emoji: string
   color: string
+  avatarId: string
   isMain: boolean
   modelKey: string
   defaultCwd: string
@@ -42,6 +44,7 @@ export function BotsView(props: {
       description: '',
       emoji: '🧠',
       color: '#38bdf8',
+      avatarId: DEFAULT_AVATAR_ID,
       isMain: false,
       modelKey: '',
       defaultCwd: '',
@@ -58,6 +61,7 @@ export function BotsView(props: {
       description: b.description,
       emoji: b.avatar.emoji,
       color: b.avatar.color,
+      avatarId: resolveAvatar(b.avatar.avatarId).id,
       isMain: b.isMain,
       modelKey: b.defaultModel ? `${b.defaultModel.provider}/${b.defaultModel.model}` : '',
       defaultCwd: b.defaultCwd ?? '',
@@ -85,7 +89,7 @@ export function BotsView(props: {
         name: editing.name.trim(),
         role: editing.role.trim(),
         description: editing.description.trim(),
-        avatar: { emoji: editing.emoji || '🤖', color: editing.color || '#3b82f6' },
+        avatar: { emoji: editing.emoji || '🤖', color: editing.color || '#3b82f6', avatarId: resolveAvatar(editing.avatarId).id },
         isMain: editing.isMain,
         ...(model ? { defaultModel: model } : {}),
         defaultCwd: editing.defaultCwd.trim(),
@@ -122,7 +126,13 @@ export function BotsView(props: {
           <div key={b.id} className="db-card">
             <div className="db-row-between">
               <div className="db-row">
-                <span style={{ fontSize: 22 }}>{b.avatar.emoji}</span>
+                <img
+                  className="db-bot-avatar"
+                  src={resolveAvatar(b.avatar.avatarId).src}
+                  alt={`${b.name} 的头像：${resolveAvatar(b.avatar.avatarId).name}`}
+                  width={44}
+                  height={44}
+                />
                 <div>
                   <strong>{b.name}</strong>
                   <div className="db-kpi-hint">{b.role} · <span className="db-mono">{b.id}</span></div>
@@ -208,6 +218,39 @@ export function BotsView(props: {
               <div className="db-field" style={{ gridColumn: '1 / -1' }}>
                 <label className="db-label">简介</label>
                 <input className="db-input" value={editing.description} onChange={(e) => setEditing({ ...editing, description: e.target.value })} />
+              </div>
+              <div className="db-field" style={{ gridColumn: '1 / -1' }}>
+                <label className="db-label" id="bot-avatar-label">头像</label>
+                <div className="db-row" style={{ alignItems: 'center', marginBottom: 8 }}>
+                  <img
+                    className="db-bot-avatar db-bot-avatar-lg"
+                    src={resolveAvatar(editing.avatarId).src}
+                    alt={`已选头像：${resolveAvatar(editing.avatarId).name}`}
+                    width={56}
+                    height={56}
+                  />
+                  <div>
+                    <strong>{resolveAvatar(editing.avatarId).name}</strong>
+                    <div className="db-kpi-hint">{resolveAvatar(editing.avatarId).role} · 点下面任意一只即可更换</div>
+                  </div>
+                </div>
+                <div className="db-avatar-grid" role="group" aria-labelledby="bot-avatar-label">
+                  {BUILT_IN_AVATARS.map((a) => (
+                    <button
+                      key={a.id}
+                      type="button"
+                      className={`db-avatar-option${editing.avatarId === a.id ? ' db-avatar-option-selected' : ''}`}
+                      aria-pressed={editing.avatarId === a.id}
+                      aria-label={`选择头像 ${a.name}（${a.role}）`}
+                      title={`${a.name} · ${a.role}`}
+                      onClick={() => setEditing({ ...editing, avatarId: a.id })}
+                    >
+                      <img src={a.src} alt="" width={52} height={52} loading="lazy" />
+                      <span>{a.name}</span>
+                      <small>{a.role}</small>
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="db-field" style={{ gridColumn: '1 / -1' }}>
                 <label className="db-label">MCP 工具组开关</label>
