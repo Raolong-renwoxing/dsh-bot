@@ -1,0 +1,787 @@
+//! Bridge-layer routing: decide *where* a message goes before any harness
+//! session sees it.
+//!
+//! Why this lives in the bridge and not in a prompt: the session that
+//! would receive "switch to the camera project and fix the bug" is exactly
+//! the session being switched away from. Letting that session's model call
+//! a switch tool loses the task half of the sentence (the old
+//! `dsh_switch_workspace` receipt literally said "the next message will
+//! enter the new directory"). Here the bridge parses intent, moves the
+//! chat binding pointer, and only then delivers the remaining task text
+//! to the target session.
+//!
+//! This module is pure logic: no I/O, no model calls. The small-model
+//! translator (see `translator.rs`) may *propose* a command, but it is
+//! validated into the same [`RouteDecision`] shape, and any API failure
+//! falls back to [`parse_route`].
+
+use serde::{Deserialize, Serialize};
+
+/// Intent vocabulary shared by the rule router and the model translator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteIntent {
+    QueryCurrent,
+    ListWorkspaces,
+    ListSessions,
+    SwitchWorkspace,
+    SwitchSession,
+    NewSession,
+    SwitchAndTask,
+    Passthrough,
+}
+
+/// A workspace the bridge may route to. `key` is the stable identifier the
+/// model is allowed to echo back (workspace id when known, else path);
+/// the model never invents targets, it only picks from this list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRef {
+    pub key: String,
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+    pub aliases: Vec<String>,
+}
+
+impl WorkspaceRef {
+    pub fn new(id: Option<String>, name: String, path: String) -> Self {
+        let key = id.clone().unwrap_or_else(|| path.clone());
+        let mut aliases = Vec::new();
+        if let Some(base) = path.rsplit(['/', '\\']).find(|s| !s.is_empty()) {
+            if base != name {
+                aliases.push(base.to_string());
+            }
+        }
+        Self { key, id, name, path, aliases }
+    }
+
+    fn match_names(&self) -> Vec<(&str, u8)> {
+        // (text, base score) — exact id/alias beats name/basename.
+        let mut out: Vec<(&str, u8)> = Vec::new();
+        if let Some(id) = &self.id {
+            out.push((id.as_str(), 100));
+        }
+        for alias in &self.aliases {
+            out.push((alias.as_str(), 96));
+        }
+        out.push((self.name.as_str(), 95));
+        out.push((self.path.as_str(), 92));
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRef {
+    pub id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredWorkspace {
+    pub workspace: WorkspaceRef,
+    pub score: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredSession {
+    pub session: SessionRef,
+    pub score: u8,
+}
+
+/// What the bridge should do with one inbound message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RouteDecision {
+    /// Ordinary task: deliver to the currently bound session unchanged.
+    Passthrough,
+    QueryCurrent,
+    ListWorkspaces,
+    ListSessions,
+    SwitchWorkspace { workspace: WorkspaceRef, task: Option<String> },
+    SwitchSession { session: SessionRef, task: Option<String> },
+    NewSession { task: Option<String> },
+    /// Several plausible targets; ask with a numbered list and hold the
+    /// task until the user replies with a number.
+    AmbiguousWorkspace { candidates: Vec<ScoredWorkspace>, task: Option<String> },
+    AmbiguousSession { candidates: Vec<ScoredSession>, task: Option<String> },
+    /// A single model-proposed target below the confidence threshold.
+    ConfirmWorkspace { workspace: WorkspaceRef, task: Option<String> },
+    ConfirmSession { session: SessionRef, task: Option<String> },
+    /// The user clearly asked to switch, but no such target exists.
+    /// Never create a session and never drop the task silently.
+    TargetNotFound { query: String, task: Option<String> },
+}
+
+impl RouteDecision {
+    pub fn intent(&self) -> RouteIntent {
+        match self {
+            RouteDecision::Passthrough => RouteIntent::Passthrough,
+            RouteDecision::QueryCurrent => RouteIntent::QueryCurrent,
+            RouteDecision::ListWorkspaces => RouteIntent::ListWorkspaces,
+            RouteDecision::ListSessions => RouteIntent::ListSessions,
+            RouteDecision::SwitchWorkspace { task, .. }
+            | RouteDecision::SwitchSession { task, .. } => {
+                if task.is_some() {
+                    RouteIntent::SwitchAndTask
+                } else {
+                    match self {
+                        RouteDecision::SwitchSession { .. } => RouteIntent::SwitchSession,
+                        _ => RouteIntent::SwitchWorkspace,
+                    }
+                }
+            }
+            RouteDecision::NewSession { .. } => RouteIntent::NewSession,
+            RouteDecision::AmbiguousWorkspace { .. }
+            | RouteDecision::ConfirmWorkspace { .. }
+            | RouteDecision::TargetNotFound { .. } => RouteIntent::SwitchWorkspace,
+            RouteDecision::AmbiguousSession { .. } | RouteDecision::ConfirmSession { .. } => {
+                RouteIntent::SwitchSession
+            }
+        }
+    }
+
+    /// True when the bridge fully handles the message itself.
+    pub fn is_bridge_handled(&self) -> bool {
+        !matches!(self, RouteDecision::Passthrough)
+    }
+}
+
+const POLITE_PREFIXES: &[&str] = &[
+    "麻烦你", "麻烦", "请帮我", "帮我", "帮忙", "请", "我想", "我要", "能不能", "可以",
+];
+
+const QUERY_CURRENT: &[&str] = &[
+    "当前在哪个项目",
+    "现在在哪个项目",
+    "当前项目",
+    "现在在哪个目录",
+    "当前目录",
+    "当前工作区",
+    "现在是哪个会话",
+    "当前会话",
+    "我现在在哪",
+    "现在在哪",
+    "where am i",
+    "current workspace",
+    "current project",
+];
+
+const LIST_WORKSPACES: &[&str] = &[
+    "有哪些项目",
+    "有什么项目",
+    "项目列表",
+    "列出项目",
+    "列一下项目",
+    "有哪些工作区",
+    "工作区列表",
+    "list workspaces",
+    "list projects",
+];
+
+const LIST_SESSIONS: &[&str] = &[
+    "有哪些会话",
+    "会话列表",
+    "列出会话",
+    "列一下会话",
+    "有哪些对话",
+    "list sessions",
+];
+
+const NEW_SESSION: &[&str] = &[
+    "新开一个会话",
+    "新开会话",
+    "新建一个会话",
+    "新建会话",
+    "开个新会话",
+    "开一个新会话",
+    "重新开一个会话",
+    "新开一个对话",
+    "新建对话",
+    "new session",
+];
+
+/// Strong switch triggers: the user is unambiguously asking to move.
+const STRONG_TRIGGERS: &[&str] = &[
+    "切换到", "切换至", "切到", "切至", "换到", "转到", "switch to", "switch", "go to",
+    "goto",
+];
+
+/// Weak triggers: only a switch when a known target (or 项目/目录 marker)
+/// follows, so "去吃饭" stays an ordinary message.
+const WEAK_TRIGGERS: &[&str] = &["打开", "进入", "去", "到", "open"];
+
+const SESSION_TRIGGERS: &[&str] = &[
+    "切换到会话",
+    "切到会话",
+    "接管会话",
+    "恢复会话",
+    "打开会话",
+    "继续会话",
+    "切回会话",
+    "switch session",
+    "resume session",
+];
+
+const TARGET_SUFFIXES: &[&str] = &["项目里", "目录里", "工作区里", "项目", "目录", "工作区", "repo", "仓库"];
+
+const TASK_STARTERS: &[&str] = &[
+    "然后", "接着", "顺便", "再", "并", "把", "帮我", "帮忙", "做", "修", "看", "查", "写",
+    "改", "跑", "执行", "处理", "完成", "实现", "添加", "删除", "检查", "分析", "生成",
+    "创建", "更新", "运行", "测试", "部署", "提交", "回复", "告诉", "找", "搜", "读",
+    "打开", "继续", "开始", "fix", "run", "check", "add", "update", "create",
+];
+
+fn normalize(text: &str) -> String {
+    text.trim()
+        .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '？' | '?' | '～' | '~'))
+        .trim()
+        .to_string()
+}
+
+fn strip_polite(text: &str) -> &str {
+    let mut rest = text.trim();
+    loop {
+        let mut stripped = false;
+        for prefix in POLITE_PREFIXES {
+            if let Some(next) = rest.strip_prefix(prefix) {
+                rest = next.trim_start();
+                stripped = true;
+            }
+        }
+        if !stripped {
+            return rest;
+        }
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    let lower = haystack.to_lowercase();
+    needles.iter().any(|n| lower.contains(&n.to_lowercase()))
+}
+
+/// Split the text after a matched target into (task). Leading separators,
+/// target suffixes （项目/目录/…) and connectors are consumed; the task
+/// itself is preserved verbatim from its first meaningful character.
+fn extract_task(after_target: &str) -> Option<String> {
+    let mut rest = after_target.trim_start();
+    loop {
+        let before = rest;
+        rest = rest.trim_start_matches(|c: char| {
+            matches!(c, '，' | ',' | '。' | '；' | ';' | '：' | ':' | '、' | ' ' | '　')
+        });
+        for suffix in TARGET_SUFFIXES {
+            if let Some(next) = rest.strip_prefix(suffix) {
+                // Only consume a suffix when what follows looks like a
+                // task or nothing; "项目管理" is a name, not a suffix.
+                let next = next.trim_start();
+                if next.is_empty()
+                    || next.starts_with(|c: char| matches!(c, '，' | ',' | '。' | '；' | ';' | '：' | ':'))
+                    || TASK_STARTERS.iter().any(|t| next.starts_with(t))
+                {
+                    rest = next;
+                }
+                break;
+            }
+        }
+        for connector in ["然后", "接着", "顺便", "再"] {
+            if let Some(next) = rest.strip_prefix(connector) {
+                rest = next.trim_start();
+                break;
+            }
+        }
+        if rest == before {
+            break;
+        }
+    }
+    let task = rest.trim();
+    if task.is_empty() {
+        None
+    } else {
+        Some(task.to_string())
+    }
+}
+
+/// Score a free-text query against one workspace: exact id/alias (100) >
+/// name/basename (95) > prefix (80) > contains (70).
+pub fn score_workspace_query(query: &str, workspace: &WorkspaceRef) -> u8 {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return 0;
+    }
+    let mut best = 0u8;
+    for (name, base) in workspace.match_names() {
+        let n = name.trim().to_lowercase();
+        if n.is_empty() {
+            continue;
+        }
+        let score = if q == n {
+            base
+        } else if n.starts_with(&q) || q.starts_with(&n) {
+            80
+        } else if n.contains(&q) || q.contains(&n) {
+            70
+        } else {
+            0
+        };
+        best = best.max(score);
+    }
+    best
+}
+
+pub fn rank_workspaces(query: &str, workspaces: &[WorkspaceRef]) -> Vec<ScoredWorkspace> {
+    let mut scored: Vec<ScoredWorkspace> = workspaces
+        .iter()
+        .map(|w| ScoredWorkspace { workspace: w.clone(), score: score_workspace_query(query, w) })
+        .filter(|s| s.score >= 70)
+        .collect();
+    scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.workspace.name.cmp(&b.workspace.name)));
+    scored
+}
+
+fn rank_sessions(query: &str, sessions: &[SessionRef]) -> Vec<ScoredSession> {
+    let q = query.trim().to_lowercase();
+    let mut scored: Vec<ScoredSession> = sessions
+        .iter()
+        .map(|s| {
+            let title = s.title.trim().to_lowercase();
+            let score = if q == s.id.to_lowercase() {
+                100
+            } else if !q.is_empty() && q == title {
+                95
+            } else if !q.is_empty() && (title.starts_with(&q) || q.starts_with(&title)) && !title.is_empty() {
+                80
+            } else if !q.is_empty() && (title.contains(&q) || q.contains(&title)) && !title.is_empty() {
+                70
+            } else {
+                0
+            };
+            ScoredSession { session: s.clone(), score }
+        })
+        .filter(|s| s.score >= 70)
+        .collect();
+    scored.sort_by(|a, b| b.score.cmp(&a.score));
+    scored
+}
+
+/// Decide from ranked candidates: a clear winner switches, near-ties ask.
+fn decide_workspaces(ranked: Vec<ScoredWorkspace>, task: Option<String>) -> RouteDecision {
+    match ranked.len() {
+        0 => RouteDecision::Passthrough,
+        1 => RouteDecision::SwitchWorkspace { workspace: ranked[0].workspace.clone(), task },
+        _ => {
+            let top = ranked[0].score;
+            let second = ranked[1].score;
+            if top >= 90 && top.saturating_sub(second) >= 10 {
+                RouteDecision::SwitchWorkspace { workspace: ranked[0].workspace.clone(), task }
+            } else {
+                RouteDecision::AmbiguousWorkspace {
+                    candidates: ranked.into_iter().take(5).collect(),
+                    task,
+                }
+            }
+        }
+    }
+}
+
+fn decide_sessions(ranked: Vec<ScoredSession>, task: Option<String>) -> RouteDecision {
+    match ranked.len() {
+        0 => RouteDecision::Passthrough,
+        1 => RouteDecision::SwitchSession { session: ranked[0].session.clone(), task },
+        _ => {
+            let top = ranked[0].score;
+            let second = ranked[1].score;
+            if top >= 90 && top.saturating_sub(second) >= 10 {
+                RouteDecision::SwitchSession { session: ranked[0].session.clone(), task }
+            } else {
+                RouteDecision::AmbiguousSession {
+                    candidates: ranked.into_iter().take(5).collect(),
+                    task,
+                }
+            }
+        }
+    }
+}
+
+/// Find a known workspace name occurring right after the trigger. Returns
+/// ranked matches plus the text following the best match (for task split).
+fn match_workspace_occurrence<'a>(
+    after_trigger: &'a str,
+    workspaces: &[WorkspaceRef],
+) -> Option<(Vec<ScoredWorkspace>, &'a str)> {
+    let lower = after_trigger.to_lowercase();
+    let mut hits: Vec<(ScoredWorkspace, usize, usize)> = Vec::new(); // (scored, start, end)
+    for workspace in workspaces {
+        let mut best: Option<(u8, usize, usize)> = None;
+        for (name, base) in workspace.match_names() {
+            let needle = name.trim().to_lowercase();
+            if needle.chars().count() < 2 {
+                continue;
+            }
+            if let Some(start) = lower.find(&needle) {
+                // The target must be near the front; a project mentioned
+                // deep inside a task sentence is not a switch target.
+                if start > 24 {
+                    continue;
+                }
+                let end = start + needle.len();
+                let candidate = (base, start, end);
+                if best.map(|b| candidate.0 > b.0).unwrap_or(true) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        if let Some((score, start, end)) = best {
+            hits.push((ScoredWorkspace { workspace: workspace.clone(), score }, start, end));
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_by(|a, b| b.0.score.cmp(&a.0.score).then_with(|| a.1.cmp(&b.1)));
+    let end = hits[0].2;
+    // Byte offsets come from the lowercased copy; for the ASCII/CJK names
+    // we match, lowercasing preserves byte length. Guard anyway.
+    let rest = after_trigger.get(end..).unwrap_or("");
+    Some((hits.into_iter().map(|h| h.0).collect(), rest))
+}
+
+/// Extract the would-be target phrase when no known name matched, e.g.
+/// "切到 foobar 项目把 bug 修了" -> ("foobar", Some("把 bug 修了")).
+fn extract_query_and_task(after_trigger: &str) -> (String, Option<String>) {
+    let mut cut = after_trigger.len();
+    for sep in ['，', ',', '。', '；', ';', '：', ':'] {
+        if let Some(idx) = after_trigger.find(sep) {
+            cut = cut.min(idx);
+        }
+    }
+    for suffix in TARGET_SUFFIXES {
+        if let Some(idx) = after_trigger.find(suffix) {
+            cut = cut.min(idx);
+        }
+    }
+    for starter in TASK_STARTERS {
+        if let Some(idx) = after_trigger.find(starter) {
+            if idx > 0 {
+                cut = cut.min(idx);
+            }
+        }
+    }
+    let query = after_trigger[..cut].trim().to_string();
+    let rest = &after_trigger[cut..];
+    (query, extract_task(rest))
+}
+
+fn parse_workspace_switch(
+    after_trigger: &str,
+    strong: bool,
+    workspaces: &[WorkspaceRef],
+) -> RouteDecision {
+    let after = after_trigger.trim_start();
+    if let Some((ranked, rest)) = match_workspace_occurrence(after, workspaces) {
+        // Weak trigger + a name buried after other words is a mention,
+        // not a switch ("去看看 camera 的代码" still routes: name is
+        // right after the trigger; "去吃饭顺便看 camera" does not).
+        return decide_workspaces(ranked, extract_task(rest));
+    }
+    let (query, task) = extract_query_and_task(after);
+    if query.is_empty() {
+        return RouteDecision::Passthrough;
+    }
+    let ranked = rank_workspaces(&query, workspaces);
+    if !ranked.is_empty() {
+        return decide_workspaces(ranked, task);
+    }
+    let has_project_marker = TARGET_SUFFIXES.iter().any(|s| after.contains(s));
+    if strong || has_project_marker {
+        RouteDecision::TargetNotFound { query, task }
+    } else {
+        RouteDecision::Passthrough
+    }
+}
+
+fn parse_session_switch(after_trigger: &str, sessions: &[SessionRef]) -> RouteDecision {
+    let after = after_trigger.trim_start();
+    // Title occurrence near the front.
+    let lower = after.to_lowercase();
+    let mut hits: Vec<(ScoredSession, usize)> = Vec::new();
+    for session in sessions {
+        let title = session.title.trim().to_lowercase();
+        if title.chars().count() >= 2 {
+            if let Some(start) = lower.find(&title) {
+                if start <= 24 {
+                    hits.push((
+                        ScoredSession { session: session.clone(), score: 95 },
+                        start + title.len(),
+                    ));
+                }
+            }
+        }
+        if lower.starts_with(&session.id.to_lowercase()) {
+            hits.push((
+                ScoredSession { session: session.clone(), score: 100 },
+                session.id.len(),
+            ));
+        }
+    }
+    if !hits.is_empty() {
+        hits.sort_by(|a, b| b.0.score.cmp(&a.0.score));
+        let end = hits[0].1;
+        let rest = after.get(end..).unwrap_or("");
+        return decide_sessions(hits.into_iter().map(|h| h.0).collect(), extract_task(rest));
+    }
+    let (query, task) = extract_query_and_task(after);
+    if query.is_empty() {
+        return RouteDecision::ListSessions;
+    }
+    let ranked = rank_sessions(&query, sessions);
+    if ranked.is_empty() {
+        RouteDecision::TargetNotFound { query, task }
+    } else {
+        decide_sessions(ranked, task)
+    }
+}
+
+/// Rule-based parse. Ordinary tasks return [`RouteDecision::Passthrough`]
+/// untouched — mentioning a project mid-task never hijacks the message.
+pub fn parse_route(
+    text: &str,
+    workspaces: &[WorkspaceRef],
+    sessions: &[SessionRef],
+) -> RouteDecision {
+    let normalized = normalize(text);
+    if normalized.is_empty() {
+        return RouteDecision::Passthrough;
+    }
+    let body = strip_polite(&normalized);
+
+    if contains_any(body, LIST_WORKSPACES) {
+        return RouteDecision::ListWorkspaces;
+    }
+    if contains_any(body, LIST_SESSIONS) {
+        return RouteDecision::ListSessions;
+    }
+    if contains_any(body, QUERY_CURRENT) {
+        return RouteDecision::QueryCurrent;
+    }
+    for trigger in NEW_SESSION {
+        if let Some(idx) = body.to_lowercase().find(&trigger.to_lowercase()) {
+            let rest = &body[idx + trigger.len()..];
+            return RouteDecision::NewSession { task: extract_task(rest) };
+        }
+    }
+    for trigger in SESSION_TRIGGERS {
+        if let Some(rest) = strip_trigger(body, trigger) {
+            return parse_session_switch(rest, sessions);
+        }
+    }
+    // "在 camera 项目里把 bug 修了" — location-first phrasing.
+    if let Some(rest) = body.strip_prefix('在') {
+        if TARGET_SUFFIXES.iter().any(|s| rest.contains(s)) {
+            if let Some((ranked, after)) = match_workspace_occurrence(rest, workspaces) {
+                return decide_workspaces(ranked, extract_task(after));
+            }
+        }
+    }
+    for trigger in STRONG_TRIGGERS {
+        if let Some(rest) = strip_trigger(body, trigger) {
+            return parse_workspace_switch(rest, true, workspaces);
+        }
+    }
+    for trigger in WEAK_TRIGGERS {
+        if let Some(rest) = strip_trigger(body, trigger) {
+            return parse_workspace_switch(rest, false, workspaces);
+        }
+    }
+    RouteDecision::Passthrough
+}
+
+fn strip_trigger<'a>(body: &'a str, trigger: &str) -> Option<&'a str> {
+    if let Some(rest) = body.strip_prefix(trigger) {
+        return Some(rest.trim_start());
+    }
+    let lower = body.to_lowercase();
+    let needle = trigger.to_lowercase();
+    if lower.starts_with(&needle) {
+        return body.get(needle.len()..).map(|s| s.trim_start());
+    }
+    None
+}
+
+/// Parse a numbered confirmation reply: "2", "第2个", "选2", "二号".
+/// Returns a 0-based index when within `count`.
+pub fn parse_confirmation_reply(text: &str, count: usize) -> Option<usize> {
+    let t = normalize(text);
+    let t = t.trim();
+    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+    let n: Option<usize> = if !digits.is_empty()
+        && t.chars().all(|c| c.is_ascii_digit() || "第个号选 ".contains(c))
+    {
+        digits.parse().ok()
+    } else {
+        match t {
+            "一" | "第一个" | "一号" | "选一" => Some(1),
+            "二" | "第二个" | "二号" | "选二" => Some(2),
+            "三" | "第三个" | "三号" | "选三" => Some(3),
+            "四" | "第四个" | "四号" | "选四" => Some(4),
+            "五" | "第五个" | "五号" | "选五" => Some(5),
+            _ => None,
+        }
+    };
+    match n {
+        Some(n) if n >= 1 && n <= count => Some(n - 1),
+        _ => None,
+    }
+}
+
+/// True when the message *might* be a routing instruction but the rules
+/// could not settle it — the only case worth spending a model call on.
+/// Clear rule hits and clear ordinary tasks never call the API.
+pub fn looks_like_routing(text: &str, workspaces: &[WorkspaceRef]) -> bool {
+    let normalized = normalize(text);
+    let body = strip_polite(&normalized);
+    let lower = body.to_lowercase();
+    let hints = [
+        "切", "换个项目", "换项目", "另一个项目", "别的项目", "项目里", "目录里", "工作区",
+        "会话", "对话", "switch", "workspace",
+    ];
+    if hints.iter().any(|h| lower.contains(h)) {
+        return true;
+    }
+    // A known workspace name at the very start, e.g. "camera 那个 bug…"
+    // is still probably a task; only treat "camera 项目…" as routing.
+    workspaces.iter().any(|w| {
+        w.match_names().iter().any(|(name, _)| {
+            let n = name.trim().to_lowercase();
+            n.chars().count() >= 2
+                && lower.starts_with(&n)
+                && TARGET_SUFFIXES.iter().any(|s| lower[n.len()..].trim_start().starts_with(s))
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspaces() -> Vec<WorkspaceRef> {
+        vec![
+            WorkspaceRef::new(Some("ws-camera".into()), "camera".into(), "/home/u/camera".into()),
+            WorkspaceRef::new(Some("ws-bot".into()), "dsh-bot".into(), "/home/u/dsh-bot".into()),
+            WorkspaceRef::new(Some("ws-test-a".into()), "test".into(), "/home/u/a/test".into()),
+            WorkspaceRef::new(Some("ws-test-b".into()), "test".into(), "/home/u/b/test".into()),
+        ]
+    }
+
+    fn sessions() -> Vec<SessionRef> {
+        vec![
+            SessionRef { id: "s1".into(), title: "修水平仪".into(), cwd: Some("/home/u/camera".into()) },
+            SessionRef { id: "s2".into(), title: "写文档".into(), cwd: Some("/home/u/dsh-bot".into()) },
+        ]
+    }
+
+    #[test]
+    fn query_and_list_do_not_switch() {
+        assert_eq!(parse_route("当前在哪个项目", &workspaces(), &sessions()), RouteDecision::QueryCurrent);
+        assert_eq!(parse_route("有哪些项目", &workspaces(), &sessions()), RouteDecision::ListWorkspaces);
+        assert_eq!(parse_route("有哪些会话", &workspaces(), &sessions()), RouteDecision::ListSessions);
+    }
+
+    #[test]
+    fn plain_switch() {
+        match parse_route("切到 dsh-bot", &workspaces(), &sessions()) {
+            RouteDecision::SwitchWorkspace { workspace, task } => {
+                assert_eq!(workspace.name, "dsh-bot");
+                assert_eq!(task, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_and_task_keeps_the_task() {
+        match parse_route("去 camera 项目把水平仪 bug 修了", &workspaces(), &sessions()) {
+            RouteDecision::SwitchWorkspace { workspace, task } => {
+                assert_eq!(workspace.name, "camera");
+                assert_eq!(task.as_deref(), Some("把水平仪 bug 修了"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_route("切到 camera，然后跑一下测试", &workspaces(), &sessions()) {
+            RouteDecision::SwitchWorkspace { task, .. } => {
+                assert_eq!(task.as_deref(), Some("跑一下测试"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ambiguous_same_name_asks() {
+        match parse_route("切到 test", &workspaces(), &sessions()) {
+            RouteDecision::AmbiguousWorkspace { candidates, .. } => {
+                assert_eq!(candidates.len(), 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ordinary_tasks_pass_through() {
+        for text in [
+            "帮我看看这个 bug",
+            "把 camera 项目的水平仪 bug 修了",
+            "去吃饭",
+            "camera 的代码结构讲一下",
+        ] {
+            assert_eq!(
+                parse_route(text, &workspaces(), &sessions()),
+                RouteDecision::Passthrough,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_target_reports_not_found() {
+        match parse_route("切到 foobar 项目把 bug 修了", &workspaces(), &sessions()) {
+            RouteDecision::TargetNotFound { query, task } => {
+                assert_eq!(query, "foobar");
+                assert_eq!(task.as_deref(), Some("把 bug 修了"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_session_with_task() {
+        match parse_route("新开一个会话，聊聊发布计划", &workspaces(), &sessions()) {
+            RouteDecision::NewSession { task } => assert_eq!(task.as_deref(), Some("聊聊发布计划")),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_switch_by_title() {
+        match parse_route("接管会话 修水平仪", &workspaces(), &sessions()) {
+            RouteDecision::SwitchSession { session, .. } => assert_eq!(session.id, "s1"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirmation_numbers() {
+        assert_eq!(parse_confirmation_reply("2", 3), Some(1));
+        assert_eq!(parse_confirmation_reply("第2个", 3), Some(1));
+        assert_eq!(parse_confirmation_reply("选二", 3), Some(1));
+        assert_eq!(parse_confirmation_reply("5", 3), None);
+        assert_eq!(parse_confirmation_reply("帮我修 bug", 3), None);
+    }
+
+    #[test]
+    fn scoring_order() {
+        let ws = workspaces();
+        assert!(score_workspace_query("camera", &ws[0]) >= 95);
+        assert_eq!(score_workspace_query("cam", &ws[0]), 80);
+        assert_eq!(score_workspace_query("amera", &ws[0]), 70);
+        assert_eq!(score_workspace_query("zzz", &ws[0]), 0);
+    }
+}

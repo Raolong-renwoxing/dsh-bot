@@ -1,5 +1,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,12 +29,19 @@ pub struct PendingDelegationReport {
     pub target_bot_name: String,
 }
 
+/// Optional final-text polisher (the bot's small model). Receives only
+/// the finished reply body — never stream deltas, tool hints or the
+/// error footer — and must return the original on any failure.
+pub type OutputPolisher =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
+
 /// Tracks live `session/follow` frames from DSH and drives throttled WeCom streaming bubbles.
 pub struct StreamDispatcher {
     active: Mutex<HashMap<String, ActiveStream>>,
     last_assistant_text: Mutex<HashMap<String, String>>,
     delegations: Mutex<HashMap<String, Vec<PendingDelegationReport>>>,
     throttle_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    output_polisher: Mutex<Option<OutputPolisher>>,
 }
 
 impl StreamDispatcher {
@@ -42,7 +51,12 @@ impl StreamDispatcher {
             last_assistant_text: Mutex::new(HashMap::new()),
             delegations: Mutex::new(HashMap::new()),
             throttle_ms: Arc::new(throttle_ms),
+            output_polisher: Mutex::new(None),
         }
+    }
+
+    pub fn set_output_polisher(&self, polisher: OutputPolisher) {
+        *self.output_polisher.lock().unwrap() = Some(polisher);
     }
 
     pub fn register_turn_target(
@@ -231,13 +245,24 @@ impl StreamDispatcher {
             };
             let footer = format_turn_footer(Some(&reason));
 
-            let body = if !final_text.trim().is_empty() {
+            let raw_body = if !final_text.trim().is_empty() {
                 final_text.clone()
             } else {
                 active
                     .as_ref()
                     .map(|a| a.accumulated.clone())
                     .unwrap_or_default()
+            };
+            // Polish only a clean final reply: aborted/blocked/error
+            // turns keep their original text and footer untouched.
+            let body = if footer.is_empty() && !raw_body.trim().is_empty() {
+                let polisher = self.output_polisher.lock().unwrap().clone();
+                match polisher {
+                    Some(polish) => polish(raw_body).await,
+                    None => raw_body,
+                }
+            } else {
+                raw_body
             };
 
             if let Some(a) = active {
