@@ -67,12 +67,12 @@ export function WeComView(props: {
               hasExistingSecret: false,
               routingMode: 'portal',
               defaultBotId: props.bots[0]?.id ?? 'main',
-              groupPolicy: 'open',
+              groupPolicy: 'allowlist',
               groupAllowFromText: '',
               allowAllUsers: false,
               allowedUserIdsText: '',
             })
-            props.onToast('扫码创建成功！请配置白名单后保存启用。')
+            props.onToast('扫码创建成功！保存后在企微里给机器人发一条消息完成绑定。')
           } else if (next.status === 'expired' || next.status === 'error') {
             stopPolling()
           }
@@ -99,7 +99,7 @@ export function WeComView(props: {
       hasExistingSecret: false,
       routingMode: 'portal',
       defaultBotId: props.bots[0]?.id ?? 'main',
-      groupPolicy: 'open',
+      groupPolicy: 'allowlist',
       groupAllowFromText: '',
       allowAllUsers: false,
       allowedUserIdsText: '',
