@@ -7,6 +7,7 @@ import {
   Brain,
   Clock,
   ShieldCheck,
+  Sparkles,
   Search,
   RefreshCw,
 } from 'lucide-react'
@@ -22,6 +23,7 @@ import type {
   MemoryEntryMeta,
   MergedScheduleEntry,
   PolicyConfig,
+  TranslatorConfigView,
 } from './lib/types'
 import { CommandPalette, type PaletteItem } from './views/components/CommandPalette'
 import { OverviewView } from './views/OverviewView'
@@ -36,14 +38,22 @@ import './styles/app.css'
 type TabId = 'overview' | 'dsh' | 'wecom' | 'bots' | 'memory' | 'schedules' | 'security'
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; subtitle: string; icon: typeof LayoutDashboard }> = [
-  { id: 'overview', label: '总览', subtitle: '运行状态、待办审批与快捷入口', icon: LayoutDashboard },
-  { id: 'dsh', label: 'DSH 连接', subtitle: '托管启动 dsh web 或外部接入，零侵入 MCP 桥接', icon: Plug },
-  { id: 'wecom', label: '企业微信', subtitle: '扫码一键创建机器人与长连接运维', icon: MessageSquare },
-  { id: 'bots', label: '机器人', subtitle: '多 Bot 人设、SOUL.md 与工具组策略', icon: Bot },
-  { id: 'memory', label: '记忆', subtitle: 'Orca 风格分层 Markdown 记忆', icon: Brain },
-  { id: 'schedules', label: '定时任务', subtitle: '周期任务与企微主动推送绑定', icon: Clock },
-  { id: 'security', label: '安全与日志', subtitle: '白名单、运行时策略与审计流水', icon: ShieldCheck },
+  { id: 'overview', label: '开始使用', subtitle: '四步就绪检查，配好就能在企微里派活', icon: LayoutDashboard },
+  { id: 'dsh', label: '连接执行器', subtitle: '连接 dsh 执行器，它负责真正干活', icon: Plug },
+  { id: 'wecom', label: '企微机器人', subtitle: '扫码添加机器人，在企微里收发消息', icon: MessageSquare },
+  { id: 'bots', label: '助手人设', subtitle: '每个助手的性格、模型与权限', icon: Bot },
+  { id: 'memory', label: '记忆', subtitle: '它记住的事，可读可改', icon: Brain },
+  { id: 'schedules', label: '定时任务', subtitle: '到点自动干活，结果推回企微', icon: Clock },
+  { id: 'security', label: '高级设置', subtitle: '使用人名单、运行策略与日志', icon: ShieldCheck },
 ]
+
+function scrollToTranslatorCard() {
+  window.setTimeout(() => {
+    document
+      .getElementById('translator-setup')
+      ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, 60)
+}
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('overview')
@@ -58,6 +68,8 @@ export default function App() {
   const [policy, setPolicy] = useState<PolicyConfig | null>(null)
   const [logs, setLogs] = useState<AuditEntry[]>([])
   const [catalogs, setCatalogs] = useState<CatalogsView | null>(null)
+  const [translator, setTranslator] = useState<TranslatorConfigView | null>(null)
+  const [translatorError, setTranslatorError] = useState<string | null>(null)
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [qrTrigger, setQrTrigger] = useState(0)
@@ -69,8 +81,22 @@ export default function App() {
     setTimeout(() => setToast((prev) => (prev?.msg === msg ? null : prev)), 3200)
   }, [])
 
+  // Loaded separately from refreshAll's Promise.all: a translator config
+  // failure must not take down the whole page.
+  const refreshTranslator = useCallback(async () => {
+    if (!isTauri()) return
+    try {
+      const cfg = await api.getTranslatorConfig()
+      setTranslator(cfg)
+      setTranslatorError(null)
+    } catch (err) {
+      setTranslatorError(err instanceof Error ? err.message : String(err))
+    }
+  }, [])
+
   const refreshAll = useCallback(async () => {
     if (!isTauri()) return
+    void refreshTranslator()
     try {
       const [ov, ds, ms, dl, chs, bs, msList, sch, pol, aud, cat] = await Promise.all([
         api.getOverview(),
@@ -99,7 +125,7 @@ export default function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true)
     }
-  }, [showToast])
+  }, [showToast, refreshTranslator])
 
   useEffect(() => {
     void refreshAll()
@@ -148,17 +174,27 @@ export default function App() {
       {
         id: 'act:new-bot',
         group: '操作',
-        title: '新建成员 Bot',
+        title: '新建助手人设',
         action: () => {
           setTab('bots')
           setNewBotTrigger((n) => n + 1)
+        },
+      },
+      {
+        id: 'act:translator',
+        group: '操作',
+        title: '配置理解模型',
+        subtitle: '选服务、粘贴 API Key',
+        action: () => {
+          setTab('overview')
+          scrollToTranslatorCard()
         },
       },
     )
     for (const b of bots) {
       items.push({
         id: `bot:${b.id}`,
-        group: 'Bot',
+        group: '助手人设',
         title: `${b.avatar.emoji} ${b.name}`,
         subtitle: b.role,
         action: () => setTab('bots'),
@@ -169,6 +205,7 @@ export default function App() {
 
   const currentNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0]
   const wecomOnline = channels.filter((c) => c.state === 'connected').length
+  const translatorReady = Boolean(translator?.enabled && translator.hasApiKey)
 
   return (
     <div className="app-shell">
@@ -179,7 +216,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">DSH Bot</div>
-            <div className="brand-sub">Rust Desktop Console</div>
+            <div className="brand-sub">在企微里指挥 dsh 干活</div>
           </div>
         </div>
 
@@ -187,7 +224,7 @@ export default function App() {
           <div className="pill" onClick={() => setTab('dsh')}>
             <div className="pill-left">
               <span className={`db-dot db-dot-${dshStatus?.state ?? 'disconnected'}`} />
-              <span className="pill-label">DSH 引擎</span>
+              <span className="pill-label">执行器</span>
             </div>
             <span className="pill-val">
               {dshStatus?.state === 'connected' ? '在线' : dshStatus?.state === 'starting' ? '启动中' : '离线'}
@@ -196,9 +233,38 @@ export default function App() {
           <div className="pill" onClick={() => setTab('wecom')}>
             <div className="pill-left">
               <span className={`db-dot ${wecomOnline > 0 ? 'db-dot-connected' : 'db-dot-disconnected'}`} />
-              <span className="pill-label">企业微信</span>
+              <span className="pill-label">企微机器人</span>
             </div>
-            <span className="pill-val">{wecomOnline} / {channels.length}</span>
+            <span className="pill-val">{wecomOnline} / {channels.length} 在线</span>
+          </div>
+          <div
+            className="pill"
+            onClick={() => {
+              setTab('overview')
+              scrollToTranslatorCard()
+            }}
+          >
+            <div className="pill-left">
+              <span
+                className={`db-dot ${
+                  translatorReady
+                    ? 'db-dot-connected'
+                    : translatorError
+                      ? 'db-dot-error'
+                      : 'db-dot-starting'
+                }`}
+              />
+              <span className="pill-label">理解模型</span>
+            </div>
+            <span className="pill-val">
+              {translatorReady
+                ? '已就绪'
+                : translatorError
+                  ? '读取失败'
+                  : translator && !translator.enabled
+                    ? '已关闭'
+                    : '未配置'}
+            </span>
           </div>
         </div>
 
@@ -236,7 +302,9 @@ export default function App() {
             <span className="db-kbd">Ctrl K</span>
           </button>
           <div className="db-kpi-hint" style={{ padding: '0 4px', display: 'flex', justifyContent: 'space-between' }}>
-            <span>MCP {mcpStatus?.running ? `:${mcpStatus.port}` : '未启'}</span>
+            <span className="db-row" style={{ gap: 4 }}>
+              <Sparkles size={11} /> 说人话，派活给执行器
+            </span>
             <span>v0.2.0</span>
           </div>
         </div>
@@ -258,13 +326,16 @@ export default function App() {
         <div className="content-scroll">
           {!isTauri() && (
             <div className="db-alert db-alert-warn" style={{ marginBottom: 14 }}>
-              当前在浏览器预览模式运行；请使用 Tauri 桌面窗口启动以连接 Rust 后台核心引擎。
+              当前是浏览器预览，配置不会保存；请在桌面应用里打开使用。
             </div>
           )}
 
           {tab === 'overview' && (
             <OverviewView
               overview={overview}
+              policy={policy}
+              translator={translator}
+              translatorError={translatorError}
               onJump={(next) => setTab(next as TabId)}
               onOpenQr={() => {
                 setTab('wecom')
@@ -274,6 +345,12 @@ export default function App() {
                 setTab('bots')
                 setNewBotTrigger((n) => n + 1)
               }}
+              onTranslatorSaved={(cfg) => {
+                setTranslator(cfg)
+                setTranslatorError(null)
+              }}
+              onRetryTranslator={() => void refreshTranslator()}
+              onToast={showToast}
             />
           )}
 

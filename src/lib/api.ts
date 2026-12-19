@@ -16,6 +16,9 @@ import type {
   MemorySearchHit,
   MergedScheduleEntry,
   PolicyConfig,
+  TranslatorConfigInput,
+  TranslatorConfigView,
+  TranslatorTestResult,
   WeComQrState,
 } from './types'
 
@@ -88,6 +91,12 @@ export const api = {
     invoke<{ ok: boolean }>('edit_schedule', { input }),
   runSchedule: (id: string) => invoke<{ ok: boolean; result: unknown }>('run_schedule', { id }),
   deleteSchedule: (id: string) => invoke<{ ok: boolean }>('delete_schedule', { id }),
+
+  getTranslatorConfig: () => invoke<TranslatorConfigView>('get_translator_config'),
+  updateTranslatorConfig: (input: TranslatorConfigInput) =>
+    invoke<TranslatorConfigView>('update_translator_config', { input }),
+  testTranslatorConfig: (input: TranslatorConfigInput) =>
+    invoke<TranslatorTestResult>('test_translator_config', { input }),
 
   getPolicy: () => invoke<PolicyConfig>('get_policy'),
   updatePolicy: (policy: PolicyConfig) => invoke<PolicyConfig>('update_policy', { policy }),

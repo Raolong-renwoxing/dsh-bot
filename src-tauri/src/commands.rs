@@ -6,6 +6,8 @@ use dsh_bot_core::bots::{BotActor, BotProfile, UpsertBotInput};
 use dsh_bot_core::config::{DshConnectionConfig, PolicyConfig};
 use dsh_bot_core::dsh::{DirectoryListingView, DshStatusSnapshot};
 use dsh_bot_core::gateway::audit::AuditEntry;
+use dsh_bot_core::gateway::service::{TranslatorConfigInput, TranslatorConfigView};
+use dsh_bot_core::gateway::translator::TranslatorTestResult;
 use dsh_bot_core::gateway::{AppOverview, CatalogsView, McpStatusSnapshot, WeComChannelUpsertInput};
 use dsh_bot_core::memory::{MemoryAddress, MemoryEntryMeta, MemoryScope, MemorySearchHit};
 use dsh_bot_core::schedule::{MergedScheduleEntry, ScheduleCreateInput, SchedulePushMode, ScheduleRuleInput};
@@ -423,6 +425,33 @@ pub async fn delete_schedule(state: State<'_, AppState>, id: String) -> Result<V
 }
 
 // ---- Policy, Audit, Catalogs & Directories ----
+
+// ---- Translator (bot-owned small model) ----
+// The API key is write-only from the UI: reads return hasApiKey/masked
+// only, an empty key field keeps the saved key, clearApiKey removes it.
+
+#[tauri::command]
+pub async fn get_translator_config(
+    state: State<'_, AppState>,
+) -> Result<TranslatorConfigView, String> {
+    Ok(state.gw.get_translator_config().await)
+}
+
+#[tauri::command]
+pub async fn update_translator_config(
+    state: State<'_, AppState>,
+    input: TranslatorConfigInput,
+) -> Result<TranslatorConfigView, String> {
+    state.gw.update_translator_config(input).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn test_translator_config(
+    state: State<'_, AppState>,
+    input: TranslatorConfigInput,
+) -> Result<TranslatorTestResult, String> {
+    Ok(state.gw.test_translator_config(input).await)
+}
 
 #[tauri::command]
 pub async fn get_policy(state: State<'_, AppState>) -> Result<PolicyConfig, String> {

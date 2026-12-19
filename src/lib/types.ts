@@ -183,6 +183,39 @@ export interface WeComQrState {
   expiresAt: string
 }
 
+export interface TranslatorConfigView {
+  enabled: boolean
+  provider: string
+  baseUrl: string
+  model: string
+  hasApiKey: boolean
+  maskedApiKey: string
+  timeoutMs: number
+  polishOutput: boolean
+  minConfidence: number
+}
+
+export interface TranslatorConfigInput {
+  enabled: boolean
+  provider: string
+  baseUrl: string
+  model: string
+  /** Only sent when the user typed a new key; omitted means "keep the saved key". */
+  apiKey?: string
+  /** True when the user explicitly asked to remove the saved key. */
+  clearApiKey?: boolean
+  timeoutMs: number
+  polishOutput: boolean
+  minConfidence: number
+}
+
+export interface TranslatorTestResult {
+  ok: boolean
+  message: string
+  latencyMs?: number
+  model?: string
+}
+
 export interface DirectoryListingView {
   path: string
   parent?: string
