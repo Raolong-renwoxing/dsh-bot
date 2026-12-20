@@ -103,6 +103,21 @@ impl StreamDispatcher {
             .push(report);
     }
 
+    /// Sessions with a dispatched turn still awaiting/streaming a DSH
+    /// reply — the bridge-side "已投递待回复" view of running work.
+    pub fn active_session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .active
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, a)| !a.closed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn abort_stream(&self, session_id: &str) {
         self.active.lock().unwrap().remove(session_id);
         self.last_assistant_text.lock().unwrap().remove(session_id);

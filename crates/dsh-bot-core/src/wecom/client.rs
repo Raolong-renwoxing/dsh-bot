@@ -404,6 +404,33 @@ impl WeComChannel {
         Ok(())
     }
 
+
+    /// In-place update of a clicked template card. Per the official
+    /// aibot SDK this must be called within 5s of the
+    /// template_card_event, with the event frame's req_id and the
+    /// same task_id; it is the only response the event frame accepts.
+    /// Follow-up results go out as proactive messages instead.
+    pub async fn update_template_card(
+        &self,
+        frame: &ReplyFrameRef,
+        card: &SimpleTemplateCardSpec,
+        user_id: Option<&str>,
+    ) -> Result<()> {
+        if !self.connected.load(Ordering::SeqCst) {
+            bail!("WeCom channel {} is not connected", self.id);
+        }
+        let mut body = json!({
+            "response_type": "update_template_card",
+            "template_card": to_wecom_template_card(card),
+        });
+        if let Some(uid) = user_id.filter(|u| !u.trim().is_empty()) {
+            body["userids"] = json!([uid]);
+        }
+        self.send_cmd_wait("aibot_respond_msg", &frame.headers.req_id, body, true)
+            .await?;
+        Ok(())
+    }
+
     pub async fn send_media(
         &self,
         chat_id: &str,
@@ -818,8 +845,8 @@ impl WeComChannel {
                             chat_type,
                             chat_id,
                             user_id,
-                            event_key: body["event"]["event_key"].as_str().unwrap_or("").to_string(),
-                            task_id: body["event"]["task_id"].as_str().map(str::to_string),
+                            event_key: extract_card_event_fields(body).0,
+                            task_id: extract_card_event_fields(body).1,
                             frame: ReplyFrameRef {
                                 headers: FrameHeaders { req_id },
                             },
@@ -1147,6 +1174,78 @@ pub fn extract_quote_msg_id(body: &Value) -> Option<String> {
     None
 }
 
+
+/// Extract (event_key, task_id) from a template_card_event body.
+///
+/// Field location is inconsistent in the wild: the official docs put
+/// them at `body.event.template_card_event.{event_key,task_id}`, the
+/// official Node SDK types read `body.event.{event_key,task_id}`, and
+/// real clients have been seen carrying neither in the expected spot.
+/// Try every known location, then deep-scan the payload for our own
+/// button-key shapes (`route:` / `approval:` / `question:`) so a
+/// click is never silently dropped.
+pub fn extract_card_event_fields(body: &Value) -> (String, Option<String>) {
+    fn at<'a>(body: &'a Value, path: &[&str]) -> Option<&'a str> {
+        let mut cur = body;
+        for key in path {
+            cur = &cur[key];
+        }
+        cur.as_str().filter(|s| !s.trim().is_empty())
+    }
+    let mut event_key = [
+        &["event", "template_card_event", "event_key"][..],
+        &["event", "event_key"][..],
+        &["event", "template_card_event", "eventKey"][..],
+        &["event", "eventKey"][..],
+        &["template_card_event", "event_key"][..],
+        &["event_key"][..],
+        &["eventKey"][..],
+    ]
+    .iter()
+    .find_map(|path| at(body, path))
+    .unwrap_or("")
+    .to_string();
+    let task_id = [
+        &["event", "template_card_event", "task_id"][..],
+        &["event", "task_id"][..],
+        &["event", "template_card_event", "taskId"][..],
+        &["event", "taskId"][..],
+        &["template_card_event", "task_id"][..],
+        &["task_id"][..],
+        &["taskId"][..],
+    ]
+    .iter()
+    .find_map(|path| at(body, path))
+    .map(str::to_string);
+    if event_key.is_empty() {
+        if let Some(found) = deep_scan_card_key(body) {
+            event_key = found;
+        }
+    }
+    (event_key, task_id)
+}
+
+fn deep_scan_card_key(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let t = s.trim();
+            if (t.starts_with("route:") || t.starts_with("approval:") || t.starts_with("question:"))
+                && t.matches(':').count() >= 2
+            {
+                Some(t.to_string())
+            } else {
+                // JSON-string payloads: parse and scan inside.
+                serde_json::from_str::<Value>(t)
+                    .ok()
+                    .and_then(|v| deep_scan_card_key(&v))
+            }
+        }
+        Value::Array(items) => items.iter().find_map(deep_scan_card_key),
+        Value::Object(map) => map.values().find_map(deep_scan_card_key),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod quote_tests {
     use super::*;
@@ -1162,5 +1261,35 @@ mod quote_tests {
             None
         );
         assert_eq!(extract_quote_msg_id(&json!({})), None);
+    }
+
+    #[test]
+    fn card_event_field_locations() {
+        // Official docs shape: nested under template_card_event.
+        let (k, t) = extract_card_event_fields(&json!({
+            "event": {"eventtype": "template_card_event",
+                      "template_card_event": {"card_type": "button_interaction",
+                                              "event_key": "route:rt-1:approve",
+                                              "task_id": "rt-1"}}
+        }));
+        assert_eq!(k, "route:rt-1:approve");
+        assert_eq!(t.as_deref(), Some("rt-1"));
+        // Official Node SDK type shape: flat under event.
+        let (k, t) = extract_card_event_fields(&json!({
+            "event": {"eventtype": "template_card_event",
+                      "event_key": "approval:allow:a1", "task_id": "a1"}
+        }));
+        assert_eq!(k, "approval:allow:a1");
+        assert_eq!(t.as_deref(), Some("a1"));
+        // Real-client variant: key buried in a JSON string elsewhere.
+        let (k, _) = extract_card_event_fields(&json!({
+            "event": {"eventtype": "template_card_event",
+                      "payload": "{\"k\":\"question:q1:0\"}"}
+        }));
+        assert_eq!(k, "question:q1:0");
+        // Nothing usable: empty key, caller must still reply, not drop.
+        let (k, t) = extract_card_event_fields(&json!({"event": {"eventtype": "template_card_event"}}));
+        assert!(k.is_empty());
+        assert!(t.is_none());
     }
 }

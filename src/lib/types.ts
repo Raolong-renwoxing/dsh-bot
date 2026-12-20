@@ -170,6 +170,7 @@ export interface AppOverview {
   activeSchedulesCount: number
   pendingApprovals: Array<{ id: string; chatKey: string; title: string; reason: string; createdAt: string }>
   pendingQuestionsCount: number
+  runningSessions: Array<{ sessionId: string; title: string; cwd?: string | null; state: string; updatedAt?: string | null }>
   recentAudit: AuditEntry[]
   memoryCount: number
   dataDir: string

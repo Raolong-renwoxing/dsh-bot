@@ -30,6 +30,7 @@ pub enum RouteIntent {
     ListSessions,
     ListModels,
     ListEfforts,
+    ListRunning,
     SwitchWorkspace,
     SwitchSession,
     SwitchModel,
@@ -157,6 +158,9 @@ pub enum RouteDecision {
     ListSessions,
     ListModels,
     ListEfforts,
+    /// Sessions/tasks DSH is executing right now (bridge answers from
+    /// session/list active flags + dispatched-awaiting-reply records).
+    ListRunning,
     SwitchWorkspace { workspace: WorkspaceRef, task: Option<String> },
     SwitchSession { session: SessionRef, task: Option<String> },
     SwitchModel { model: ModelRef },
@@ -194,6 +198,7 @@ impl RouteDecision {
             RouteDecision::ListSessions => RouteIntent::ListSessions,
             RouteDecision::ListModels => RouteIntent::ListModels,
             RouteDecision::ListEfforts => RouteIntent::ListEfforts,
+            RouteDecision::ListRunning => RouteIntent::ListRunning,
             RouteDecision::SwitchModel { .. } => RouteIntent::SwitchModel,
             RouteDecision::SwitchWorkspace { task, .. }
             | RouteDecision::SwitchSession { task, .. } => {
@@ -757,6 +762,30 @@ fn find_after_ci<'a>(body: &'a str, trigger: &str) -> Option<&'a str> {
     None
 }
 
+
+/// "哪些任务在跑 / 正在执行的会话 / 任务起了没" style status asks.
+/// Narrow: must mention running/executing plus a task/session object,
+/// or be an exact short phrase, so real work is never hijacked.
+pub fn is_running_query(text: &str) -> bool {
+    let t = text.trim().trim_matches(|c: char| "？?。！! ".contains(c));
+    if matches!(
+        t,
+        "任务起了没" | "任务起来没" | "起了没" | "跑起来没" | "在跑吗" | "正在跑吗"
+            | "running" | "list running"
+    ) {
+        return true;
+    }
+    // Action verbs mean determined work, not a status query.
+    if ["修", "重启", "改", "写", "实现", "优化", "停", "取消", "杀"].iter().any(|v| t.contains(v)) {
+        return false;
+    }
+    let running = ["正在执行", "正在运行", "在跑", "运行中", "执行中", "跑着", "running"];
+    let object = ["任务", "会话", "对话", "session", "task"];
+    t.chars().count() <= 24
+        && running.iter().any(|r| t.to_lowercase().contains(r))
+        && object.iter().any(|o| t.to_lowercase().contains(o))
+}
+
 /// Rule-based parse. Ordinary tasks return [`RouteDecision::Passthrough`]
 /// untouched — mentioning a project mid-task never hijacks the message.
 pub fn parse_route(
@@ -799,6 +828,11 @@ pub fn parse_route(
     // Exact pointer-table queries stay high priority unless content markers
     // veto them ("列出项目里的文件" is determined work, not a list query).
     let content_task = contains_any(body, CONTENT_TASK_MARKERS) || has_path_or_file_hint(body);
+    // Running sessions/tasks: bridge answers from DSH session state,
+    // never dispatched as work ("哪些任务在跑" is a status query).
+    if is_running_query(body) {
+        return RouteDecision::ListRunning;
+    }
     // Effort talk in any phrasing ("模型强度", "强度有哪些", "effort")
     // is a bridge query with options — never a task, never a card.
     if crate::gateway::guide::is_effort_query(body) {
@@ -1398,6 +1432,17 @@ mod tests {
     }
 
     #[test]
+
+    #[test]
+    fn running_query_phrasings() {
+        for t in ["哪些任务在跑", "正在执行的会话有哪些", "任务起了没", "列出运行中的任务", "现在有什么会话在跑"] {
+            assert_eq!(parse_route(t, &[], &[]), RouteDecision::ListRunning, "{t}");
+        }
+        for t in ["把正在运行的服务重启一下", "修一下运行中的任务调度 bug"] {
+            assert_ne!(parse_route(t, &[], &[]), RouteDecision::ListRunning, "{t}");
+        }
+    }
+
     fn dispatch_confirmation_words() {
         for text in ["确认", "确定", "好", "好的", "是", "可以", "行", "开始吧", "ok", "Yes"] {
             assert!(parse_dispatch_confirmation(text), "{text}");

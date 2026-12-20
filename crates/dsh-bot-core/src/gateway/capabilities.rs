@@ -60,6 +60,7 @@ pub const CAPABILITIES: &[Capability] = &[
     cap("查询", "列出项目", "列出所有工作项目", CapabilityHandler::Bridge, false, true, "回复编号接管"),
     cap("查询", "列出会话", "列出这个项目下的所有会话", CapabilityHandler::Bridge, false, true, "回复编号接管"),
     cap("查询", "列出模型", "有哪些模型", CapabilityHandler::DshApi, false, true, "models/catalog，回复编号切换"),
+    cap("查询", "正在执行的会话/任务", "哪些任务在跑 / 正在执行的会话 / 任务起了没", CapabilityHandler::DshApi, false, true, "session/list 运行态 + 桥层已投递待回复记录"),
     cap("查询", "搜索历史会话", "搜索会话 水平仪", CapabilityHandler::DshApi, false, true, "session/search"),
     // ---- 项目与会话控制 ----
     cap("项目与会话", "切换项目", "切到 camera 项目", CapabilityHandler::Bridge, true, true, "先拨指针，越界目录严格确认"),

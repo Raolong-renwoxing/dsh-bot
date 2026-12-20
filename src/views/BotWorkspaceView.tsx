@@ -78,13 +78,14 @@ export function BotWorkspaceView(props: {
   const executorOnline = props.dshStatus?.state === 'connected'
   const online = wecomOnline && executorOnline
   const pending = props.overview?.pendingApprovals ?? []
+  const running = props.overview?.runningSessions ?? []
   const botSchedules = props.schedules.filter((s) => !s.binding || s.binding.botId === bot.id)
   const translatorReady = Boolean(props.translator?.enabled && props.translator.hasApiKey)
   // Conversation timeline: user instructions, control-layer operations
   // and DSH replies, from real audit entries only.
   const timeline = props.logs
     .filter((l) => {
-      if (l.category === 'timeline-user' || l.category === 'timeline-dsh' || l.category === 'timeline-summary') {
+      if (l.category === 'timeline-user' || l.category === 'timeline-dsh' || l.category === 'timeline-summary' || l.category === 'timeline-control') {
         return !l.detail?.botId || l.detail.botId === bot.id
       }
       return ['routing', 'escape', 'approval'].includes(l.category)
@@ -208,6 +209,22 @@ export function BotWorkspaceView(props: {
                 <span className="db-kpi-hint">在企微里回复即可确认{pending.length > 1 ? `，共 ${pending.length} 条` : ''}</span>
               </div>
             )}
+
+            <div className="quiet-col" style={{ gap: 8 }}>
+              <strong>正在执行的会话/任务{running.length > 0 ? `（${running.length}）` : ''}</strong>
+              {running.length === 0 ? (
+                <span className="quiet-muted">现在没有正在执行的任务。批准执行后任务会先出现在这里（已投递待回复），DSH 开始跑后变成执行中。</span>
+              ) : (
+                <div className="quiet-rows">
+                  {running.map((r) => (
+                    <div className="quiet-row" key={r.sessionId}>
+                      <span>{r.title}{r.cwd ? `（${r.cwd}）` : ''}</span>
+                      <span className="quiet-ok">{r.state === 'running' ? '执行中' : '已投递待回复'}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             <div className="chat-hint-input" aria-disabled="true">
               指令入口在企微；这里是控制面，看链路状态、审批与任务记录
