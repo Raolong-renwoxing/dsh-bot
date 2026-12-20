@@ -953,3 +953,85 @@ html, body, #root {
 .db-btn:active:not(:disabled), .im-confirm-approve:active:not(:disabled), .im-confirm-cancel:active:not(:disabled) { transform: scale(.98); }
 .im-chat { scroll-behavior: smooth; }
 @media (prefers-reduced-motion: reduce) { .im-row { animation: none; } .im-chat { scroll-behavior: auto; } }
+
+/* ---- UI detail pass: scrollbar, top frame, type scale, color system ---- */
+:root {
+  --bg-canvas: #faf4e8;
+  --bg-sidebar: #f5eddb;
+  --bg-surface: #fffdf7;
+  --bg-surface-hover: #f4ead4;
+  --bg-elevated: #fffdf7;
+  --border: #e6d9bf;
+  --border-strong: #cfb98d;
+  --text: #2b2620;
+  --text-muted: #665a49;
+  --text-faint: #85755e;
+  --accent: #dd6a41;
+  --accent-strong: #c9552c;
+  --accent-soft: rgba(221, 106, 65, 0.12);
+  --bubble-me: #95ec69;
+  --bubble-me-border: rgba(74, 140, 44, 0.18);
+  --selected: #f9e2c0;
+  --scroll-thumb: rgba(133, 117, 94, 0.32);
+  --scroll-thumb-hover: rgba(110, 95, 73, 0.55);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI",
+    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  line-height: 1.55;
+}
+html { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+::selection { background: rgba(221, 106, 65, 0.22); }
+:focus-visible { outline: 2px solid rgba(221, 106, 65, 0.55); outline-offset: 2px; }
+
+/* Scrollbar wheel: thin, rounded, cream-toned, quiet until hover (WebView2/Chromium). */
+* { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
+*::-webkit-scrollbar { width: 9px; height: 9px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); background-clip: padding-box; }
+*::-webkit-scrollbar-corner { background: transparent; }
+.content-scroll, .bot-list, .im-chat, .db-modal, .db-list, .db-log-box { scrollbar-gutter: stable; }
+
+/* Top frame: content hugs the window; no dead band under the system title bar. */
+.sidebar { padding: 12px 12px 14px; }
+.brand { padding: 2px 6px 6px; }
+.sidebar-section-head { padding: 10px 10px 4px; }
+.topbar { height: auto; padding: 16px 32px 2px; }
+.topbar-title { font-size: 17px; font-weight: 650; }
+.topbar-sub { font-size: 12px; margin-top: 2px; }
+.content-scroll { padding: 14px 32px 28px; }
+.bot-header { padding: 2px 0 12px; margin-bottom: 10px; }
+
+/* Type scale + message geometry. */
+.brand-title { font-size: 16px; }
+.bot-list-name { font-size: 14px; }
+.bot-list-status { font-size: 11.5px; }
+.bot-header-name { font-size: 17px; }
+.im-chat { max-width: 740px; gap: 16px; padding: 6px 10px 14px 4px; }
+.im-composer { max-width: 740px; }
+.im-col { max-width: 74%; }
+.im-bubble { font-size: 14px; line-height: 1.62; padding: 9px 14px; }
+.im-bubble.is-me { background: var(--bubble-me); border: 1px solid var(--bubble-me-border); max-width: 74%; }
+.im-avatar { margin-top: 17px; }
+.im-source, .im-time { font-size: 11px; color: var(--text-faint); }
+.db-label { font-size: 12px; }
+.db-input, .db-select, .db-textarea { font-size: 13px; line-height: 1.5; }
+
+/* Color system cleanup: kill leftover dark/blue-theme values. */
+.bot-list-item:hover { background: rgba(255, 253, 247, 0.75); }
+.bot-list-item.is-active { background: var(--selected); }
+.settings-menu .settings-link:hover, .settings-menu .settings-link.is-active { background: var(--selected); }
+.nav-item.is-active, .db-list-item.is-active { border-color: rgba(221, 106, 65, 0.35); }
+.db-badge-blue { border-color: rgba(221, 106, 65, 0.3); }
+.db-empty { background: rgba(255, 253, 247, 0.6); }
+.db-modal { box-shadow: 0 18px 48px rgba(90, 70, 40, 0.22); }
+.db-toast { box-shadow: 0 10px 28px rgba(90, 70, 40, 0.2); }
+.db-card { background: rgba(255, 253, 247, 0.78); }
+@media (max-width: 860px) {
+  .content-scroll { padding: 12px 18px 24px; }
+  .topbar { padding: 12px 18px 2px; }
+}
