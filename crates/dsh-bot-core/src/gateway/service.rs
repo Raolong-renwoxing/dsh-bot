@@ -26,21 +26,21 @@ use crate::dsh::{
 };
 use crate::fs_util::{resolve_data_dir, resolve_dsh_home, InstanceLock};
 use crate::gateway::approval::{ApprovalBroker, ApprovalDecision, ApprovalRequest, PendingApprovalView};
-use crate::gateway::audit::{AuditEntry, AuditLog};
+use crate::gateway::audit::{build_timeline_summary, AuditEntry, AuditLog};
 use crate::gateway::escape::{parse_escape_command, EscapeCommand};
 use crate::gateway::merge::{ChatMessageMerger, MergedSubmission};
 use crate::gateway::questions::{QuestionBroker, QuestionOption, QuestionOutcome, QuestionPromptItem};
 use crate::gateway::routing::{
     is_obvious_task_for_model_skip, looks_like_routing, parse_confirmation_reply,
     parse_dispatch_confirmation, parse_route, parse_strict_confirmation, rank_workspaces,
-    ModelRef, RouteDecision, SessionRef, WorkspaceRef,
+    ControlOps, ModelRef, RouteDecision, SessionRef, WorkspaceRef,
 };
 use crate::gateway::stream::{PendingDelegationReport, StreamDispatcher};
 use crate::gateway::translator::{PendingCandidateRef, TranslatorClient, TranslatorTestResult};
 use crate::gateway::workspace_guard::{
     evaluate_workspace_switch, resolve_effective_cwd, same_directory, WorkspaceCandidate,
 };
-use crate::memory::MemoryStore;
+use crate::memory::{MemoryAddress, MemoryScope, MemoryStore};
 use crate::schedule::bridge::format_schedule_push_markdown;
 use crate::schedule::ScheduleBridge;
 use crate::wecom::{
@@ -170,6 +170,8 @@ enum PendingRouteCandidate {
     NewSession,
     /// Deliver an approved task directly to the currently bound session.
     SendTask,
+    Control { ops: ControlOps, model: Option<(String, String, String)> },
+    ModelChoice { ops: ControlOps, provider: String, model: String, name: String },
 }
 
 #[derive(Debug, Clone)]
@@ -1510,6 +1512,22 @@ impl GatewayService {
 
         let chat_key = BotRegistry::make_chat_key(&msg.channel_id, &msg.chat_type, &msg.chat_id);
 
+        // Conversation timeline: the user's own instruction, mirrored
+        // for the desktop control surface. Real message only.
+        {
+            let binding = self.bots.lock().unwrap().get_binding(&chat_key);
+            let bot = self.resolve_bot_for_channel(binding.as_ref(), &ch_cfg);
+            self.audit
+                .record(
+                    "info",
+                    "timeline-user",
+                    &msg.user_id,
+                    msg.text.chars().take(2000).collect::<String>(),
+                    Some(json!({ "botId": bot.id, "chatKey": chat_key })),
+                )
+                .await;
+        }
+
         if self.approvals.has_pending_for_chat(&chat_key) {
             let (handled, summary) = self.approvals.try_handle_text(&chat_key, &msg.text);
             if handled {
@@ -1618,7 +1636,19 @@ impl GatewayService {
     /// Cheap pre-check so ordinary tasks never pay for candidate loading
     /// or a model call.
     fn might_route_message(text: &str) -> bool {
+        if (text.contains("模型") && (text.contains("切换") || text.contains("换")))
+            || text.contains("强度")
+            || text.to_lowercase().contains("effort")
+        {
+            return true;
+        }
         if looks_like_routing(text, &[]) {
+            return true;
+        }
+        if (text.contains("模型") && (text.contains("切换") || text.contains("换")))
+            || text.contains("强度")
+            || text.to_lowercase().contains("effort")
+        {
             return true;
         }
         let body = text.trim();
@@ -1669,6 +1699,18 @@ impl GatewayService {
                     kind: "new_session".to_string(),
                     label: "新建会话".to_string(),
                     detail: None,
+                },
+                PendingRouteCandidate::Control { .. } => PendingCandidateRef {
+                    index: i + 1,
+                    kind: "control".to_string(),
+                    label: "执行控制操作".to_string(),
+                    detail: None,
+                },
+                PendingRouteCandidate::ModelChoice { provider, model, name, .. } => PendingCandidateRef {
+                    index: i + 1,
+                    kind: "model".to_string(),
+                    label: name.clone(),
+                    detail: Some(format!("{provider}/{model}")),
                 },
                 PendingRouteCandidate::SendTask => PendingCandidateRef {
                     index: i + 1,
@@ -1723,6 +1765,17 @@ impl GatewayService {
         workspaces: &[WorkspaceRef],
         sessions: &[SessionRef],
     ) {
+        match &pending.candidates[index] {
+            PendingRouteCandidate::Control { ops, model } => {
+                self.execute_control_ops(ops.clone(), model.clone(), pending.task.clone(), msg, chat_key, ch, true).await;
+                return;
+            }
+            PendingRouteCandidate::ModelChoice { ops, provider, model, name } => {
+                self.execute_control_ops(ops.clone(), Some((provider.clone(), model.clone(), name.clone())), pending.task.clone(), msg, chat_key, ch, false).await;
+                return;
+            }
+            _ => {}
+        }
         if matches!(&pending.candidates[index], PendingRouteCandidate::SendTask) {
             if let Some(task) = pending.task.clone() {
                 self.deliver_routed_task(&task, msg).await;
@@ -1744,7 +1797,9 @@ impl GatewayService {
             PendingRouteCandidate::NewSession => RouteDecision::NewSession {
                 task: pending.task.clone(),
             },
-            PendingRouteCandidate::SendTask => unreachable!(),
+            PendingRouteCandidate::SendTask
+            | PendingRouteCandidate::Control { .. }
+            | PendingRouteCandidate::ModelChoice { .. } => unreachable!(),
         };
         self.execute_route_decision(
             decision,
@@ -2157,6 +2212,12 @@ impl GatewayService {
                     PendingRouteCandidate::SendTask => {
                         lines.push(format!("{}. **投递任务到当前会话**", i + 1));
                     }
+                    PendingRouteCandidate::Control { .. } => {
+                        lines.push(format!("{}. **执行上面的控制操作**", i + 1));
+                    }
+                    PendingRouteCandidate::ModelChoice { provider, model, name, .. } => {
+                        lines.push(format!("{}. **{}**（{}/{}）", i + 1, if name.trim().is_empty() { model.as_str() } else { name.trim() }, provider, model));
+                    }
                 }
             }
         }
@@ -2356,6 +2417,285 @@ impl GatewayService {
             if task.is_some() { "正在把任务发过去…" } else { "直接发任务就行。" }
         );
         self.notify_switch_result(ch, msg, &notice, task.is_some()).await;
+        if let Some(task) = task {
+            self.deliver_routed_task(&task, msg).await;
+        }
+    }
+
+    /// Execute compound control ops (new session / model switch / effort
+    /// switch) through the DSH API. These are control-layer operations:
+    /// they are never delivered into a session as a task prompt. An
+    /// ambiguous model reference ("那个16") is clarified with a numbered
+    /// catalog list, never guessed.
+    async fn execute_control_ops(
+        &self,
+        ops: ControlOps,
+        resolved_model: Option<(String, String, String)>,
+        task: Option<String>,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        dispatch_confirmed: bool,
+    ) {
+        if !self.dsh.is_connected() {
+            let _ = ch
+                .reply_markdown(
+                    &msg.frame,
+                    &msg.chat_id,
+                    "执行器还没连接，控制操作没有执行。先在桌面端「连接执行器」里连上再发一次。",
+                )
+                .await;
+            return;
+        }
+        // Resolve the model target against the real catalog.
+        let mut model = resolved_model;
+        if model.is_none() {
+            if let Some(query) = ops.model_query.as_deref() {
+                let catalog = self.dsh.models_catalog().await.unwrap_or_default();
+                if catalog.is_empty() {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            "拿不到 DSH 的模型列表，模型切换这一项现在做不了，我不会把设置指令当任务发进会话。其他操作也先停在这里，你确认执行器连通后再发一次。",
+                        )
+                        .await;
+                    return;
+                }
+                let q = query.trim().to_lowercase();
+                let numeric_only = !q.is_empty() && q.chars().all(|c| c.is_ascii_digit());
+                let exact: Vec<&DshModelInfo> = catalog
+                    .iter()
+                    .filter(|m| {
+                        m.model.to_lowercase() == q
+                            || m.name.to_lowercase() == q
+                            || format!("{}/{}", m.provider, m.model).to_lowercase() == q
+                    })
+                    .collect();
+                let contains: Vec<&DshModelInfo> = catalog
+                    .iter()
+                    .filter(|m| {
+                        m.model.to_lowercase().contains(&q) || m.name.to_lowercase().contains(&q)
+                    })
+                    .collect();
+                // A bare number could be a list index or part of a model
+                // name — never guess it, even on a single contains hit.
+                if !numeric_only && exact.len() == 1 {
+                    let m = exact[0];
+                    model = Some((m.provider.clone(), m.model.clone(), m.name.clone()));
+                } else if !numeric_only && exact.is_empty() && contains.len() == 1 {
+                    let m = contains[0];
+                    model = Some((m.provider.clone(), m.model.clone(), m.name.clone()));
+                } else {
+                    let pool: Vec<&DshModelInfo> = if contains.is_empty() {
+                        catalog.iter().collect()
+                    } else {
+                        contains
+                    };
+                    let candidates: Vec<PendingRouteCandidate> = pool
+                        .into_iter()
+                        .take(20)
+                        .map(|m| PendingRouteCandidate::ModelChoice {
+                            ops: ops.clone(),
+                            provider: m.provider.clone(),
+                            model: m.model.clone(),
+                            name: m.name.clone(),
+                        })
+                        .collect();
+                    self.store_pending_confirmation(
+                        msg,
+                        chat_key,
+                        ch,
+                        candidates,
+                        task,
+                        false,
+                        &format!(
+                            "「{query}」指的是哪个模型？我不猜，你回复编号选一个，选完我再逐项确认后执行："
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        // Effort-only switch needs a known current model: the DSH API
+        // (session/selectModel) takes provider+model+reasoningEffort.
+        let ch_cfg = ch.current_config();
+        let existing = self.bots.lock().unwrap().get_binding(chat_key);
+        let bot = self.resolve_bot_for_channel(existing.as_ref(), &ch_cfg);
+        if model.is_none() && ops.effort.is_some() {
+            let current = existing
+                .as_ref()
+                .and_then(|b| b.override_model.clone())
+                .or_else(|| bot.default_model.clone());
+            match current {
+                Some(sel) => {
+                    model = Some((sel.provider, sel.model.clone(), sel.model));
+                }
+                None => {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            "强度切换需要知道当前模型，但这边没有记录当前模型，DSH 接口也不能只改强度。先告诉我切到哪个模型（带上强度一起说），我一并设置；这条没有发进会话。",
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+        if let Some(effort) = ops.effort.as_deref() {
+            if !matches!(effort, "low" | "medium" | "high" | "max" | "minimal" | "xhigh") {
+                let _ = ch
+                    .reply_markdown(
+                        &msg.frame,
+                        &msg.chat_id,
+                        &format!("强度「{effort}」不是我认识的档位（low/medium/high/max），没有执行，也没有发进会话。换个说法再发一次。"),
+                    )
+                    .await;
+                return;
+            }
+        }
+
+        let binding = self.get_or_create_binding(msg, chat_key, &bot);
+        let cwd = resolve_effective_cwd(Some(&binding), &bot);
+
+        if !dispatch_confirmed {
+            let mut items: Vec<String> = Vec::new();
+            if ops.new_session {
+                items.push(format!("- 新建会话：当前项目/目录（`{cwd}`）"));
+            }
+            if let Some((provider, model_id, name)) = &model {
+                items.push(format!(
+                    "- 模型：{}（{provider}/{model_id}）",
+                    if name.trim().is_empty() { model_id.as_str() } else { name.trim() }
+                ));
+            }
+            if let Some(effort) = &ops.effort {
+                items.push(format!("- 强度：{effort}"));
+            }
+            match &task {
+                Some(task) => items.push(format!("- 任务：{}", summarize_task(task))),
+                None => items.push("- 任务：无（只做上面的控制操作，不发消息进会话）".to_string()),
+            }
+            let heading = format!(
+                "分发前确认一下，我理解的控制操作是：\n{}\n确认后才执行，DSH 那边现在还没收到。",
+                items.join("\n")
+            );
+            self.store_pending_confirmation(
+                msg,
+                chat_key,
+                ch,
+                vec![PendingRouteCandidate::Control { ops, model }],
+                task,
+                false,
+                &heading,
+            )
+            .await;
+            return;
+        }
+
+        // Confirmed: create/bind the session, then apply model+effort via
+        // session/selectModel. Task delivery only when real work was given.
+        let session_id = if ops.new_session {
+            match self.create_session_in(&cwd, binding.clone(), &bot).await {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            &format!("新建会话失败：{err}。模型/强度没有改，任务没有发出去。"),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            match binding.session_id.clone().filter(|s| !s.trim().is_empty()) {
+                Some(id) => id,
+                None => {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            "当前还没绑定会话，没法改模型/强度。先说「新建会话，模型切换到 …」或者发第一条任务开始。",
+                        )
+                        .await;
+                    return;
+                }
+            }
+        };
+        let mut done: Vec<String> = Vec::new();
+        if ops.new_session {
+            done.push(format!("已在当前目录（`{cwd}`）新建会话"));
+        }
+        if let Some((provider, model_id, name)) = &model {
+            match self
+                .dsh
+                .session_select_model(&session_id, provider, model_id, ops.effort.as_deref())
+                .await
+            {
+                Ok(()) => {
+                    // Remember the selection so later effort-only changes
+                    // and new sessions keep it.
+                    let mut updated = self
+                        .bots
+                        .lock()
+                        .unwrap()
+                        .get_binding(chat_key)
+                        .unwrap_or_else(|| binding.clone());
+                    updated.session_id = Some(session_id.clone());
+                    updated.override_model = Some(crate::bots::BotModelSelection {
+                        provider: provider.clone(),
+                        model: model_id.clone(),
+                        reasoning_effort: ops.effort.clone(),
+                    });
+                    let _ = self.bots.lock().unwrap().upsert_binding(updated);
+                    done.push(format!(
+                        "模型已切到 {}（{provider}/{model_id}）{}",
+                        if name.trim().is_empty() { model_id.as_str() } else { name.trim() },
+                        ops.effort
+                            .as_deref()
+                            .map(|e| format!("，强度 {e}"))
+                            .unwrap_or_default()
+                    ));
+                }
+                Err(err) => {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            &format!(
+                                "{}。但模型/强度设置失败：{err}。任务没有发出去。",
+                                done.join("；")
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+        self.audit
+            .record(
+                "info",
+                "routing",
+                &msg.user_id,
+                format!("控制操作：{}", done.join("；")),
+                Some(json!({ "botId": bot.id, "sessionId": session_id })),
+            )
+            .await;
+        let _ = ch
+            .reply_markdown(
+                &msg.frame,
+                &msg.chat_id,
+                &format!(
+                    "{}。{}",
+                    done.join("；"),
+                    if task.is_some() { "任务已发过去。" } else { "直接发任务就行。" }
+                ),
+            )
+            .await;
         if let Some(task) = task {
             self.deliver_routed_task(&task, msg).await;
         }
@@ -2811,6 +3151,10 @@ impl GatewayService {
                     }
                 }
             }
+            RouteDecision::Control { ops, task } => {
+                self.execute_control_ops(ops, None, task, msg, chat_key, ch, dispatch_confirmed)
+                    .await;
+            }
             RouteDecision::AmbiguousWorkspace { candidates, task } => {
                 self.store_pending_confirmation(
                     msg,
@@ -3200,7 +3544,39 @@ impl GatewayService {
                     &mut mem,
                 )
             };
-            format!("{ctx_block}\n\n{final_text}")
+            // Relevant-memory hits only (summary + indexed fragments),
+            // capped; raw conversation history is never injected.
+            let hits_block = {
+                let mut terms: Vec<String> = Vec::new();
+                if let Some(base) = cwd.rsplit(['/', '\\']).find(|x| !x.is_empty()) {
+                    terms.push(base.to_string());
+                }
+                for w in final_text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+                    if w.len() >= 3 && !terms.iter().any(|t| t == w) {
+                        terms.push(w.to_string());
+                    }
+                    if terms.len() >= 6 {
+                        break;
+                    }
+                }
+                let actor = BotActor::Bot { bot_id: bot.id.clone(), is_main: bot.is_main };
+                let mut mem = self.memory.lock().unwrap();
+                let hits = mem.search(&terms.join(" "), &actor, Some(&chat_key), 3);
+                let mut block = String::new();
+                for h in hits {
+                    let line = format!("- {}：{}\n", h.entry.title, h.snippet.trim());
+                    if block.chars().count() + line.chars().count() > 1200 {
+                        break;
+                    }
+                    block.push_str(&line);
+                }
+                block
+            };
+            if hits_block.is_empty() {
+                format!("{ctx_block}\n\n{final_text}")
+            } else {
+                format!("{ctx_block}\n\n### 相关记忆命中（索引检索）\n{hits_block}\n{final_text}")
+            }
         } else {
             final_text
         };
@@ -3238,6 +3614,91 @@ impl GatewayService {
     }
 
     // ---- DSH `$events` & `session/follow` pump ----
+
+
+    /// Conversation compression. Threshold: >=60 timeline entries or
+    /// >=30k chars for this bot, and >=40 entries since the last
+    /// summary. The extractive summary (<=3000 chars, with source
+    /// session/time) is saved into the bot's own memory under topic
+    /// `conversation-summary`; new sessions inject the capped memory
+    /// index + search hits, never raw history.
+    async fn maybe_compress_timeline(&self, bot_id: &str, session_id: &str) {
+        if bot_id.is_empty() {
+            return;
+        }
+        let entries: Vec<AuditEntry> = self
+            .audit
+            .list_recent(500, None)
+            .into_iter()
+            .filter(|e| {
+                e.category.starts_with("timeline-")
+                    && e.detail
+                        .as_ref()
+                        .and_then(|d| d["botId"].as_str())
+                        .map(|b| b == bot_id)
+                        .unwrap_or(false)
+            })
+            .collect();
+        let total_chars: usize = entries.iter().map(|e| e.summary.chars().count()).sum();
+        if entries.len() < 60 && total_chars < 30_000 {
+            return;
+        }
+        let last_covered = self
+            .audit
+            .list_recent(500, Some("timeline-summary"))
+            .into_iter()
+            .filter(|e| {
+                e.detail
+                    .as_ref()
+                    .and_then(|d| d["botId"].as_str())
+                    .map(|b| b == bot_id)
+                    .unwrap_or(false)
+            })
+            .filter_map(|e| e.detail.as_ref().and_then(|d| d["covered"].as_u64()))
+            .max()
+            .unwrap_or(0) as usize;
+        if entries.len().saturating_sub(last_covered) < 40 && last_covered > 0 {
+            return;
+        }
+        let mut chronological = entries.clone();
+        chronological.reverse();
+        let summary = build_timeline_summary(&chronological, 3000);
+        let now = Utc::now().to_rfc3339();
+        let content = format!(
+            "# 对话压缩摘要\n\n> 自动压缩生成，来源会话 `{session_id}`，生成时间 {now}，覆盖最近 {} 条时间线消息。原文不注入新会话；需要细节时用 memory_search 索引检索。\n\n{summary}",
+            entries.len()
+        );
+        let addr = MemoryAddress {
+            scope: MemoryScope::Bot,
+            bot_id: Some(bot_id.to_string()),
+            chat_key: None,
+            topic: Some("conversation-summary".to_string()),
+        };
+        let actor = BotActor::Bot { bot_id: bot_id.to_string(), is_main: false };
+        let saved = {
+            let mut mem = self.memory.lock().unwrap();
+            mem.save(
+                &addr,
+                &content,
+                &actor,
+                Some("对话压缩摘要：决策/改动文件/测试/待办/约束".to_string()),
+                Some(vec!["conversation-summary".to_string(), "auto-compressed".to_string()]),
+                false,
+                None,
+            )
+        };
+        if saved.is_ok() {
+            self.audit
+                .record(
+                    "info",
+                    "timeline-summary",
+                    "bridge",
+                    format!("对话已压缩为摘要并存入 Bot 记忆（覆盖 {} 条）", entries.len()),
+                    Some(json!({ "botId": bot_id, "sessionId": session_id, "covered": entries.len() })),
+                )
+                .await;
+        }
+    }
 
     fn spawn_dsh_event_loop(self: &Arc<Self>) {
         let mut rx = self.dsh.subscribe();
@@ -3282,6 +3743,22 @@ impl GatewayService {
                             })
                             .await
                         {
+                            if !body.trim().is_empty() {
+                                let bot_id = me
+                                    .get_session_meta(Some(&sid))
+                                    .map(|m| m.bot_id)
+                                    .unwrap_or_default();
+                                me.audit
+                                    .record(
+                                        "info",
+                                        "timeline-dsh",
+                                        "dsh",
+                                        body.chars().take(4000).collect::<String>(),
+                                        Some(json!({ "botId": bot_id, "sessionId": sid })),
+                                    )
+                                    .await;
+                                me.maybe_compress_timeline(&bot_id, &sid).await;
+                            }
                             // Check if this turn belonged to a scheduled reminder push
                             let pending = me.schedules.lock().await.pop_pending_for_push(&sid);
                             if let Some(b) = pending {

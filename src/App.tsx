@@ -90,7 +90,7 @@ export default function App() {
         api.listMemories(),
         api.listSchedules().catch(() => []),
         api.getPolicy(),
-        api.listAuditLogs(100),
+        api.listAuditLogs(300),
         api.listCatalogs(),
       ])
       setOverview(ov)

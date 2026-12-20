@@ -150,6 +150,7 @@ export interface AuditEntry {
   category: string
   actor: string
   summary: string
+  detail?: { botId?: string; sessionId?: string; chatKey?: string }
 }
 
 export interface CatalogsView {

@@ -867,3 +867,13 @@ html, body, #root {
 .bot-header-chevron { color: var(--text-faint); }
 .bot-header-name-btn:hover .bot-header-chevron { color: var(--accent-strong); }
 .detail-back { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+
+.timeline-item { display: flex; gap: 12px; align-items: flex-start; padding: 10px 14px; border-radius: 14px; background: rgba(255,253,248,.7); }
+.timeline-item.is-user { background: #eef4ff; }
+.timeline-item.is-dsh { background: #f3fbf2; }
+.timeline-item.is-control { background: #fdf6e9; }
+.timeline-kind { flex: none; font-size: 12px; font-weight: 600; color: var(--text-muted); padding-top: 2px; }
+.timeline-body { flex: 1; white-space: pre-wrap; word-break: break-word; line-height: 1.6; }
+.timeline-fold { border: 1px dashed var(--border); border-radius: 14px; padding: 10px 14px; }
+.timeline-fold summary { cursor: pointer; color: var(--text-muted); }
+.timeline-summary-line { color: var(--text-muted); padding: 3px 0; }

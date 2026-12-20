@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ArrowLeft, ChevronRight, Pencil, RefreshCw, ShieldCheck } from 'lucide-react'
-import { formatTime } from '../lib/api'
+import { api, formatTime } from '../lib/api'
 import { resolveAvatar } from '../lib/avatars'
 import type {
   AppOverview,
@@ -80,6 +80,33 @@ export function BotWorkspaceView(props: {
   const pending = props.overview?.pendingApprovals ?? []
   const botSchedules = props.schedules.filter((s) => !s.binding || s.binding.botId === bot.id)
   const translatorReady = Boolean(props.translator?.enabled && props.translator.hasApiKey)
+  // Conversation timeline: user instructions, control-layer operations
+  // and DSH replies, from real audit entries only.
+  const timeline = props.logs
+    .filter((l) => {
+      if (l.category === 'timeline-user' || l.category === 'timeline-dsh' || l.category === 'timeline-summary') {
+        return !l.detail?.botId || l.detail.botId === bot.id
+      }
+      return ['routing', 'escape', 'approval'].includes(l.category)
+    })
+    .slice()
+    .reverse()
+  const timelineKind = (category: string) =>
+    category === 'timeline-user'
+      ? { label: '你的指令', cls: 'is-user' }
+      : category === 'timeline-dsh'
+        ? { label: 'DSH 回复', cls: 'is-dsh' }
+        : { label: '控制层', cls: 'is-control' }
+  const folded = timeline.length > 12 ? timeline.slice(0, timeline.length - 12) : []
+  const visibleTimeline = folded.length > 0 ? timeline.slice(-12) : timeline
+  const summaryLines = folded
+    .flatMap((l) => l.summary.split('\n'))
+    .map((x) => x.trim())
+    .filter((x) => /决定|确认|测试|通过|待办|下一步|不要|必须/.test(x) && x.length < 160)
+    .slice(0, 6)
+  const memoryCandidates = timeline
+    .filter((l) => /决定|待办|关键约束|不要|必须/.test(l.summary))
+    .slice(-3)
 
   return (
     <div className="bot-workspace">
@@ -185,19 +212,62 @@ export function BotWorkspaceView(props: {
             <div className="chat-hint-input" aria-disabled="true">
               指令入口在企微；这里是控制面，看链路状态、审批与任务记录
             </div>
-            {props.logs.length > 0 && (
-              <div className="quiet-col" style={{ gap: 10 }}>
-                <strong>最近任务记录</strong>
-                <div className="quiet-rows">
-                  {props.logs.slice(0, 5).map((l, i) => (
-                    <div className="quiet-row" key={`${l.ts}-${i}`}>
-                      <span>{l.summary}<span className="quiet-row-hint">{l.actor} · {l.category}</span></span>
+            <div className="quiet-col" style={{ gap: 10 }}>
+              <strong>对话时间线</strong>
+              <span className="quiet-row-hint">你的指令经控制层投递，任务由 DSH 完成；这里镜像三类真实消息，不是和 Bot 闲聊。对话长了会自动压缩成摘要存入 Bot 记忆，新会话只注入摘要与相关记忆命中，不读历史原文。</span>
+              {timeline.length === 0 && <span className="quiet-muted">还没有记录。在企微里给这个 Bot 发第一条指令后，这里会出现时间线。</span>}
+              {folded.length > 0 && (
+                <details className="timeline-fold">
+                  <summary>已压缩折叠 {folded.length} 条旧消息{summaryLines.length > 0 ? '，摘要要点如下' : ''}</summary>
+                  {summaryLines.map((x, i) => (
+                    <div className="timeline-summary-line" key={i}>· {x}</div>
+                  ))}
+                  {folded.map((l, i) => (
+                    <div className={`timeline-item ${timelineKind(l.category).cls}`} key={`f-${l.ts}-${i}`}>
+                      <span className="timeline-kind">{timelineKind(l.category).label}</span>
+                      <span className="timeline-body">{l.summary}</span>
                       <span className="quiet-muted">{formatTime(l.ts)}</span>
                     </div>
                   ))}
+                </details>
+              )}
+              {visibleTimeline.map((l, i) => (
+                <div className={`timeline-item ${timelineKind(l.category).cls}`} key={`${l.ts}-${i}`}>
+                  <span className="timeline-kind">{timelineKind(l.category).label}</span>
+                  <span className="timeline-body">{l.summary}</span>
+                  <span className="quiet-muted">{formatTime(l.ts)}</span>
                 </div>
-              </div>
-            )}
+              ))}
+              {memoryCandidates.length > 0 && (
+                <div className="quiet-col" style={{ gap: 6 }}>
+                  <strong>待确认记忆候选</strong>
+                  {memoryCandidates.map((l, i) => (
+                    <div className="timeline-item is-control" key={`m-${l.ts}-${i}`}>
+                      <span className="timeline-body">{l.summary.slice(0, 160)}<span className="quiet-row-hint">来源：{timelineKind(l.category).label} · {formatTime(l.ts)}，未确认前不写长期记忆</span></span>
+                      <button
+                        type="button"
+                        className="db-btn db-btn-sm"
+                        onClick={() => {
+                          void api
+                            .writeMemory({
+                              scope: 'bot',
+                              botId: bot.id,
+                              topic: 'timeline-extract',
+                              content: `# 时间线提取\n\n- ${l.summary}\n\n> 来源：${timelineKind(l.category).label}，${l.ts}，经用户在对话时间线确认存入。`,
+                              summary: '对话时间线提取的记忆',
+                              tags: ['timeline-extract'],
+                            })
+                            .then(() => props.onToast('已存入 Bot 记忆'))
+                            .catch((e) => props.onToast(String(e), true))
+                        }}
+                      >
+                        存入记忆
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
             {!online && (
               <div className="db-row">
                 <button type="button" className="db-btn db-btn-primary" onClick={() => props.onJump('overview')}>

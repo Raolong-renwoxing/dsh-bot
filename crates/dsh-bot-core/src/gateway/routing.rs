@@ -29,6 +29,7 @@ pub enum RouteIntent {
     SwitchSession,
     SwitchModel,
     NewSession,
+    Control,
     SwitchAndTask,
     SelectCandidate,
     CancelPending,
@@ -122,6 +123,21 @@ pub struct ScoredSession {
     pub score: u8,
 }
 
+/// Structured control operations parsed from one compound instruction,
+/// e.g. "新建会话，当前目录，模型切换到 X，强度切换到 max". Model and
+/// effort changes are bridge control operations executed through the
+/// harness API — never task text delivered into a session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ControlOps {
+    pub new_session: bool,
+    pub current_dir: bool,
+    /// Raw model target as spoken ("16", a model id, a name). Resolution
+    /// against the real catalog happens in the service; an ambiguous
+    /// reference must be clarified, never guessed.
+    pub model_query: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// What the bridge should do with one inbound message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RouteDecision {
@@ -135,6 +151,9 @@ pub enum RouteDecision {
     SwitchSession { session: SessionRef, task: Option<String> },
     SwitchModel { model: ModelRef },
     NewSession { task: Option<String> },
+    /// Compound control instruction; `task` only when the user also gave
+    /// real work beyond the control operations themselves.
+    Control { ops: ControlOps, task: Option<String> },
     /// Several plausible targets; ask with a numbered list and hold the
     /// task until the user replies with a number.
     AmbiguousWorkspace { candidates: Vec<ScoredWorkspace>, task: Option<String> },
@@ -173,6 +192,7 @@ impl RouteDecision {
                 }
             }
             RouteDecision::NewSession { .. } => RouteIntent::NewSession,
+            RouteDecision::Control { .. } => RouteIntent::Control,
             RouteDecision::AmbiguousWorkspace { .. }
             | RouteDecision::ConfirmWorkspace { .. }
             | RouteDecision::TargetNotFound { .. } => RouteIntent::SwitchWorkspace,
@@ -742,6 +762,9 @@ pub fn parse_route(
     if !content_task && contains_any(body, LIST_WORKSPACES) {
         return RouteDecision::ListWorkspaces;
     }
+    if let Some(decision) = parse_control_ops(body) {
+        return decision;
+    }
     for trigger in NEW_SESSION {
         if let Some(rest) = find_after_ci(body, trigger) {
             return RouteDecision::NewSession { task: extract_task(rest) };
@@ -787,6 +810,92 @@ pub fn parse_route(
         }
     }
     RouteDecision::Passthrough
+}
+
+
+/// Parse compound control instructions clause by clause. Returns a
+/// decision only when a model and/or effort switch is present — plain
+/// "新建会话" keeps the existing NewSession flow. Clauses that are not
+/// control operations become the task, verbatim.
+fn parse_control_ops(body: &str) -> Option<RouteDecision> {
+    let mut ops = ControlOps::default();
+    let mut task_clauses: Vec<&str> = Vec::new();
+    for clause in body.split(['，', ',', '；', ';', '。']) {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let c = strip_polite(clause).trim_start_matches("然后").trim_start();
+        let lower = c.to_lowercase();
+        if NEW_SESSION.iter().any(|t| lower.contains(&t.to_lowercase())) {
+            ops.new_session = true;
+            continue;
+        }
+        if matches!(c, "在当前工作目录" | "当前工作目录" | "在当前目录" | "当前目录" | "在当前项目" | "当前项目")
+        {
+            ops.current_dir = true;
+            continue;
+        }
+        if (c.contains("强度") || lower.contains("effort"))
+            && ["切换", "切到", "换到", "调到", "设为", "改为", "到", "为"]
+                .iter()
+                .any(|v| c.contains(v))
+        {
+            if let Some(value) = extract_switch_value(c) {
+                ops.effort = Some(normalize_effort(&value));
+                continue;
+            }
+        }
+        if c.contains("模型")
+            && ["切换", "切到", "换到", "换成", "改用"]
+                .iter()
+                .any(|v| c.contains(v))
+        {
+            if let Some(value) = extract_switch_value(c) {
+                ops.model_query = Some(value);
+                continue;
+            }
+        }
+        task_clauses.push(clause);
+    }
+    if ops.model_query.is_none() && ops.effort.is_none() {
+        return None;
+    }
+    let task = {
+        let joined = task_clauses.join("，");
+        let joined = joined.trim().trim_start_matches("然后").trim().to_string();
+        if joined.is_empty() { None } else { Some(joined) }
+    };
+    Some(RouteDecision::Control { ops, task })
+}
+
+/// "模型切换到那个16" -> "16"; "强度切换到 max" -> "max".
+fn extract_switch_value(clause: &str) -> Option<String> {
+    let mut rest = clause;
+    for marker in ["切换到", "切到", "换到", "换成", "调到", "设为", "改为", "改用", "到", "为", "用"] {
+        if let Some(idx) = rest.find(marker) {
+            rest = &rest[idx + marker.len()..];
+            break;
+        }
+    }
+    let value = rest
+        .trim()
+        .trim_start_matches("那个")
+        .trim_start_matches("这个")
+        .trim()
+        .trim_matches(|ch: char| matches!(ch, '。' | '！' | '!' | '？' | '?' | ' ' | '　'))
+        .to_string();
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn normalize_effort(value: &str) -> String {
+    match value.trim().to_lowercase().as_str() {
+        "最高" | "最大" | "拉满" => "max".to_string(),
+        "高" => "high".to_string(),
+        "中" | "中等" => "medium".to_string(),
+        "低" => "low".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn strip_trigger<'a>(body: &'a str, trigger: &str) -> Option<&'a str> {
@@ -888,7 +997,7 @@ pub fn looks_like_routing(text: &str, workspaces: &[WorkspaceRef]) -> bool {
         // phrasing is novel; the translator classifies them as
         // list_workspaces/list_sessions instead of passthrough.
         "列出", "列一下", "列举", "有哪些", "所有项目", "全部项目", "工作项目",
-        "所有会话", "全部会话", "项目列表", "会话列表",
+        "所有会话", "全部会话", "项目列表", "会话列表", "模型切换", "切换模型", "强度切换", "推理强度", "effort",
     ];
     if hints.iter().any(|h| lower.contains(h)) {
         return true;
@@ -1203,4 +1312,30 @@ mod tests {
         assert_eq!(score_workspace_query("amera", &ws[0]), 70);
         assert_eq!(score_workspace_query("zzz", &ws[0]), 0);
     }
+    #[test]
+    fn compound_control_ops_are_not_a_task() {
+        match parse_route(
+            "帮我新建一个会话，然后在当前工作目录，然后你模型切换到那个16，强度切换到 max",
+            &workspaces(),
+            &sessions(),
+        ) {
+            RouteDecision::Control { ops, task } => {
+                assert!(ops.new_session);
+                assert!(ops.current_dir);
+                assert_eq!(ops.model_query.as_deref(), Some("16"));
+                assert_eq!(ops.effort.as_deref(), Some("max"));
+                assert_eq!(task, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_route("模型切换到 deepseek-chat，强度调到最高，然后跑一下测试", &workspaces(), &sessions()) {
+            RouteDecision::Control { ops, task } => {
+                assert_eq!(ops.model_query.as_deref(), Some("deepseek-chat"));
+                assert_eq!(ops.effort.as_deref(), Some("max"));
+                assert_eq!(task.as_deref(), Some("跑一下测试"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
 }
