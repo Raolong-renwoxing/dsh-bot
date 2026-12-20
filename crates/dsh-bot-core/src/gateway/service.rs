@@ -31,7 +31,8 @@ use crate::gateway::escape::{parse_escape_command, EscapeCommand};
 use crate::gateway::merge::{ChatMessageMerger, MergedSubmission};
 use crate::gateway::questions::{QuestionBroker, QuestionOption, QuestionOutcome, QuestionPromptItem};
 use crate::gateway::routing::{
-    looks_like_routing, parse_confirmation_reply, parse_route, rank_workspaces, RouteDecision,
+    looks_like_routing, parse_confirmation_reply, parse_dispatch_confirmation, parse_route,
+    rank_workspaces, RouteDecision,
     SessionRef, WorkspaceRef,
 };
 use crate::gateway::stream::{PendingDelegationReport, StreamDispatcher};
@@ -163,6 +164,8 @@ impl TranslatorConfigView {
 enum PendingRouteCandidate {
     Workspace(WorkspaceRef),
     Session(SessionRef),
+    /// Create a fresh session in the current project on confirmation.
+    NewSession,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +179,16 @@ struct PendingRouteConfirmation {
     /// registered/allowed roots; the guard is not re-applied.
     guard_override: bool,
     expires_at: std::time::Instant,
+}
+
+/// One-line task summary for the pre-dispatch confirmation card.
+fn summarize_task(task: &str) -> String {
+    let one_line = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > 120 {
+        format!("{}…", one_line.chars().take(120).collect::<String>())
+    } else {
+        one_line
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1518,6 +1531,8 @@ impl GatewayService {
         [
             "切换到", "切到", "换到", "转到", "打开", "进入", "去", "在", "当前", "现在",
             "有哪些", "新开", "新建", "接管", "恢复会话", "switch", "open", "list", "new session",
+            // Enumeration queries are bridge business, never DSH work.
+            "列出", "列一下", "列举", "查看", "所有", "全部", "项目", "会话",
         ]
         .iter()
         .any(|t| body.to_lowercase().starts_with(t))
@@ -1559,7 +1574,16 @@ impl GatewayService {
                     .await;
                 return true;
             }
-            if let Some(index) = parse_confirmation_reply(text, pending.candidates.len()) {
+            let confirmed_index = parse_confirmation_reply(text, pending.candidates.len()).or_else(
+                || {
+                    if pending.candidates.len() == 1 && parse_dispatch_confirmation(text) {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                },
+            );
+            if let Some(index) = confirmed_index {
                 self.pending_route_confirmations.lock().unwrap().remove(chat_key);
                 let (workspaces, sessions) = self.route_candidates().await;
                 let decision = match &pending.candidates[index] {
@@ -1571,6 +1595,9 @@ impl GatewayService {
                         session: s.clone(),
                         task: pending.task.clone(),
                     },
+                    PendingRouteCandidate::NewSession => RouteDecision::NewSession {
+                        task: pending.task.clone(),
+                    },
                 };
                 self.execute_route_decision(
                     decision,
@@ -1580,6 +1607,7 @@ impl GatewayService {
                     &workspaces,
                     &sessions,
                     pending.guard_override,
+                    true,
                 )
                 .await;
                 return true;
@@ -1590,6 +1618,34 @@ impl GatewayService {
         }
 
         if !Self::might_route_message(&msg.text) {
+            // First dispatch with no bound session would silently
+            // create one in DSH. Gate it: confirm first, then create
+            // and send. Follow-ups inside an already bound session
+            // pass through without extra friction.
+            let unbound = self
+                .bots
+                .lock()
+                .unwrap()
+                .get_binding(chat_key)
+                .and_then(|b| b.session_id)
+                .map(|sid| sid.trim().is_empty())
+                .unwrap_or(true);
+            if unbound {
+                self.store_pending_confirmation(
+                    msg,
+                    chat_key,
+                    ch,
+                    vec![PendingRouteCandidate::NewSession],
+                    Some(msg.text.clone()),
+                    false,
+                    &format!(
+                        "分发前确认一下：当前还没绑定会话，将在 DSH 新建会话并发送任务：「{}」。确认后才创建和投递，DSH 那边现在还没收到。",
+                        summarize_task(&msg.text)
+                    ),
+                )
+                .await;
+                return true;
+            }
             return false;
         }
         let (workspaces, sessions) = self.route_candidates().await;
@@ -1629,7 +1685,7 @@ impl GatewayService {
         if matches!(decision, RouteDecision::Passthrough) {
             return false;
         }
-        self.execute_route_decision(decision, msg, chat_key, ch, &workspaces, &sessions, false)
+        self.execute_route_decision(decision, msg, chat_key, ch, &workspaces, &sessions, false, false)
             .await;
         true
     }
@@ -1658,11 +1714,20 @@ impl GatewayService {
                         s.cwd.as_deref().map(|c| format!("（`{c}`）")).unwrap_or_default()
                     ));
                 }
+                PendingRouteCandidate::NewSession => {
+                    lines.push(format!("{}. **新建会话**（当前项目）", i + 1));
+                }
             }
         }
-        lines.push(match &task {
-            Some(task) => format!("回复编号我就切过去并把这件事发过去：「{task}」；回复「取消」放弃。"),
-            None => "回复编号确认切换，回复「取消」放弃。".to_string(),
+        lines.push(if candidates.len() == 1 {
+            "回复「确认」（或好/是）我就执行，回复「取消」放弃。10 分钟内有效。".to_string()
+        } else {
+            match &task {
+                Some(task) => {
+                    format!("回复编号我就切过去并把这件事发过去：「{task}」；回复「取消」放弃。")
+                }
+                None => "回复编号确认切换，回复「取消」放弃。".to_string(),
+            }
         });
         self.pending_route_confirmations.lock().unwrap().insert(
             chat_key.to_string(),
@@ -1852,6 +1917,7 @@ impl GatewayService {
         workspaces: &[WorkspaceRef],
         sessions: &[SessionRef],
         guard_override: bool,
+        dispatch_confirmed: bool,
     ) {
         match decision {
             RouteDecision::Passthrough => {}
@@ -1886,40 +1952,88 @@ impl GatewayService {
                 let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &text).await;
             }
             RouteDecision::ListWorkspaces => {
-                let text = if workspaces.is_empty() {
-                    "还没有可切换的项目。先在执行器里打开一个项目，或在桌面端高级设置里添加允许的目录。".to_string()
+                if workspaces.is_empty() {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            "还没有可切换的项目。先在执行器里打开一个项目，或在桌面端高级设置里添加允许的目录。",
+                        )
+                        .await;
                 } else {
-                    let mut lines = vec!["可以切到这些项目（回复「切到 名字」）：".to_string()];
-                    for w in workspaces.iter().take(20) {
-                        lines.push(format!("- **{}**（`{}`）", w.name, w.path));
-                    }
-                    lines.join("\n")
-                };
-                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &text).await;
+                    // Numbered list held as a pending selection: the
+                    // user replies a number to confirm taking over
+                    // that project; until then nothing reaches DSH.
+                    let candidates: Vec<PendingRouteCandidate> = workspaces
+                        .iter()
+                        .take(20)
+                        .cloned()
+                        .map(PendingRouteCandidate::Workspace)
+                        .collect();
+                    self.store_pending_confirmation(
+                        msg,
+                        chat_key,
+                        ch,
+                        candidates,
+                        None,
+                        false,
+                        "所有工作项目都在这儿了。回复编号我就切过去接管（不发任务），也可以直接说「切到 名字」：",
+                    )
+                    .await;
+                }
             }
             RouteDecision::ListSessions => {
-                let current = self
-                    .bots
-                    .lock()
-                    .unwrap()
-                    .get_binding(chat_key)
-                    .and_then(|b| b.session_id);
-                let text = if sessions.is_empty() {
-                    "还没有会话。直接发任务就会新建一个。".to_string()
-                } else {
-                    let mut lines = vec!["最近的会话（回复「接管会话 标题」切换）：".to_string()];
-                    for s in sessions.iter().take(15) {
-                        let mark = if current.as_deref() == Some(s.id.as_str()) { " ← 当前" } else { "" };
-                        lines.push(format!(
-                            "- **{}**{}{}",
-                            if s.title.trim().is_empty() { "未命名会话" } else { s.title.trim() },
-                            s.cwd.as_deref().map(|c| format!("（`{c}`）")).unwrap_or_default(),
-                            mark
-                        ));
-                    }
-                    lines.join("\n")
+                // "这个项目下的所有会话" means the currently bound
+                // project: filter by its directory when we know it
+                // and it has sessions; otherwise fall back to all.
+                let binding = self.bots.lock().unwrap().get_binding(chat_key);
+                let current_cwd = binding.as_ref().and_then(|b| {
+                    b.workspace_path.clone().or_else(|| {
+                        let ch_cfg = ch.current_config();
+                        let bot = self.resolve_bot_for_channel(Some(b), &ch_cfg);
+                        Some(resolve_effective_cwd(Some(b), &bot))
+                    })
+                });
+                let in_project: Vec<SessionRef> = match &current_cwd {
+                    Some(cwd) => sessions
+                        .iter()
+                        .filter(|s| {
+                            s.cwd.as_deref().map(|c| same_directory(c, cwd)).unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect(),
+                    None => Vec::new(),
                 };
-                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &text).await;
+                let (listed, heading) = if in_project.is_empty() {
+                    (
+                        sessions.to_vec(),
+                        "最近的会话都在这儿了。回复编号我就切过去接管（不发任务），也可以说「接管会话 标题」：",
+                    )
+                } else {
+                    (
+                        in_project,
+                        "这个项目下的会话都在这儿了。回复编号我就切过去接管（不发任务），也可以说「接管会话 标题」：",
+                    )
+                };
+                if listed.is_empty() {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            "还没有会话。确定要开始干活时直接发任务，我会新建一个并投递过去。",
+                        )
+                        .await;
+                } else {
+                    let candidates: Vec<PendingRouteCandidate> = listed
+                        .into_iter()
+                        .take(15)
+                        .map(PendingRouteCandidate::Session)
+                        .collect();
+                    self.store_pending_confirmation(
+                        msg, chat_key, ch, candidates, None, false, heading,
+                    )
+                    .await;
+                }
             }
             RouteDecision::SwitchWorkspace { workspace, task } => {
                 if !guard_override {
@@ -1944,12 +2058,97 @@ impl GatewayService {
                         return;
                     }
                 }
+                if !dispatch_confirmed {
+                    let heading = match &task {
+                        Some(task) => format!(
+                            "分发前确认一下：将切到项目 **{}**（`{}`），接管其最近会话（没有则新建），并发送任务：「{}」。确认后才拨指针和投递，DSH 那边现在还没收到。",
+                            workspace.name,
+                            workspace.path,
+                            summarize_task(task)
+                        ),
+                        None => format!(
+                            "分发前确认一下：将切到项目 **{}**（`{}`）并接管其最近会话（没有则新建），暂不发送任务。确认后才拨指针。",
+                            workspace.name, workspace.path
+                        ),
+                    };
+                    self.store_pending_confirmation(
+                        msg,
+                        chat_key,
+                        ch,
+                        vec![PendingRouteCandidate::Workspace(workspace)],
+                        task,
+                        guard_override,
+                        &heading,
+                    )
+                    .await;
+                    return;
+                }
                 self.switch_to_workspace(&workspace, task, msg, chat_key, ch).await;
             }
             RouteDecision::SwitchSession { session, task } => {
+                if !dispatch_confirmed {
+                    let title = if session.title.trim().is_empty() {
+                        "未命名会话"
+                    } else {
+                        session.title.trim()
+                    };
+                    let heading = match &task {
+                        Some(task) => format!(
+                            "分发前确认一下：将接管会话 **{title}**{}，并发送任务：「{}」。确认后才拨指针和投递，DSH 那边现在还没收到。",
+                            session
+                                .cwd
+                                .as_deref()
+                                .map(|c| format!("（`{c}`）"))
+                                .unwrap_or_default(),
+                            summarize_task(task)
+                        ),
+                        None => format!(
+                            "分发前确认一下：将接管会话 **{title}**{}，暂不发送任务。确认后才拨指针。",
+                            session
+                                .cwd
+                                .as_deref()
+                                .map(|c| format!("（`{c}`）"))
+                                .unwrap_or_default()
+                        ),
+                    };
+                    self.store_pending_confirmation(
+                        msg,
+                        chat_key,
+                        ch,
+                        vec![PendingRouteCandidate::Session(session)],
+                        task,
+                        guard_override,
+                        &heading,
+                    )
+                    .await;
+                    return;
+                }
                 self.switch_to_session(&session, task, msg, chat_key, ch, workspaces).await;
             }
             RouteDecision::NewSession { task } => {
+                if !dispatch_confirmed {
+                    let heading = match &task {
+                        Some(task) => format!(
+                            "分发前确认一下：将在当前项目新建会话，并发送任务：「{}」。确认后才创建和投递，DSH 那边现在还没收到。",
+                            summarize_task(task)
+                        ),
+                        None => {
+                            "分发前确认一下：将在当前项目新建会话，暂不发送任务。确认后才创建。"
+                                .to_string()
+                        }
+                    };
+                    self.store_pending_confirmation(
+                        msg,
+                        chat_key,
+                        ch,
+                        vec![PendingRouteCandidate::NewSession],
+                        task,
+                        guard_override,
+                        &heading,
+                    )
+                    .await;
+                    return;
+                }
                 if !self.dsh.is_connected() {
                     let _ = ch
                         .reply_markdown(

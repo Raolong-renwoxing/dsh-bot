@@ -338,7 +338,7 @@ impl TranslatorClient {
             .collect();
         let system = "你是企业微信机器人自己的理解模型，只负责把用户的话翻译成结构化命令，不执行任务。\
 只输出一个 JSON 对象，不要解释。字段：intent（query_current/list_workspaces/list_sessions/switch_workspace/switch_session/new_session/switch_and_task/passthrough）、workspaceId、sessionId、task、confidence（0到1）、originalText。\
-规则：workspaceId/sessionId 只能从候选列表里选，选不准就降低 confidence，不要编造 id；切换并带任务时 intent 用 switch_and_task，task 只写切换之后要做的事，不要改写任务原意；普通任务（没有切换/查询意思）用 passthrough；拿不准是不是切换时用 passthrough 并降低 confidence。";
+规则：workspaceId/sessionId 只能从候选列表里选，选不准就降低 confidence，不要编造 id；切换并带任务时 intent 用 switch_and_task，task 只写切换之后要做的事，不要改写任务原意；任务确定之前的主处理归桥层：列出/查看所有项目、工作项目、工作区用 list_workspaces，列出某个或当前项目下的所有会话/对话用 list_sessions，问当前在哪个项目/会话用 query_current，这三类绝不能用 passthrough。只有用户已经确定要开始或接管会话并执行具体任务（改代码、查 bug、写文件等）才用 passthrough 或 switch_and_task；拿不准是不是切换时用 passthrough 并降低 confidence。";
         let user = json!({
             "originalText": original_text,
             "current": current_summary,

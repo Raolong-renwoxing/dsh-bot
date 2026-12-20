@@ -153,12 +153,19 @@ const POLITE_PREFIXES: &[&str] = &[
 const QUERY_CURRENT: &[&str] = &[
     "当前在哪个项目",
     "现在在哪个项目",
+    "当前是哪个项目",
+    "现在是哪个项目",
+    "在哪个项目",
     "当前项目",
     "现在在哪个目录",
     "当前目录",
     "当前工作区",
     "现在是哪个会话",
+    "当前是哪个会话",
+    "在哪个会话",
     "当前会话",
+    "当前绑定",
+    "现在绑定",
     "我现在在哪",
     "现在在哪",
     "where am i",
@@ -257,6 +264,43 @@ fn strip_polite(text: &str) -> &str {
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     let lower = haystack.to_lowercase();
     needles.iter().any(|n| lower.contains(&n.to_lowercase()))
+}
+
+/// Verbs that ask the bridge to enumerate its own pointer table
+/// (projects / sessions). Before a task is confirmed, these are
+/// answered by the bridge itself — they must never be routed into a
+/// harness session, where answering them costs a full model turn.
+const LIST_VERBS: &[&str] = &[
+    "列出", "列一下", "列举", "罗列", "查看", "看看", "显示", "展示", "有哪些", "有什么",
+    "都有什么", "都有啥", "给我看", "发给我", "告诉我", "list", "show",
+];
+
+const WORKSPACE_OBJECTS: &[&str] = &["工作项目", "项目", "工作区", "仓库", "目录"];
+const SESSION_OBJECTS: &[&str] = &["会话", "对话", "聊天"];
+
+/// Words that turn an enumeration-looking sentence into real work on
+/// contents ("列出项目里的文件", "查看会话里的报错", "总结所有会话").
+/// Those are determined tasks and belong in the harness session.
+const CONTENT_TASK_MARKERS: &[&str] = &[
+    "文件", "代码", "bug", "报错", "日志", "总结", "原因", "内容", "改动", "diff",
+    "提交记录", "分支", "修", "改一下", "删除", "分析",
+];
+
+/// Compositional list-query detection: a list verb (or 所有/全部
+/// quantifier, or a 列表 suffix) plus the object being enumerated,
+/// in any order with filler words between — "列出所有的工作项目",
+/// "这个项目下都有哪些会话", "项目有哪些" all count. Contiguous
+/// phrase matching missed exactly those natural phrasings, which is
+/// how they used to leak into DSH.
+fn is_enumeration_query(body: &str, objects: &[&str]) -> bool {
+    if contains_any(body, CONTENT_TASK_MARKERS) {
+        return false;
+    }
+    if !contains_any(body, objects) {
+        return false;
+    }
+    contains_any(body, LIST_VERBS)
+        || contains_any(body, &["所有", "全部", "列表"])
 }
 
 /// Split the text after a matched target into (task). Leading separators,
@@ -554,13 +598,25 @@ pub fn parse_route(
     }
     let body = strip_polite(&normalized);
 
-    if contains_any(body, LIST_WORKSPACES) {
-        return RouteDecision::ListWorkspaces;
-    }
-    if contains_any(body, LIST_SESSIONS) {
+    // Pre-task queries are settled by the bridge (main assistant
+    // layer) from its own pointer table. Sessions first: "列出这个
+    // 项目下的所有会话" mentions both objects but asks for sessions.
+    // Content markers veto even contiguous phrases: "列出项目里的
+    // 文件" is determined work, not a pointer-table query.
+    let content_task = contains_any(body, CONTENT_TASK_MARKERS);
+    if !content_task
+        && (contains_any(body, LIST_SESSIONS) || is_enumeration_query(body, SESSION_OBJECTS))
+    {
         return RouteDecision::ListSessions;
     }
-    if contains_any(body, QUERY_CURRENT) {
+    if !content_task
+        && (contains_any(body, LIST_WORKSPACES) || is_enumeration_query(body, WORKSPACE_OBJECTS))
+    {
+        return RouteDecision::ListWorkspaces;
+    }
+    if contains_any(body, QUERY_CURRENT)
+        && !contains_any(body, &["修", "改", "删除", "创建", "跑", "执行", "bug"])
+    {
         return RouteDecision::QueryCurrent;
     }
     for trigger in NEW_SESSION {
@@ -633,6 +689,16 @@ pub fn parse_confirmation_reply(text: &str, count: usize) -> Option<usize> {
     }
 }
 
+/// Affirmative reply to a pre-dispatch confirmation ("确认"/"好"/"是").
+/// Exact-match only: "好，帮我改一下" is a new task, not a confirmation.
+pub fn parse_dispatch_confirmation(text: &str) -> bool {
+    matches!(
+        normalize(text).trim().to_lowercase().as_str(),
+        "确认" | "好" | "好的" | "是" | "是的" | "可以" | "行" | "嗯" | "对" | "就这样"
+            | "开始" | "开始吧" | "yes" | "ok" | "okay" | "yep"
+    )
+}
+
 /// True when the message *might* be a routing instruction but the rules
 /// could not settle it — the only case worth spending a model call on.
 /// Clear rule hits and clear ordinary tasks never call the API.
@@ -643,6 +709,11 @@ pub fn looks_like_routing(text: &str, workspaces: &[WorkspaceRef]) -> bool {
     let hints = [
         "切", "换个项目", "换项目", "另一个项目", "别的项目", "项目里", "目录里", "工作区",
         "会话", "对话", "switch", "workspace",
+        // Enumeration queries must reach the bridge even when the rule
+        // phrasing is novel; the translator classifies them as
+        // list_workspaces/list_sessions instead of passthrough.
+        "列出", "列一下", "列举", "有哪些", "所有项目", "全部项目", "工作项目",
+        "所有会话", "全部会话", "项目列表", "会话列表",
     ];
     if hints.iter().any(|h| lower.contains(h)) {
         return true;
@@ -684,6 +755,74 @@ mod tests {
         assert_eq!(parse_route("当前在哪个项目", &workspaces(), &sessions()), RouteDecision::QueryCurrent);
         assert_eq!(parse_route("有哪些项目", &workspaces(), &sessions()), RouteDecision::ListWorkspaces);
         assert_eq!(parse_route("有哪些会话", &workspaces(), &sessions()), RouteDecision::ListSessions);
+    }
+
+    #[test]
+    fn natural_list_phrasings_stay_in_bridge() {
+        // The exact phrasings a user tried that used to leak into DSH:
+        // filler words between the verb and the object broke the old
+        // contiguous-phrase matching.
+        for text in [
+            "列出所有的工作项目",
+            "列出所有项目",
+            "帮我列一下全部项目",
+            "查看所有工作区",
+            "项目有哪些",
+            "都有哪些项目",
+            "给我看看所有项目",
+            "所有项目呢",
+        ] {
+            assert_eq!(
+                parse_route(text, &workspaces(), &sessions()),
+                RouteDecision::ListWorkspaces,
+                "{text}"
+            );
+            assert!(looks_like_routing(text, &workspaces()), "{text}");
+        }
+        for text in [
+            "列出这个项目下的所有会话",
+            "列出这个项目下所有会话",
+            "这个项目有哪些会话",
+            "当前项目下的对话有哪些",
+            "查看全部会话",
+            "会话都有哪些",
+            "帮我列一下这个项目的会话",
+        ] {
+            assert_eq!(
+                parse_route(text, &workspaces(), &sessions()),
+                RouteDecision::ListSessions,
+                "{text}"
+            );
+            assert!(looks_like_routing(text, &workspaces()), "{text}");
+        }
+        assert_eq!(
+            parse_route("现在在哪个会话", &workspaces(), &sessions()),
+            RouteDecision::QueryCurrent
+        );
+        assert_eq!(
+            parse_route("当前绑定的是哪个项目", &workspaces(), &sessions()),
+            RouteDecision::QueryCurrent
+        );
+    }
+
+    #[test]
+    fn content_tasks_are_not_list_queries() {
+        // Determined work on contents still goes to the harness.
+        for text in [
+            "列出项目里的文件",
+            "查看这个项目的代码结构",
+            "看看 camera 项目的 bug 是什么原因",
+            "总结一下所有会话的内容",
+            "列出会话里的报错",
+            "把 camera 项目的水平仪 bug 修了",
+            "帮我看看这个 bug",
+        ] {
+            assert_eq!(
+                parse_route(text, &workspaces(), &sessions()),
+                RouteDecision::Passthrough,
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -774,6 +913,16 @@ mod tests {
         assert_eq!(parse_confirmation_reply("选二", 3), Some(1));
         assert_eq!(parse_confirmation_reply("5", 3), None);
         assert_eq!(parse_confirmation_reply("帮我修 bug", 3), None);
+    }
+
+    #[test]
+    fn dispatch_confirmation_words() {
+        for text in ["确认", "好", "好的", "是", "可以", "行", "开始吧", "ok", "Yes"] {
+            assert!(parse_dispatch_confirmation(text), "{text}");
+        }
+        for text in ["好，帮我改一下", "确认一下这个 bug", "取消", "2", ""] {
+            assert!(!parse_dispatch_confirmation(text), "{text}");
+        }
     }
 
     #[test]
