@@ -127,7 +127,14 @@ pub fn validate_model_command(
     let confident = command.confidence.is_finite() && command.confidence >= min_confidence;
     match command.intent.trim() {
         "passthrough" => Ok(RouteDecision::Passthrough),
+        "list_capabilities" => Ok(RouteDecision::ListCapabilities),
         "query_current" => Ok(RouteDecision::QueryCurrent),
+        "search_sessions" => {
+            let query = task.ok_or_else(|| "模型没有给出搜索关键词".to_string())?;
+            Ok(RouteDecision::SearchSessions { query })
+        }
+        "stop_current" => Ok(RouteDecision::StopCurrent),
+        "compact_current" => Ok(RouteDecision::CompactCurrent),
         "list_workspaces" => Ok(RouteDecision::ListWorkspaces),
         "list_sessions" => Ok(RouteDecision::ListSessions),
         "list_models" => Ok(RouteDecision::ListModels),
@@ -428,11 +435,11 @@ impl TranslatorClient {
             .map(|m| json!({ "id": m.key, "name": m.name }))
             .collect();
         let system = "你是企业微信机器人自己的语义理解与路由模型，只负责把用户的话翻译成结构化控制命令，不执行任务。\
-只输出一个 JSON 对象，不要解释。字段：intent（query_current/list_workspaces/list_sessions/list_models/switch_workspace/switch_session/switch_model/new_session/switch_and_task/select_candidate/cancel_pending/passthrough）、workspaceId、sessionId、modelId、candidateIndex（1-based 整数）、task、confidence（0到1）、originalText。\
+只输出一个 JSON 对象，不要解释。字段：intent（list_capabilities/query_current/search_sessions/stop_current/compact_current/list_workspaces/list_sessions/list_models/switch_workspace/switch_session/switch_model/new_session/switch_and_task/select_candidate/cancel_pending/passthrough）、workspaceId、sessionId、modelId、candidateIndex（1-based 整数）、task、confidence（0到1）、originalText。\
 规则：\
 1) workspaceId/sessionId/modelId 只能从候选列表里选，不要编造 id；允许容错大小写、缺下划线/短横线或简称（如 DSHTMP 对应 dsh_tmp）。\
 2) 当 pendingCandidates 非空且用户在选其中一项（编号、序数、“最后一个”、简称、确认词），用 select_candidate 并填 candidateIndex；如果用户要放弃本次切换/确认，用 cancel_pending；如果用户换了新话题或发了新任务，按新意图或 passthrough 处理。\
-3) 问当前在哪个工作目录/项目/工作区/会话/用什么模型用 query_current；列出/查看所有工作项目/工作目录/工作区用 list_workspaces；列出某个或当前项目下的所有会话/对话用 list_sessions；列出/询问有哪些可选或可用的模型用 list_models；要求切换执行模型用 switch_model 并填 modelId。这些控制面查询绝不能用 passthrough。\
+3) 问有哪些功能/你能做什么/帮助用 list_capabilities；搜索历史会话用 search_sessions 并把关键词填 task；停止当前任务用 stop_current；压缩上下文用 compact_current。问当前在哪个工作目录/项目/工作区/会话/用什么模型用 query_current；列出/查看所有工作项目/工作目录/工作区用 list_workspaces；列出某个或当前项目下的所有会话/对话用 list_sessions；列出/询问有哪些可选或可用的模型用 list_models；要求切换执行模型用 switch_model 并填 modelId。这些控制面查询绝不能用 passthrough。\
 4) 切换工作区/会话并带任务时 intent 用 switch_and_task，task 只写切换之后要做的事，保留原意。\
 5) 普通任务/问答/改代码/查 bug/编译测试等具体工作用 passthrough；拿不准是不是切换时用 passthrough 并降低 confidence。";
         let user = json!({

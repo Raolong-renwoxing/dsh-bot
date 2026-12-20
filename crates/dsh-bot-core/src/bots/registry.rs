@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::bots::types::{
-    BotActor, BotAvatar, BotModelSelection, BotProfile, BotToolGroups, ChatBinding,
-    PermissionPresetId, BUILT_IN_AVATAR_IDS, DEFAULT_MAIN_SOUL,
+    connector_is_open, BotActor, BotAvatar, BotModelSelection, BotProfile, BotToolGroups,
+    ChatBinding, PermissionPresetId, CONNECTOR_DSH, DEFAULT_MAIN_SOUL,
 };
 use crate::fs_util::{atomic_write_json, atomic_write_text, sanitize_slug};
 
@@ -35,6 +35,12 @@ pub struct UpsertBotInput {
     pub description: Option<String>,
     pub avatar: Option<BotAvatar>,
     pub is_main: Option<bool>,
+    /// Connector to bind ("dsh"). Absent = leave unchanged on update,
+    /// unbound on create. Use `unbind_connector` to release a binding;
+    /// a bound bot cannot switch directly to another connector.
+    pub connector_id: Option<String>,
+    #[serde(default)]
+    pub unbind_connector: bool,
     pub default_model: Option<BotModelSelection>,
     pub default_cwd: Option<String>,
     pub permission_preset: Option<PermissionPresetId>,
@@ -78,11 +84,8 @@ impl BotRegistry {
             if let Ok(raw) = fs::read_to_string(&self.bots_file) {
                 if let Ok(list) = serde_json::from_str::<Vec<BotProfile>>(&raw) {
                     self.bots.clear();
-                    for mut bot in list {
+                    for bot in list {
                         if !bot.id.is_empty() {
-                            // Old bots.json may lack avatarId or carry an
-                            // unknown one; fall back to the default avatar.
-                            bot.avatar = bot.avatar.normalized();
                             self.bots.insert(bot.id.clone(), bot);
                         }
                     }
@@ -103,6 +106,46 @@ impl BotRegistry {
             }
         }
 
+        // One bot, one connector — and a configured connector cannot be
+        // configured again. Migrate pre-connector data: the main bot
+        // owns DSH, other bots start unbound; duplicates keep the main
+        // bot (or earliest) and release the rest.
+        if !self.bots.is_empty() {
+            let mut dirty = false;
+            let mut owners: HashMap<String, String> = HashMap::new();
+            let mut ordered: Vec<BotProfile> = self.bots.values().cloned().collect();
+            ordered.sort_by(|a, b| match (a.is_main, b.is_main) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.created_at.cmp(&b.created_at),
+            });
+            for bot in &ordered {
+                if let Some(cid) = bot.connector_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if owners.contains_key(cid) || !connector_is_open(cid) {
+                        if let Some(stored) = self.bots.get_mut(&bot.id) {
+                            stored.connector_id = None;
+                            dirty = true;
+                        }
+                    } else {
+                        owners.insert(cid.to_string(), bot.id.clone());
+                    }
+                }
+            }
+            if !owners.contains_key(CONNECTOR_DSH) {
+                if let Some(main) = ordered.iter().find(|b| b.is_main).or_else(|| ordered.first()) {
+                    if let Some(stored) = self.bots.get_mut(&main.id) {
+                        if stored.connector_id.is_none() {
+                            stored.connector_id = Some(CONNECTOR_DSH.to_string());
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            if dirty {
+                self.save_bots()?;
+            }
+        }
+
         if self.bots.is_empty() {
             let now = Utc::now().to_rfc3339();
             let main = BotProfile {
@@ -112,6 +155,7 @@ impl BotRegistry {
                 description: "默认企微总入口，负责自然语言控制 DSH、管理记忆、定时任务与调度其他专家 Bot。".to_string(),
                 avatar: BotAvatar::default(),
                 is_main: true,
+                connector_id: Some(CONNECTOR_DSH.to_string()),
                 default_model: None,
                 default_cwd: None,
                 permission_preset: PermissionPresetId::WorkspaceWrite,
@@ -174,6 +218,33 @@ impl BotRegistry {
             .cloned()
     }
 
+    pub fn connector_owner(&self, connector_id: &str) -> Option<BotProfile> {
+        self.bots
+            .values()
+            .find(|b| b.connector_id.as_deref() == Some(connector_id))
+            .cloned()
+    }
+
+    /// One bot, one connector; a configured connector cannot be
+    /// configured again by another bot. Only DSH is open this version.
+    fn validate_connector(&self, connector_id: Option<&str>, self_id: Option<&str>) -> Result<Option<String>> {
+        let Some(cid) = connector_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if !connector_is_open(cid) {
+            anyhow::bail!("连接器「{cid}」尚未开放，本版只做 DSH，Claude Code / Codex 敬请期待");
+        }
+        if let Some(owner) = self.connector_owner(cid) {
+            if Some(owner.id.as_str()) != self_id {
+                anyhow::bail!(
+                    "连接器「{cid}」已被 Bot「{}」配置，一个连接器只能配一个 Bot；先在那个 Bot 里解绑再来",
+                    owner.name
+                );
+            }
+        }
+        Ok(Some(cid.to_string()))
+    }
+
     pub fn create_bot(&mut self, input: UpsertBotInput, actor: &BotActor) -> Result<BotProfile> {
         if let BotActor::Bot { is_main: false, .. } = actor {
             return Err(BotPermissionError("只有 Main Bot 或人类管理员可以创建新的 Bot".into()).into());
@@ -205,15 +276,16 @@ impl BotRegistry {
 
         let now = Utc::now().to_rfc3339();
         let (emoji, color) = AVATAR_PALETTE[self.bots.len() % AVATAR_PALETTE.len()];
-        let avatar_id = BUILT_IN_AVATAR_IDS[self.bots.len() % BUILT_IN_AVATAR_IDS.len()];
-        let avatar = input
-            .avatar
-            .unwrap_or_else(|| BotAvatar {
-                emoji: emoji.to_string(),
-                color: color.to_string(),
-                avatar_id: Some(avatar_id.to_string()),
-            })
-            .normalized();
+        let avatar = input.avatar.unwrap_or_else(|| BotAvatar {
+            emoji: emoji.to_string(),
+            color: color.to_string(),
+            avatar_id: None,
+        });
+        let connector_id = if input.unbind_connector {
+            None
+        } else {
+            self.validate_connector(input.connector_id.as_deref(), None)?
+        };
 
         let mut tool_groups = BotToolGroups::default();
         if let Some(tg) = input.tool_groups {
@@ -235,6 +307,7 @@ impl BotRegistry {
             description: input.description.unwrap_or_default().trim().to_string(),
             avatar,
             is_main: matches!(actor, BotActor::Human) && input.is_main.unwrap_or(false),
+            connector_id,
             default_model: input.default_model,
             default_cwd: input.default_cwd.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             permission_preset: input.permission_preset.unwrap_or(PermissionPresetId::WorkspaceWrite),
@@ -295,6 +368,23 @@ impl BotRegistry {
             }
         }
 
+        // Connector binding: bound bots cannot switch directly —
+        // unbind first, then bind. Uniqueness is enforced for everyone.
+        let connector_id = if patch.unbind_connector {
+            None
+        } else if let Some(wanted) = patch.connector_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(current) = existing.connector_id.as_deref() {
+                if current != wanted {
+                    anyhow::bail!(
+                        "这个 Bot 已绑定连接器「{current}」，不能直接改绑；先解绑，再绑定新的"
+                    );
+                }
+            }
+            self.validate_connector(Some(wanted), Some(bot_id))?
+        } else {
+            existing.connector_id.clone()
+        };
+
         let mut tg = existing.tool_groups.clone();
         if let Some(p) = patch.tool_groups {
             if let Some(v) = p.control { tg.control = v; }
@@ -316,12 +406,13 @@ impl BotRegistry {
                 .description
                 .map(|s| s.trim().to_string())
                 .unwrap_or(existing.description),
-            avatar: patch.avatar.unwrap_or(existing.avatar).normalized(),
+            avatar: patch.avatar.unwrap_or(existing.avatar),
             is_main: if matches!(actor, BotActor::Human) {
                 patch.is_main.unwrap_or(existing.is_main)
             } else {
                 existing.is_main
             },
+            connector_id,
             default_model: patch.default_model.or(existing.default_model),
             default_cwd: match patch.default_cwd {
                 Some(s) => {
@@ -537,76 +628,64 @@ mod tests {
         assert!(rebound.session_id.is_none());
     }
     #[test]
-    fn old_bot_json_without_avatar_id_gets_default_and_unknown_falls_back() {
-        let raw = r##"[
-            {"id":"main","name":"主助理","avatar":{"emoji":"🤖","color":"#3b82f6"},
-             "isMain":true,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"},
-            {"id":"x","name":"X","avatar":{"emoji":"🧠","color":"#8b5cf6","avatarId":"no-such-avatar"},
-             "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}
-        ]"##;
-        let list: Vec<BotProfile> = serde_json::from_str(raw).unwrap();
-        assert!(list[0].avatar.avatar_id.is_none());
-        assert_eq!(
-            list[0].avatar.clone().normalized().avatar_id.as_deref(),
-            Some(crate::bots::types::DEFAULT_AVATAR_ID)
-        );
-        assert_eq!(
-            list[1].avatar.clone().normalized().avatar_id.as_deref(),
-            Some(crate::bots::types::DEFAULT_AVATAR_ID)
-        );
-    }
-
-    #[test]
-    fn avatar_id_round_trips_through_create_update_and_reload() {
+    fn one_bot_one_connector_unique_and_unbind_first() {
         let dir = tempdir().unwrap();
         let mut reg = BotRegistry::new(dir.path());
         reg.load().unwrap();
-        assert_eq!(
-            reg.get_main_bot().avatar.avatar_id.as_deref(),
-            Some(crate::bots::types::DEFAULT_AVATAR_ID)
-        );
+        assert_eq!(reg.get_main_bot().connector_id.as_deref(), Some("dsh"));
 
-        let worker = reg
+        // DSH already configured by main: another bot cannot take it.
+        assert!(reg
             .create_bot(
                 UpsertBotInput {
-                    name: Some("夜巡".into()),
-                    avatar: Some(BotAvatar {
-                        emoji: "🦇".into(),
-                        color: "#334155".into(),
-                        avatar_id: Some("bat-nightwatch".into()),
-                    }),
+                    name: Some("二号".into()),
+                    connector_id: Some("dsh".into()),
                     ..Default::default()
                 },
                 &BotActor::Human,
             )
+            .is_err());
+        // Claude Code / Codex are not open yet.
+        assert!(reg
+            .create_bot(
+                UpsertBotInput {
+                    name: Some("三号".into()),
+                    connector_id: Some("codex".into()),
+                    ..Default::default()
+                },
+                &BotActor::Human,
+            )
+            .is_err());
+        let worker = reg
+            .create_bot(
+                UpsertBotInput { name: Some("二号".into()), ..Default::default() },
+                &BotActor::Human,
+            )
             .unwrap();
-        assert_eq!(worker.avatar.avatar_id.as_deref(), Some("bat-nightwatch"));
+        assert!(worker.connector_id.is_none());
 
-        let updated = reg
+        // Bound bot cannot switch directly; unbind, then bind elsewhere.
+        assert!(reg
+            .update_bot(
+                "main",
+                UpsertBotInput { connector_id: Some("codex".into()), ..Default::default() },
+                &BotActor::Human,
+            )
+            .is_err());
+        reg.update_bot(
+            "main",
+            UpsertBotInput { unbind_connector: true, ..Default::default() },
+            &BotActor::Human,
+        )
+        .unwrap();
+        let rebound = reg
             .update_bot(
                 &worker.id,
-                UpsertBotInput {
-                    avatar: Some(BotAvatar {
-                        emoji: "🦇".into(),
-                        color: "#334155".into(),
-                        avatar_id: Some("bogus".into()),
-                    }),
-                    ..Default::default()
-                },
+                UpsertBotInput { connector_id: Some("dsh".into()), ..Default::default() },
                 &BotActor::Human,
             )
             .unwrap();
-        assert_eq!(
-            updated.avatar.avatar_id.as_deref(),
-            Some(crate::bots::types::DEFAULT_AVATAR_ID)
-        );
-
-        let mut reg2 = BotRegistry::new(dir.path());
-        reg2.load().unwrap();
-        assert_eq!(
-            reg2.get_bot(Some(&worker.id)).unwrap().avatar.avatar_id.as_deref(),
-            Some(crate::bots::types::DEFAULT_AVATAR_ID)
-        );
+        assert_eq!(rebound.connector_id.as_deref(), Some("dsh"));
     }
 
     #[test]

@@ -69,6 +69,8 @@ export interface BotProfile {
   description: string
   avatar: { emoji: string; color: string; avatarId?: string }
   isMain: boolean
+  /** The single connector this bot controls; absent = unbound. */
+  connectorId?: string
   defaultModel?: { provider: string; model: string; reasoningEffort?: string }
   defaultCwd?: string
   permissionPreset: PermissionPresetId

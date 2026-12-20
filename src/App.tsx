@@ -59,6 +59,7 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [qrTrigger, setQrTrigger] = useState(0)
   const [newBotTrigger, setNewBotTrigger] = useState(0)
+  const [settingsOpen, setSettingsOpen] = useState(false)
 
   const showToast = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError })
@@ -264,24 +265,45 @@ export default function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <nav className="settings-links" aria-label="设置">
-            {SETTINGS_ITEMS.map((item) => {
-              const Icon = item.icon
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`settings-link ${tab === item.id ? 'is-active' : ''}`}
-                  onClick={() => setTab(item.id)}
-                >
-                  <Icon size={14} /> {item.label}
-                </button>
-              )
-            })}
-          </nav>
-          <button type="button" className="db-btn" style={{ width: '100%', justifyContent: 'space-between' }} onClick={() => setPaletteOpen(true)}>
-            <span className="db-row"><Search size={13} /> 快速搜索</span>
-            <span className="db-kbd">Ctrl K</span>
+          {settingsOpen && (
+            <nav className="settings-menu" aria-label="设置">
+              {SETTINGS_ITEMS.map((item) => {
+                const Icon = item.icon
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`settings-link ${tab === item.id ? 'is-active' : ''}`}
+                    onClick={() => {
+                      setTab(item.id)
+                      setSettingsOpen(false)
+                    }}
+                  >
+                    <Icon size={14} /> {item.label}
+                  </button>
+                )
+              })}
+              <button
+                type="button"
+                className="settings-link"
+                onClick={() => {
+                  setPaletteOpen(true)
+                  setSettingsOpen(false)
+                }}
+              >
+                <Search size={14} /> 快速搜索
+                <span className="db-kbd" style={{ marginLeft: 'auto' }}>Ctrl K</span>
+              </button>
+            </nav>
+          )}
+          <button
+            type="button"
+            className={`db-btn settings-toggle ${tab !== 'workspace' ? 'is-active' : ''}`}
+            style={{ width: '100%', justifyContent: 'flex-start' }}
+            aria-expanded={settingsOpen}
+            onClick={() => setSettingsOpen((v) => !v)}
+          >
+            <Settings size={14} /> 设置
           </button>
           <div className="db-kpi-hint" style={{ padding: '0 4px', display: 'flex', justifyContent: 'space-between' }}>
             <span className="db-row" style={{ gap: 4 }}>

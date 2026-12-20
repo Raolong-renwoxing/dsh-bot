@@ -21,7 +21,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteIntent {
+    ListCapabilities,
     QueryCurrent,
+    SearchSessions,
+    StopCurrent,
+    CompactCurrent,
     ListWorkspaces,
     ListSessions,
     ListModels,
@@ -143,7 +147,11 @@ pub struct ControlOps {
 pub enum RouteDecision {
     /// Ordinary task: deliver to the currently bound session unchanged.
     Passthrough,
+    ListCapabilities,
     QueryCurrent,
+    SearchSessions { query: String },
+    StopCurrent,
+    CompactCurrent,
     ListWorkspaces,
     ListSessions,
     ListModels,
@@ -175,7 +183,11 @@ impl RouteDecision {
     pub fn intent(&self) -> RouteIntent {
         match self {
             RouteDecision::Passthrough => RouteIntent::Passthrough,
+            RouteDecision::ListCapabilities => RouteIntent::ListCapabilities,
             RouteDecision::QueryCurrent => RouteIntent::QueryCurrent,
+            RouteDecision::SearchSessions { .. } => RouteIntent::SearchSessions,
+            RouteDecision::StopCurrent => RouteIntent::StopCurrent,
+            RouteDecision::CompactCurrent => RouteIntent::CompactCurrent,
             RouteDecision::ListWorkspaces => RouteIntent::ListWorkspaces,
             RouteDecision::ListSessions => RouteIntent::ListSessions,
             RouteDecision::ListModels => RouteIntent::ListModels,
@@ -750,6 +762,32 @@ pub fn parse_route(
     }
     let body = strip_polite(&normalized);
 
+    if crate::gateway::capabilities::is_capability_query(body) {
+        return RouteDecision::ListCapabilities;
+    }
+    // Session search / stop / compact are bridge control operations
+    // backed by real DSH APIs; they never become prompt text.
+    for trigger in ["搜索会话", "搜一下会话", "查找会话", "找一下会话", "search sessions"] {
+        if let Some(rest) = find_after_ci(body, trigger) {
+            let query = rest.trim().trim_start_matches(['：', ':', ' ']).trim();
+            if !query.is_empty() {
+                return RouteDecision::SearchSessions { query: query.to_string() };
+            }
+        }
+    }
+    if matches!(
+        body,
+        "停一下" | "停止" | "停止当前任务" | "停掉当前任务" | "中止当前任务" | "取消当前任务" | "别做了" | "stop"
+    ) {
+        return RouteDecision::StopCurrent;
+    }
+    if matches!(
+        body,
+        "压缩上下文" | "压缩一下上下文" | "压缩会话" | "压缩一下会话" | "compact" | "/compact"
+    ) {
+        return RouteDecision::CompactCurrent;
+    }
+
     // Exact pointer-table queries stay high priority unless content markers
     // veto them ("列出项目里的文件" is determined work, not a list query).
     let content_task = contains_any(body, CONTENT_TASK_MARKERS) || has_path_or_file_hint(body);
@@ -998,6 +1036,7 @@ pub fn looks_like_routing(text: &str, workspaces: &[WorkspaceRef]) -> bool {
         // list_workspaces/list_sessions instead of passthrough.
         "列出", "列一下", "列举", "有哪些", "所有项目", "全部项目", "工作项目",
         "所有会话", "全部会话", "项目列表", "会话列表", "模型切换", "切换模型", "强度切换", "推理强度", "effort",
+        "有哪些功能", "你能做什么", "帮助", "搜索会话", "压缩上下文", "停止当前任务",
     ];
     if hints.iter().any(|h| lower.contains(h)) {
         return true;
@@ -1044,6 +1083,15 @@ mod tests {
         assert_eq!(parse_route("查看所有可用模型", &workspaces(), &sessions()), RouteDecision::ListModels);
         assert_eq!(parse_route("现在用的是什么模型", &workspaces(), &sessions()), RouteDecision::QueryCurrent);
         assert_eq!(parse_route("帮我用模型分析这个 bug", &workspaces(), &sessions()), RouteDecision::Passthrough);
+        assert_eq!(parse_route("有哪些功能", &workspaces(), &sessions()), RouteDecision::ListCapabilities);
+        assert_eq!(parse_route("你能做什么", &workspaces(), &sessions()), RouteDecision::ListCapabilities);
+        assert_eq!(parse_route("这个功能怎么做", &workspaces(), &sessions()), RouteDecision::Passthrough);
+        assert_eq!(
+            parse_route("搜索会话 水平仪", &workspaces(), &sessions()),
+            RouteDecision::SearchSessions { query: "水平仪".into() }
+        );
+        assert_eq!(parse_route("停止当前任务", &workspaces(), &sessions()), RouteDecision::StopCurrent);
+        assert_eq!(parse_route("压缩一下上下文", &workspaces(), &sessions()), RouteDecision::CompactCurrent);
     }
 
     #[test]

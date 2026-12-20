@@ -282,6 +282,45 @@ fn summarize_task(task: &str) -> String {
     }
 }
 
+/// Render `session/search` results defensively: DSH shapes vary across
+/// versions, so pull title/id/snippet from whichever fields exist.
+fn format_session_search_results(query: &str, val: &Value) -> String {
+    let items = val["results"]
+        .as_array()
+        .or_else(|| val["sessions"].as_array())
+        .or_else(|| val["items"].as_array())
+        .or_else(|| val.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if items.is_empty() {
+        return format!("没有搜到和「{query}」相关的历史会话。");
+    }
+    let mut out = format!("搜到 {} 条和「{query}」相关的会话：\n", items.len().min(15));
+    for (i, item) in items.iter().take(15).enumerate() {
+        let title = item["title"]
+            .as_str()
+            .or_else(|| item["name"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("未命名会话");
+        let id = item["sessionId"].as_str().or_else(|| item["id"].as_str()).unwrap_or("");
+        let snippet = item["snippet"]
+            .as_str()
+            .or_else(|| item["preview"].as_str())
+            .or_else(|| item["summary"].as_str())
+            .unwrap_or("");
+        out.push_str(&format!("{}. **{}**", i + 1, title.trim()));
+        if !id.is_empty() {
+            out.push_str(&format!("（`{id}`）"));
+        }
+        if !snippet.trim().is_empty() {
+            out.push_str(&format!("\n   {}", summarize_task(snippet.trim())));
+        }
+        out.push('\n');
+    }
+    out.push_str("想接管哪条，说「接管会话 标题」就行。");
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum GatewayEvent {
@@ -1979,14 +2018,20 @@ impl GatewayService {
             let rule_decision = parse_route(&msg.text, &workspaces, &sessions);
 
             // Fast path: short unambiguous pointer-table queries skip the API call.
-            let is_fast_path = msg.text.trim().chars().count() <= 18
+            let is_fast_path = matches!(
+                rule_decision,
+                RouteDecision::ListCapabilities
+                    | RouteDecision::SearchSessions { .. }
+                    | RouteDecision::StopCurrent
+                    | RouteDecision::CompactCurrent
+            ) || (msg.text.trim().chars().count() <= 18
                 && matches!(
                     rule_decision,
                     RouteDecision::QueryCurrent
                         | RouteDecision::ListWorkspaces
                         | RouteDecision::ListSessions
                         | RouteDecision::ListModels
-                );
+                ));
             let decision = if is_fast_path {
                 rule_decision
             } else {
@@ -2714,6 +2759,65 @@ impl GatewayService {
     ) {
         match decision {
             RouteDecision::Passthrough => {}
+            RouteDecision::ListCapabilities => {
+                let _ = ch
+                    .reply_markdown(
+                        &msg.frame,
+                        &msg.chat_id,
+                        &crate::gateway::capabilities::render_capabilities_help(),
+                    )
+                    .await;
+            }
+            RouteDecision::SearchSessions { query } => {
+                if !self.dsh.is_connected() {
+                    let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "执行器还没连接，连上之后才能搜索历史会话。").await;
+                    return;
+                }
+                match self.dsh.session_search(&query).await {
+                    Ok(val) => {
+                        let text = format_session_search_results(&query, &val);
+                        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &text).await;
+                    }
+                    Err(err) => {
+                        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &format!("搜索会话失败：{err}")).await;
+                    }
+                }
+            }
+            RouteDecision::StopCurrent => {
+                let sid = self.bots.lock().unwrap().get_binding(chat_key).and_then(|b| b.session_id);
+                match sid.filter(|s| !s.trim().is_empty()) {
+                    Some(sid) => {
+                        self.dispatcher.abort_stream(&sid);
+                        match self.dsh.session_cancel(&sid).await {
+                            Ok(_) => {
+                                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "已停止当前任务。").await;
+                            }
+                            Err(err) => {
+                                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &format!("停止失败：{err}")).await;
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "当前没有正在运行的会话。").await;
+                    }
+                }
+            }
+            RouteDecision::CompactCurrent => {
+                let sid = self.bots.lock().unwrap().get_binding(chat_key).and_then(|b| b.session_id);
+                match sid.filter(|s| !s.trim().is_empty()) {
+                    Some(sid) => match self.dsh.commands_execute(&sid, "/compact").await {
+                        Ok(_) => {
+                            let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "已压缩当前会话上下文。").await;
+                        }
+                        Err(err) => {
+                            let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &format!("压缩失败：{err}")).await;
+                        }
+                    },
+                    None => {
+                        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "当前没有会话可压缩。").await;
+                    }
+                }
+            }
             RouteDecision::QueryCurrent => {
                 let binding = self.bots.lock().unwrap().get_binding(chat_key);
                 let text = match &binding {

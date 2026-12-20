@@ -56,47 +56,13 @@ pub struct BotModelSelection {
     pub reasoning_effort: Option<String>,
 }
 
-/// Built-in avatar ids shipped with the frontend (see src/lib/avatars.ts,
-/// the single source of truth for name/role/image). Kept in sync by hand:
-/// adding an avatar means adding it there and here.
-pub const DEFAULT_AVATAR_ID: &str = "whale-controller";
-pub const BUILT_IN_AVATAR_IDS: &[&str] = &[
-    "whale-controller",
-    "penguin-detective",
-    "pink-whale-engineer",
-    "octopus-social",
-    "crab-video",
-    "black-fox-terminal",
-    "panda-ops",
-    "sloth-scheduler",
-    "bee-growth",
-    "koala-support",
-    "bat-nightwatch",
-    "dragon-coordinator",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotAvatar {
     pub emoji: String,
     pub color: String,
-    /// Built-in avatar selection. Optional so old bots.json files without
-    /// it keep loading; normalized to a known id (default when missing or
-    /// unknown) by `normalized()` before saving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_id: Option<String>,
-}
-
-impl BotAvatar {
-    pub fn normalized(mut self) -> Self {
-        let known = self
-            .avatar_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| BUILT_IN_AVATAR_IDS.contains(id));
-        self.avatar_id = Some(known.unwrap_or(DEFAULT_AVATAR_ID).to_string());
-        self
-    }
 }
 
 impl Default for BotAvatar {
@@ -104,7 +70,7 @@ impl Default for BotAvatar {
         Self {
             emoji: "🤖".to_string(),
             color: "#3b82f6".to_string(),
-            avatar_id: Some(DEFAULT_AVATAR_ID.to_string()),
+            avatar_id: None,
         }
     }
 }
@@ -148,6 +114,21 @@ impl BotToolGroups {
     }
 }
 
+/// Connector catalog: one bot binds exactly one connector, and a
+/// connector already configured by a bot cannot be configured again by
+/// another. Only DSH is open in this version; Claude Code / Codex are
+/// listed as coming soon and cannot be bound yet.
+pub const CONNECTOR_DSH: &str = "dsh";
+pub const CONNECTORS: &[(&str, &str, bool)] = &[
+    ("dsh", "DSH", true),
+    ("claude-code", "Claude Code", false),
+    ("codex", "Codex", false),
+];
+
+pub fn connector_is_open(id: &str) -> bool {
+    CONNECTORS.iter().any(|(cid, _, open)| *cid == id && *open)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotProfile {
@@ -161,6 +142,10 @@ pub struct BotProfile {
     pub avatar: BotAvatar,
     #[serde(default)]
     pub is_main: bool,
+    /// The single connector this bot controls ("dsh" today). None =
+    /// not bound yet. Unique across bots, enforced in the registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<BotModelSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]

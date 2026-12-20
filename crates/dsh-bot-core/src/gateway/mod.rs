@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod capabilities;
 pub mod audit;
 pub mod escape;
 pub mod merge;

@@ -14,11 +14,19 @@ interface BotDraft {
   color: string
   avatarId: string
   isMain: boolean
+  /** '' = unbound. One bot, one connector; occupied ones are disabled. */
+  connectorId: string
   modelKey: string
   defaultCwd: string
   permissionPreset: PermissionPresetId
   toolGroups: BotProfile['toolGroups']
 }
+
+const CONNECTORS: Array<{ id: string; label: string; open: boolean }> = [
+  { id: 'dsh', label: 'DSH', open: true },
+  { id: 'claude-code', label: 'Claude Code', open: false },
+  { id: 'codex', label: 'Codex', open: false },
+]
 
 export function BotsView(props: {
   bots: BotProfile[]
@@ -46,6 +54,7 @@ export function BotsView(props: {
       color: '#38bdf8',
       avatarId: DEFAULT_AVATAR_ID,
       isMain: false,
+      connectorId: '',
       modelKey: '',
       defaultCwd: '',
       permissionPreset: 'workspace-write',
@@ -63,6 +72,7 @@ export function BotsView(props: {
       color: b.avatar.color,
       avatarId: resolveAvatar(b.avatar.avatarId).id,
       isMain: b.isMain,
+      connectorId: b.connectorId ?? '',
       modelKey: b.defaultModel ? `${b.defaultModel.provider}/${b.defaultModel.model}` : '',
       defaultCwd: b.defaultCwd ?? '',
       permissionPreset: b.permissionPreset,
@@ -91,6 +101,11 @@ export function BotsView(props: {
         description: editing.description.trim(),
         avatar: { emoji: editing.emoji || '🤖', color: editing.color || '#3b82f6', avatarId: resolveAvatar(editing.avatarId).id },
         isMain: editing.isMain,
+        ...(editing.connectorId
+          ? { connectorId: editing.connectorId }
+          : editing.id
+            ? { unbindConnector: true }
+            : {}),
         ...(model ? { defaultModel: model } : {}),
         defaultCwd: editing.defaultCwd.trim(),
         permissionPreset: editing.permissionPreset,
@@ -142,7 +157,8 @@ export function BotsView(props: {
             </div>
             {b.description && <div className="db-kpi-hint">{b.description}</div>}
             <div className="db-kpi-hint">
-              权限：<span className="db-mono">{b.permissionPreset}</span>
+              连接器：{b.connectorId ? CONNECTORS.find((c) => c.id === b.connectorId)?.label ?? b.connectorId : '未绑定'}
+              {' · '}权限：<span className="db-mono">{b.permissionPreset}</span>
               {b.defaultCwd ? ` · 目录：${b.defaultCwd}` : ''}
             </div>
             <div className="db-row" style={{ flexWrap: 'wrap' }}>
@@ -186,6 +202,29 @@ export function BotsView(props: {
               <div className="db-field">
                 <label className="db-label">角色定位</label>
                 <input className="db-input" value={editing.role} onChange={(e) => setEditing({ ...editing, role: e.target.value })} />
+              </div>
+              <div className="db-field">
+                <label className="db-label">连接器（一 Bot 一连接器）</label>
+                <select
+                  className="db-select"
+                  value={editing.connectorId}
+                  onChange={(e) => setEditing({ ...editing, connectorId: e.target.value })}
+                >
+                  <option value="">{editing.id ? '未绑定（解绑）' : '未绑定'}</option>
+                  {CONNECTORS.map((c) => {
+                    const owner = props.bots.find((b) => b.connectorId === c.id && b.id !== editing.id)
+                    const disabled = !c.open || !!owner
+                    return (
+                      <option key={c.id} value={c.id} disabled={disabled}>
+                        {c.label}
+                        {!c.open ? '（敬请期待）' : owner ? `（已被「${owner.name}」配置）` : ''}
+                      </option>
+                    )
+                  })}
+                </select>
+                <div className="db-kpi-hint">
+                  已配置过的连接器不能再配给别的 Bot；已绑定的 Bot 先选「未绑定（解绑）」保存，才能改绑。本版只开放 DSH。
+                </div>
               </div>
               <div className="db-field">
                 <label className="db-label">默认模型</label>
