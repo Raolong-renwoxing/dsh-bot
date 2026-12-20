@@ -27,6 +27,8 @@ export const isTauri = () =>
 
 export const api = {
   getOverview: () => invoke<AppOverview>('get_overview'),
+  sendDesktopMessage: (botId: string, text: string) =>
+    invoke<void>('send_desktop_message', { botId, text }),
 
   getDshStatus: () => invoke<DshStatusSnapshot>('get_dsh_status'),
   getDshConfig: () => invoke<DshConnectionConfig>('get_dsh_config'),

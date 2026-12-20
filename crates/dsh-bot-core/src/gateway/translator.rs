@@ -418,6 +418,7 @@ impl TranslatorClient {
         models: &[ModelRef],
         pending_candidates: &[PendingCandidateRef],
         current_summary: &str,
+        habits: &str,
     ) -> Result<RouteDecision, String> {
         let workspace_list: Vec<Value> = workspaces
             .iter()
@@ -440,7 +441,8 @@ impl TranslatorClient {
 2) 当 pendingCandidates 非空且用户在选其中一项（编号、序数、“最后一个”、简称、确认词），用 select_candidate 并填 candidateIndex；如果用户要放弃本次切换/确认，用 cancel_pending；如果用户换了新话题或发了新任务，按新意图或 passthrough 处理。\
 3) 问有哪些功能/你能做什么/帮助用 list_capabilities；搜索历史会话用 search_sessions 并把关键词填 task；停止当前任务用 stop_current；压缩上下文用 compact_current。问当前在哪个工作目录/项目/工作区/会话/用什么模型用 query_current；列出/查看所有工作项目/工作目录/工作区用 list_workspaces；列出某个或当前项目下的所有会话/对话用 list_sessions；列出/询问有哪些可选或可用的模型用 list_models；问模型强度/思考强度/强度有哪些/effort 用 list_efforts；问哪些任务在跑/正在执行的会话/任务起了没用 list_running；要求切换执行模型用 switch_model 并填 modelId。这些控制面查询绝不能用 passthrough。\
 4) 切换工作区/会话并带任务时 intent 用 switch_and_task，task 只写切换之后要做的事，保留原意。\
-5) 普通任务/问答/改代码/查 bug/编译测试等具体工作用 passthrough；拿不准是不是切换时用 passthrough 并降低 confidence。";
+5) 普通任务/问答/改代码/查 bug/编译测试等具体工作用 passthrough；拿不准是不是切换时用 passthrough 并降低 confidence。\
+6) userHabits 是用户操作习惯（常用说法→意图、常选项目/模型/强度），只辅助理解通俗说法；当前明确指令与习惯冲突时以当前指令为准；习惯本身绝不触发执行，切换/分发仍走确认。";
         let user = json!({
             "originalText": original_text,
             "current": current_summary,
@@ -448,6 +450,7 @@ impl TranslatorClient {
             "sessions": session_list,
             "models": model_list,
             "pendingCandidates": pending_candidates,
+            "userHabits": habits,
         })
         .to_string();
         let content = self.chat(system, &user, 400).await?;

@@ -28,6 +28,7 @@ use crate::fs_util::{resolve_data_dir, resolve_dsh_home, InstanceLock};
 use crate::gateway::approval::{ApprovalBroker, ApprovalDecision, ApprovalRequest, PendingApprovalView};
 use crate::gateway::audit::{build_timeline_summary, AuditEntry, AuditLog};
 use crate::gateway::escape::{parse_escape_command, EscapeCommand};
+use crate::gateway::habits::{extract_habits, habit_summary, render_habits, HABIT_TOPIC};
 use crate::gateway::guide::{
     parse_guide_reply, EffortChoice, GuideOption, GuideReply, GuideState, GuideStep, ModelChoice,
     SessionMode, EFFORT_LEVELS,
@@ -1576,12 +1577,117 @@ impl GatewayService {
         allowed.contains(&msg.user_id)
     }
 
+    /// Refresh the bot's habit memory from real audit records.
+    fn update_habits(&self, bot_id: &str) {
+        let entries = self.audit.list_recent(300, None);
+        let habits = extract_habits(&entries, bot_id);
+        if habits.is_empty() {
+            return;
+        }
+        let body = render_habits(&habits, entries.len());
+        let addr = MemoryAddress {
+            scope: MemoryScope::Bot,
+            bot_id: Some(bot_id.to_string()),
+            chat_key: None,
+            topic: Some(HABIT_TOPIC.to_string()),
+        };
+        let _ = self.memory.lock().unwrap().save(
+            &addr,
+            &body,
+            &BotActor::Human,
+            Some("用户操作习惯：常用说法、常选项目/模型/强度、操作顺序".into()),
+            Some(vec!["habit".into(), "user-habits".into()]),
+            false,
+            None,
+        );
+    }
+
+    fn habit_summary_for_bot(&self, bot_id: &str) -> String {
+        let addr = MemoryAddress {
+            scope: MemoryScope::Bot,
+            bot_id: Some(bot_id.to_string()),
+            chat_key: None,
+            topic: Some(HABIT_TOPIC.to_string()),
+        };
+        self.memory
+            .lock()
+            .unwrap()
+            .read(&addr, &BotActor::Human, None)
+            .ok()
+            .flatten()
+            .map(|r| habit_summary(&r.body, 1200))
+            .unwrap_or_default()
+    }
+
+    /// Desktop IM input: synthesize an inbound message on the bot's
+    /// existing WeCom conversation (or a desktop-only chat when no
+    /// binding exists yet) and run the exact same control pipeline —
+    /// guide, numbered picks, confirmation, source labels, timeline.
+    /// Replies appear on the desktop timeline; when a real WeCom
+    /// chat is bound they also sync there via proactive push.
+    pub async fn send_desktop_message(self: &Arc<Self>, bot_id: &str, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            anyhow::bail!("消息不能为空");
+        }
+        let binding = self
+            .bots
+            .lock()
+            .unwrap()
+            .list_bindings()
+            .into_iter()
+            .filter(|b| b.bot_id == bot_id)
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        let cfg = self.config.read().await.clone();
+        let channel = binding
+            .as_ref()
+            .and_then(|b| cfg.channels.iter().find(|c| c.id == b.channel_id))
+            .or_else(|| cfg.channels.iter().find(|c| c.default_bot_id == bot_id))
+            .or_else(|| cfg.channels.first())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("还没有配置企微机器人，先在设置里绑定一个"))?;
+        let (chat_type, chat_id, user_id) = match &binding {
+            Some(b) => (
+                b.chat_type.clone(),
+                b.chat_id.clone(),
+                b.user_id.clone().unwrap_or_else(|| "desktop".into()),
+            ),
+            None => ("single".into(), format!("desktop:{bot_id}"), "desktop".into()),
+        };
+        let msg = WeComInboundMessage {
+            channel_id: channel.id.clone(),
+            channel_name: channel.name.clone(),
+            msg_id: format!("desktop-{}", Utc::now().timestamp_millis()),
+            ai_bot_id: channel.bot_id.clone(),
+            chat_type,
+            chat_id,
+            user_id,
+            text: text.to_string(),
+            raw_msg_type: "desktop".into(),
+            quote_text: None,
+            quote_msg_id: None,
+            attachments: Vec::new(),
+            response_url: None,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            frame: crate::wecom::ReplyFrameRef {
+                headers: crate::wecom::FrameHeaders { req_id: String::new() },
+            },
+        };
+        self.handle_inbound_message(msg).await;
+        self.notify_state_changed("desktop-message");
+        Ok(())
+    }
+
     async fn handle_inbound_message(self: &Arc<Self>, msg: WeComInboundMessage) {
+        self.handle_inbound_inner(msg).await;
+    }
+
+    async fn handle_inbound_inner(self: &Arc<Self>, msg: WeComInboundMessage) {
         let Some(ch) = self.get_channel(&msg.channel_id).await else {
             return;
         };
         let ch_cfg = ch.current_config();
-        if !self.is_authorized(&msg, &ch_cfg).await {
+        if msg.raw_msg_type != "desktop" && !self.is_authorized(&msg, &ch_cfg).await {
             self.audit
                 .record(
                     "warn",
@@ -1621,6 +1727,7 @@ impl GatewayService {
                     Some(json!({ "botId": bot.id, "chatKey": chat_key })),
                 )
                 .await;
+            self.update_habits(&bot.id);
         }
 
         if self.approvals.has_pending_for_chat(&chat_key) {
@@ -1765,8 +1872,8 @@ impl GatewayService {
         text: &str,
         ok: bool,
     ) {
-        self.record_control_result(msg, chat_key, text, ok).await;
         if msg.raw_msg_type == "card_event" {
+            self.record_control_result(msg, chat_key, text, ok).await;
             let labeled = format!("{CONTROL_LABEL}\n{text}");
             self.record_sent(chat_key, &labeled, MessageSource::Control);
             if let Err(err) = ch.proactive_send_markdown(&msg.chat_id, &labeled).await {
@@ -1964,6 +2071,9 @@ impl GatewayService {
             format!("{CONTROL_LABEL}\n{text}")
         };
         self.record_sent(chat_key, &labeled, MessageSource::Control);
+        // Every control reply lands on the desktop IM timeline too,
+        // so desktop-originated commands see their replies there.
+        self.record_control_result(msg, chat_key, text, true).await;
         let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &labeled).await;
     }
 
@@ -3017,8 +3127,13 @@ impl GatewayService {
             rule_decision
         } else if model_ready && looks_like_routing(&msg.text, &workspaces) {
             let current = self.format_current_route_summary(chat_key, &workspaces, &sessions);
+            let habit_bot = self.resolve_bot_for_channel(
+                self.bots.lock().unwrap().get_binding(chat_key).as_ref(),
+                &ch.current_config(),
+            );
+            let habits = self.habit_summary_for_bot(&habit_bot.id);
             match client
-                .translate_input(&msg.text, &workspaces, &sessions, &models, &[], &current)
+                .translate_input(&msg.text, &workspaces, &sessions, &models, &[], &current, &habits)
                 .await
             {
                 Ok(RouteDecision::SelectCandidate { .. } | RouteDecision::CancelPending) => {

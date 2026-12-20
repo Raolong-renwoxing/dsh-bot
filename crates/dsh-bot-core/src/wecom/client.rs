@@ -315,6 +315,15 @@ impl WeComChannel {
     }
 
     pub async fn reply_markdown(&self, frame: &ReplyFrameRef, chat_id: &str, text: &str) -> Result<()> {
+        // Desktop-originated messages have no WeCom frame: sync the
+        // reply to the bound WeCom chat proactively; a desktop-only
+        // chat has nowhere to sync to (desktop timeline already has it).
+        if frame.headers.req_id.is_empty() {
+            if chat_id.starts_with("desktop:") {
+                return Ok(());
+            }
+            return self.proactive_send_markdown(chat_id, text).await;
+        }
         let chunks = split_text(&polish_markdown(text), WECOM_MAX_MESSAGE_CHARS);
         if chunks.is_empty() || !self.connected.load(Ordering::SeqCst) {
             return Ok(());
@@ -375,7 +384,7 @@ impl WeComChannel {
             return Ok(());
         }
         let template_card = to_wecom_template_card(card);
-        let res = if let Some(f) = frame {
+        let res = if let Some(f) = frame.filter(|f| !f.headers.req_id.is_empty()) {
             let body = json!({
                 "msgtype": "template_card",
                 "template_card": template_card,

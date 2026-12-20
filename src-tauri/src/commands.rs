@@ -20,6 +20,15 @@ fn err_str(e: impl std::fmt::Display) -> String {
 }
 
 #[tauri::command]
+pub async fn send_desktop_message(
+    state: State<'_, AppState>,
+    bot_id: String,
+    text: String,
+) -> Result<(), String> {
+    state.gw.send_desktop_message(&bot_id, &text).await.map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn get_overview(state: State<'_, AppState>) -> Result<AppOverview, String> {
     Ok(state.gw.get_overview().await)
 }

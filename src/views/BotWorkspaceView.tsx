@@ -1,6 +1,6 @@
-import { useState } from 'react'
-import { ArrowLeft, ChevronRight, Pencil, RefreshCw } from 'lucide-react'
-import { formatTime } from '../lib/api'
+import { useEffect, useRef, useState } from 'react'
+import { ArrowLeft, ChevronRight, Pencil, RefreshCw, Send } from 'lucide-react'
+import { api, formatTime } from '../lib/api'
 import { resolveAvatar } from '../lib/avatars'
 import type {
   AppOverview,
@@ -97,6 +97,27 @@ export function BotWorkspaceView(props: {
     .reverse()
   const sourceLabel = (category: string) =>
     category === 'timeline-dsh' ? 'DSH 会话' : 'bot 控制层'
+  const [draft, setDraft] = useState('')
+  const [sending, setSending] = useState(false)
+  const chatRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const el = chatRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [timeline.length, layer])
+  const send = async () => {
+    const text = draft.trim()
+    if (!text || sending) return
+    setSending(true)
+    try {
+      await api.sendDesktopMessage(bot.id, text)
+      setDraft('')
+      await props.onRefresh()
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : String(e), true)
+    } finally {
+      setSending(false)
+    }
+  }
 
   return (
     <div className="bot-workspace">
@@ -133,7 +154,7 @@ export function BotWorkspaceView(props: {
               : pending.length > 0
                 ? `${pending.length} 条操作等你确认（在企微里回复）`
                 : online
-                  ? '在企微里发指令，这里同步显示对话'
+                  ? '在下面或企微里发指令，对话同步显示'
                   : '待连接：企微或 DSH 执行器还没连上'}
           </p>
         </div>
@@ -171,9 +192,10 @@ export function BotWorkspaceView(props: {
 
       <section className="bot-panel">
         {layer === 'flow' && (
-          <div className="im-chat">
+          <>
+          <div className="im-chat" ref={chatRef}>
             {timeline.length === 0 && (
-              <p className="im-empty">还没有对话。在企微里给这个 Bot 发第一条指令，这里会同步显示。</p>
+              <p className="im-empty">还没有对话。在下面输入框发第一条指令，或在企微里发，这里都会同步显示。</p>
             )}
             {timeline.map((l, i) =>
               l.category === 'timeline-user' ? (
@@ -192,6 +214,25 @@ export function BotWorkspaceView(props: {
               ),
             )}
           </div>
+          <div className="im-composer">
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  void send()
+                }
+              }}
+              placeholder={`给 ${bot.name} 发指令，和企微里一样`}
+              rows={2}
+              aria-label="输入指令"
+            />
+            <button type="button" className="im-send" onClick={() => void send()} disabled={sending || !draft.trim()} aria-label="发送">
+              <Send size={16} />
+            </button>
+          </div>
+          </>
         )}
 
         {layer === 'detail' && tab === 'schedules' && (

@@ -3,6 +3,7 @@ pub mod capabilities;
 pub mod audit;
 pub mod escape;
 pub mod guide;
+pub mod habits;
 pub mod merge;
 pub mod questions;
 pub mod routing;
