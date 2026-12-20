@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::TranslatorConfig;
-use crate::gateway::routing::{RouteDecision, SessionRef, WorkspaceRef};
+use crate::gateway::routing::{ModelRef, RouteDecision, SessionRef, WorkspaceRef};
 
 /// Structured command the model must return. Unknown fields are ignored;
 /// missing/invalid fields fail validation and trigger rule fallback.
@@ -34,13 +34,30 @@ pub struct ModelCommand {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
     pub task: Option<String>,
+    /// 1-based index chosen from the active pending confirmation list.
+    #[serde(default)]
+    pub candidate_index: Option<usize>,
     #[serde(default)]
     pub confidence: f64,
     /// Echo of the user's sentence; the bridge always keeps its own copy
     /// and never trusts this field for task delivery.
     #[serde(default)]
     pub original_text: Option<String>,
+}
+
+/// One numbered item currently waiting for the user's pick (sent to the
+/// small model only when a confirmation list is active).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCandidateRef {
+    pub index: usize,
+    pub kind: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +114,8 @@ pub fn validate_model_command(
     command: &ModelCommand,
     workspaces: &[WorkspaceRef],
     sessions: &[SessionRef],
+    models: &[ModelRef],
+    pending_candidates: &[PendingCandidateRef],
     min_confidence: f64,
 ) -> Result<RouteDecision, String> {
     let task = command
@@ -111,7 +130,47 @@ pub fn validate_model_command(
         "query_current" => Ok(RouteDecision::QueryCurrent),
         "list_workspaces" => Ok(RouteDecision::ListWorkspaces),
         "list_sessions" => Ok(RouteDecision::ListSessions),
+        "list_models" => Ok(RouteDecision::ListModels),
         "new_session" => Ok(RouteDecision::NewSession { task }),
+        "switch_model" => {
+            let wanted = command
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "模型没有给出 modelId".to_string())?;
+            let model = models
+                .iter()
+                .find(|m| {
+                    m.key.eq_ignore_ascii_case(wanted)
+                        || m.model.eq_ignore_ascii_case(wanted)
+                        || m.name.eq_ignore_ascii_case(wanted)
+                })
+                .cloned()
+                .ok_or_else(|| format!("模型给出的执行模型不在候选列表里: {wanted}"))?;
+            Ok(RouteDecision::SwitchModel { model })
+        }
+        "select_candidate" => {
+            if pending_candidates.is_empty() {
+                return Err("当前没有待确认列表，不能选择编号".to_string());
+            }
+            let idx = command
+                .candidate_index
+                .ok_or_else(|| "模型没有给出 candidateIndex".to_string())?;
+            if idx < 1 || idx > pending_candidates.len() {
+                return Err(format!("模型给出的编号超出范围: {idx}"));
+            }
+            if !confident {
+                return Err("模型对待选编号的置信度不足".to_string());
+            }
+            Ok(RouteDecision::SelectCandidate { index: idx - 1 })
+        }
+        "cancel_pending" => {
+            if pending_candidates.is_empty() {
+                return Err("当前没有待确认列表可取消".to_string());
+            }
+            Ok(RouteDecision::CancelPending)
+        }
         "switch_workspace" | "switch_and_task" => {
             let wanted = command
                 .workspace_id
@@ -160,10 +219,33 @@ pub fn parse_model_reply(
     sessions: &[SessionRef],
     min_confidence: f64,
 ) -> Result<RouteDecision, String> {
+    parse_model_reply_with_pending(content, workspaces, sessions, &[], min_confidence)
+}
+
+/// Parse + validate one raw model reply with optional models and active pending list.
+pub fn parse_model_reply_with_pending(
+    content: &str,
+    workspaces: &[WorkspaceRef],
+    sessions: &[SessionRef],
+    pending_candidates: &[PendingCandidateRef],
+    min_confidence: f64,
+) -> Result<RouteDecision, String> {
+    parse_model_reply_with_context(content, workspaces, sessions, &[], pending_candidates, min_confidence)
+}
+
+/// Parse + validate one raw model reply with full bridge candidate context.
+pub fn parse_model_reply_with_context(
+    content: &str,
+    workspaces: &[WorkspaceRef],
+    sessions: &[SessionRef],
+    models: &[ModelRef],
+    pending_candidates: &[PendingCandidateRef],
+    min_confidence: f64,
+) -> Result<RouteDecision, String> {
     let value = extract_json_object(content).ok_or_else(|| "模型回复不是 JSON".to_string())?;
     let command: ModelCommand =
         serde_json::from_value(value).map_err(|e| format!("模型命令字段不合格: {e}"))?;
-    validate_model_command(&command, workspaces, sessions, min_confidence)
+    validate_model_command(&command, workspaces, sessions, models, pending_candidates, min_confidence)
 }
 
 /// Fact tokens that must survive output polishing byte-for-byte:
@@ -319,12 +401,16 @@ impl TranslatorClient {
 
     /// Translate one user sentence into a validated routing decision.
     /// `current_summary` is a one-line description of the current binding
-    /// (workspace/session names only — no code, no secrets).
+    /// (workspace/session names only — no code, no secrets). When a numbered
+    /// confirmation list is waiting, `pending_candidates` lets the model
+    /// resolve natural replies like "我要最后一个" or "切到刚才那个 tmp".
     pub async fn translate_input(
         &self,
         original_text: &str,
         workspaces: &[WorkspaceRef],
         sessions: &[SessionRef],
+        models: &[ModelRef],
+        pending_candidates: &[PendingCandidateRef],
         current_summary: &str,
     ) -> Result<RouteDecision, String> {
         let workspace_list: Vec<Value> = workspaces
@@ -336,21 +422,35 @@ impl TranslatorClient {
             .take(20)
             .map(|s| json!({ "id": s.id, "title": s.title }))
             .collect();
-        let system = "你是企业微信机器人自己的理解模型，只负责把用户的话翻译成结构化命令，不执行任务。\
-只输出一个 JSON 对象，不要解释。字段：intent（query_current/list_workspaces/list_sessions/switch_workspace/switch_session/new_session/switch_and_task/passthrough）、workspaceId、sessionId、task、confidence（0到1）、originalText。\
-规则：workspaceId/sessionId 只能从候选列表里选，选不准就降低 confidence，不要编造 id；切换并带任务时 intent 用 switch_and_task，task 只写切换之后要做的事，不要改写任务原意；任务确定之前的主处理归桥层：列出/查看所有项目、工作项目、工作区用 list_workspaces，列出某个或当前项目下的所有会话/对话用 list_sessions，问当前在哪个项目/会话用 query_current，这三类绝不能用 passthrough。只有用户已经确定要开始或接管会话并执行具体任务（改代码、查 bug、写文件等）才用 passthrough 或 switch_and_task；拿不准是不是切换时用 passthrough 并降低 confidence。";
+        let model_list: Vec<Value> = models
+            .iter()
+            .take(30)
+            .map(|m| json!({ "id": m.key, "name": m.name }))
+            .collect();
+        let system = "你是企业微信机器人自己的语义理解与路由模型，只负责把用户的话翻译成结构化控制命令，不执行任务。\
+只输出一个 JSON 对象，不要解释。字段：intent（query_current/list_workspaces/list_sessions/list_models/switch_workspace/switch_session/switch_model/new_session/switch_and_task/select_candidate/cancel_pending/passthrough）、workspaceId、sessionId、modelId、candidateIndex（1-based 整数）、task、confidence（0到1）、originalText。\
+规则：\
+1) workspaceId/sessionId/modelId 只能从候选列表里选，不要编造 id；允许容错大小写、缺下划线/短横线或简称（如 DSHTMP 对应 dsh_tmp）。\
+2) 当 pendingCandidates 非空且用户在选其中一项（编号、序数、“最后一个”、简称、确认词），用 select_candidate 并填 candidateIndex；如果用户要放弃本次切换/确认，用 cancel_pending；如果用户换了新话题或发了新任务，按新意图或 passthrough 处理。\
+3) 问当前在哪个工作目录/项目/工作区/会话/用什么模型用 query_current；列出/查看所有工作项目/工作目录/工作区用 list_workspaces；列出某个或当前项目下的所有会话/对话用 list_sessions；列出/询问有哪些可选或可用的模型用 list_models；要求切换执行模型用 switch_model 并填 modelId。这些控制面查询绝不能用 passthrough。\
+4) 切换工作区/会话并带任务时 intent 用 switch_and_task，task 只写切换之后要做的事，保留原意。\
+5) 普通任务/问答/改代码/查 bug/编译测试等具体工作用 passthrough；拿不准是不是切换时用 passthrough 并降低 confidence。";
         let user = json!({
             "originalText": original_text,
             "current": current_summary,
             "workspaces": workspace_list,
             "sessions": session_list,
+            "models": model_list,
+            "pendingCandidates": pending_candidates,
         })
         .to_string();
         let content = self.chat(system, &user, 400).await?;
-        parse_model_reply(
+        parse_model_reply_with_context(
             &content,
             workspaces,
             sessions,
+            models,
+            pending_candidates,
             self.config.clamped_min_confidence(),
         )
     }
@@ -385,7 +485,7 @@ impl TranslatorClient {
             },
             Err(message) => TranslatorTestResult {
                 ok: false,
-                message: format!("没连通：{message}"),
+                message,
                 latency_ms: None,
                 model: Some(self.config.model.clone()),
             },
@@ -451,6 +551,103 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(decision, RouteDecision::ConfirmWorkspace { .. }));
+    }
+
+    #[test]
+    fn select_candidate_and_cancel_validation() {
+        let pending = vec![
+            PendingCandidateRef {
+                index: 1,
+                kind: "workspace".into(),
+                label: "dsh-bot".into(),
+                detail: Some(r"E:\dsh-bot".into()),
+            },
+            PendingCandidateRef {
+                index: 2,
+                kind: "workspace".into(),
+                label: "dsh_tmp".into(),
+                detail: Some(r"E:\dsh_tmp".into()),
+            },
+        ];
+        let picked = parse_model_reply_with_pending(
+            r#"{"intent":"select_candidate","candidateIndex":2,"confidence":0.95}"#,
+            &workspaces(),
+            &[],
+            &pending,
+            0.72,
+        )
+        .unwrap();
+        assert_eq!(picked, RouteDecision::SelectCandidate { index: 1 });
+
+        assert!(parse_model_reply_with_pending(
+            r#"{"intent":"select_candidate","candidateIndex":9,"confidence":0.99}"#,
+            &workspaces(),
+            &[],
+            &pending,
+            0.72,
+        )
+        .is_err());
+
+        assert!(parse_model_reply_with_pending(
+            r#"{"intent":"select_candidate","candidateIndex":1,"confidence":0.99}"#,
+            &workspaces(),
+            &[],
+            &[],
+            0.72,
+        )
+        .is_err());
+
+        let cancel = parse_model_reply_with_pending(
+            r#"{"intent":"cancel_pending","confidence":0.9}"#,
+            &workspaces(),
+            &[],
+            &pending,
+            0.72,
+        )
+        .unwrap();
+        assert_eq!(cancel, RouteDecision::CancelPending);
+    }
+
+    #[test]
+    fn list_and_switch_model_validation() {
+        let models = vec![
+            ModelRef::new("deepseek".into(), "deepseek-chat".into(), "DeepSeek Chat".into()),
+            ModelRef::new("openai".into(), "gpt-4o".into(), "GPT-4o".into()),
+        ];
+        assert_eq!(
+            parse_model_reply_with_context(
+                r#"{"intent":"list_models","confidence":0.95}"#,
+                &workspaces(),
+                &[],
+                &models,
+                &[],
+                0.72,
+            )
+            .unwrap(),
+            RouteDecision::ListModels
+        );
+        match parse_model_reply_with_context(
+            r#"{"intent":"switch_model","modelId":"openai/gpt-4o","confidence":0.9}"#,
+            &workspaces(),
+            &[],
+            &models,
+            &[],
+            0.72,
+        )
+        .unwrap()
+        {
+            RouteDecision::SwitchModel { model } => assert_eq!(model.key, "openai/gpt-4o"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(parse_model_reply_with_context(
+            r#"{"intent":"switch_model","modelId":"fake/model","confidence":0.99}"#,
+            &workspaces(),
+            &[],
+            &models,
+            &[],
+            0.72,
+        )
+        .is_err());
     }
 
     #[test]

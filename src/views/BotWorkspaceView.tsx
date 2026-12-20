@@ -232,7 +232,7 @@ export function BotWorkspaceView(props: {
 
         {layer === 'detail' && tab === 'skills' && (
           <div className="quiet-col">
-            <p className="quiet-lead">技能说明书系统还没上线。现在能控制的是{bot.name}被授权的工具组，改动在编辑 Bot里。</p>
+            <p className="quiet-lead">技能说明书系统还没上线。现在能控制的是{bot.name}被授权的工具组，改动在编辑 Bot 里。</p>
             <div className="quiet-rows">
               {TOOL_GROUP_LABELS.map((g) => (
                 <div className="quiet-row" key={g.key}>
@@ -248,7 +248,7 @@ export function BotWorkspaceView(props: {
               </div>
             </div>
             <div>
-              <button type="button" className="db-btn" onClick={props.onEditBot}>编辑 Bot调整授权</button>
+              <button type="button" className="db-btn" onClick={props.onEditBot}>编辑 Bot 调整授权</button>
             </div>
           </div>
         )}

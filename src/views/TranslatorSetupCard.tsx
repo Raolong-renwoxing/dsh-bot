@@ -87,7 +87,7 @@ function describeTest(result: TranslatorTestResult, afterSave: boolean): string 
     if (typeof result.latencyMs === 'number') parts.push(`用时 ${result.latencyMs} 毫秒`)
     return `${parts.join('，')}。${afterSave ? '理解模型已经能用了。' : '可以保存了。'}`
   }
-  const reason = result.message?.trim() || '服务没有响应'
+  const reason = (result.message?.trim() || '服务没有响应').replace(/^没连通[：:]\s*/, '')
   return `没连通：${reason}。检查一下 Key 是否粘贴完整、网络能否访问这个服务，再试一次。`
 }
 
@@ -489,16 +489,16 @@ export function TranslatorSetupCard(props: {
                   id="translator-timeout"
                   className="db-input"
                   type="number"
-                  min={1000}
-                  max={120000}
-                  step={1000}
+                  min={500}
+                  max={30000}
+                  step={500}
                   value={timeoutMs}
                   onChange={(e) => {
                     touch()
                     setTimeoutMs(Number(e.target.value))
                   }}
                 />
-                <span className="db-kpi-hint">等模型回复的最长时间，默认 6000。</span>
+                <span className="db-kpi-hint">等模型回复的最长时间（500～30000 毫秒），默认 6000。</span>
               </div>
               <div className="db-field">
                 <label className="db-label" htmlFor="translator-confidence">置信度门槛</label>

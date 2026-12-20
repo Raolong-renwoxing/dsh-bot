@@ -24,10 +24,14 @@ pub enum RouteIntent {
     QueryCurrent,
     ListWorkspaces,
     ListSessions,
+    ListModels,
     SwitchWorkspace,
     SwitchSession,
+    SwitchModel,
     NewSession,
     SwitchAndTask,
+    SelectCandidate,
+    CancelPending,
     Passthrough,
 }
 
@@ -56,11 +60,10 @@ impl WorkspaceRef {
     }
 
     fn match_names(&self) -> Vec<(&str, u8)> {
-        // (text, base score) — exact id/alias beats name/basename.
+        // Human-readable names only (aliases/name/path). Opaque ids are
+        // matched strictly by exact equality in score_workspace_query so
+        // a query like "7" never substring-matches random UUIDs.
         let mut out: Vec<(&str, u8)> = Vec::new();
-        if let Some(id) = &self.id {
-            out.push((id.as_str(), 100));
-        }
         for alias in &self.aliases {
             out.push((alias.as_str(), 96));
         }
@@ -70,11 +73,41 @@ impl WorkspaceRef {
     }
 }
 
+/// Normalize a workspace query or display name for separator-insensitive
+/// matching: WeCom markdown strips underscores (e.g. `dsh_tmp` displays as
+/// `dshtmp` and `LumePlex_绿色无卡密版_v2.1.1` as `LumePlex绿色无卡密版v2.1.1`).
+fn normalize_target_key(value: &str) -> String {
+    value
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' ' | '　' | '.' | '/' | '\\'))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRef {
     pub id: String,
     pub title: String,
     pub cwd: Option<String>,
+}
+
+/// An execution model offered by the connected harness (DSH).
+/// `key` is `"{provider}/{model}"` — the only identifier the translator
+/// is allowed to echo back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRef {
+    pub key: String,
+    pub provider: String,
+    pub model: String,
+    pub name: String,
+}
+
+impl ModelRef {
+    pub fn new(provider: String, model: String, name: String) -> Self {
+        let key = format!("{provider}/{model}");
+        Self { key, provider, model, name }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,8 +130,10 @@ pub enum RouteDecision {
     QueryCurrent,
     ListWorkspaces,
     ListSessions,
+    ListModels,
     SwitchWorkspace { workspace: WorkspaceRef, task: Option<String> },
     SwitchSession { session: SessionRef, task: Option<String> },
+    SwitchModel { model: ModelRef },
     NewSession { task: Option<String> },
     /// Several plausible targets; ask with a numbered list and hold the
     /// task until the user replies with a number.
@@ -110,6 +145,11 @@ pub enum RouteDecision {
     /// The user clearly asked to switch, but no such target exists.
     /// Never create a session and never drop the task silently.
     TargetNotFound { query: String, task: Option<String> },
+    /// User chose an item from the currently active numbered pending list
+    /// (0-based index, validated against the list length).
+    SelectCandidate { index: usize },
+    /// User cancelled the currently active pending confirmation.
+    CancelPending,
 }
 
 impl RouteDecision {
@@ -119,6 +159,8 @@ impl RouteDecision {
             RouteDecision::QueryCurrent => RouteIntent::QueryCurrent,
             RouteDecision::ListWorkspaces => RouteIntent::ListWorkspaces,
             RouteDecision::ListSessions => RouteIntent::ListSessions,
+            RouteDecision::ListModels => RouteIntent::ListModels,
+            RouteDecision::SwitchModel { .. } => RouteIntent::SwitchModel,
             RouteDecision::SwitchWorkspace { task, .. }
             | RouteDecision::SwitchSession { task, .. } => {
                 if task.is_some() {
@@ -137,6 +179,8 @@ impl RouteDecision {
             RouteDecision::AmbiguousSession { .. } | RouteDecision::ConfirmSession { .. } => {
                 RouteIntent::SwitchSession
             }
+            RouteDecision::SelectCandidate { .. } => RouteIntent::SelectCandidate,
+            RouteDecision::CancelPending => RouteIntent::CancelPending,
         }
     }
 
@@ -166,6 +210,11 @@ const QUERY_CURRENT: &[&str] = &[
     "当前会话",
     "当前绑定",
     "现在绑定",
+    "现在用的是什么模型",
+    "现在用什么模型",
+    "当前用的是什么模型",
+    "当前用什么模型",
+    "当前模型",
     "我现在在哪",
     "现在在哪",
     "where am i",
@@ -192,6 +241,19 @@ const LIST_SESSIONS: &[&str] = &[
     "列一下会话",
     "有哪些对话",
     "list sessions",
+];
+
+const LIST_MODELS: &[&str] = &[
+    "有哪些模型",
+    "有什么模型",
+    "模型列表",
+    "列出模型",
+    "列一下模型",
+    "可用模型",
+    "可选模型",
+    "能用哪些模型",
+    "有哪些可用模型",
+    "list models",
 ];
 
 const NEW_SESSION: &[&str] = &[
@@ -272,11 +334,13 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 /// harness session, where answering them costs a full model turn.
 const LIST_VERBS: &[&str] = &[
     "列出", "列一下", "列举", "罗列", "查看", "看看", "显示", "展示", "有哪些", "有什么",
-    "都有什么", "都有啥", "给我看", "发给我", "告诉我", "list", "show",
+    "都有什么", "都有啥", "给我看", "发给我", "告诉我", "可选", "能用", "可用", "支持哪些",
+    "可以选择", "能选", "list", "show",
 ];
 
-const WORKSPACE_OBJECTS: &[&str] = &["工作项目", "项目", "工作区", "仓库", "目录"];
-const SESSION_OBJECTS: &[&str] = &["会话", "对话", "聊天"];
+const WORKSPACE_OBJECTS: &[&str] = &["工作项目", "项目", "工作区", "仓库"];
+const SESSION_OBJECTS: &[&str] = &["会话", "对话"];
+const MODEL_OBJECTS: &[&str] = &["模型"];
 
 /// Words that turn an enumeration-looking sentence into real work on
 /// contents ("列出项目里的文件", "查看会话里的报错", "总结所有会话").
@@ -284,7 +348,23 @@ const SESSION_OBJECTS: &[&str] = &["会话", "对话", "聊天"];
 const CONTENT_TASK_MARKERS: &[&str] = &[
     "文件", "代码", "bug", "报错", "日志", "总结", "原因", "内容", "改动", "diff",
     "提交记录", "分支", "修", "改一下", "删除", "分析",
+    "编译", "构建", "打包", "测试", "运行", "跑", "部署", "提交", "发布",
+    "依赖", "接口", "路由", "导出", "readme", "git", "状态", "配置",
+    "添加", "新增", "实现", "重构", "优化", "翻译", "解释", "介绍",
+    "创建", "新建", "窗口", "记录", "组件", "函数", "模块", "功能",
 ];
+
+fn has_path_or_file_hint(body: &str) -> bool {
+    body.contains('/') || body.contains('\\') || {
+        let mut chars = body.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '.' && chars.peek().is_some_and(|n| n.is_ascii_alphabetic()) {
+                return true;
+            }
+        }
+        false
+    }
+}
 
 /// Compositional list-query detection: a list verb (or 所有/全部
 /// quantifier, or a 列表 suffix) plus the object being enumerated,
@@ -293,7 +373,7 @@ const CONTENT_TASK_MARKERS: &[&str] = &[
 /// phrase matching missed exactly those natural phrasings, which is
 /// how they used to leak into DSH.
 fn is_enumeration_query(body: &str, objects: &[&str]) -> bool {
-    if contains_any(body, CONTENT_TASK_MARKERS) {
+    if contains_any(body, CONTENT_TASK_MARKERS) || has_path_or_file_hint(body) {
         return false;
     }
     if !contains_any(body, objects) {
@@ -345,24 +425,36 @@ fn extract_task(after_target: &str) -> Option<String> {
     }
 }
 
-/// Score a free-text query against one workspace: exact id/alias (100) >
-/// name/basename (95) > prefix (80) > contains (70).
+/// Score a free-text query against one workspace: exact id (100) >
+/// alias (96) > name (95) > normalized name/path (92) > prefix (80) > contains (70).
+/// Opaque workspace ids are never fuzzy-matched (so "7" never matches UUIDs).
 pub fn score_workspace_query(query: &str, workspace: &WorkspaceRef) -> u8 {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return 0;
     }
+    let q_norm = normalize_target_key(&q);
     let mut best = 0u8;
+    if let Some(id) = &workspace.id {
+        if q == id.trim().to_lowercase() {
+            best = 100;
+        }
+    }
+    let allow_fuzzy = q_norm.chars().count() >= 2;
     for (name, base) in workspace.match_names() {
         let n = name.trim().to_lowercase();
         if n.is_empty() {
             continue;
         }
+        let n_norm = normalize_target_key(&n);
         let score = if q == n {
             base
-        } else if n.starts_with(&q) || q.starts_with(&n) {
+        } else if !q_norm.is_empty() && q_norm == n_norm {
+            // Handles WeCom dropping underscores: "DSHTMP" == "dsh_tmp".
+            92
+        } else if allow_fuzzy && (n.starts_with(&q) || q.starts_with(&n) || (!n_norm.is_empty() && (n_norm.starts_with(&q_norm) || q_norm.starts_with(&n_norm)))) {
             80
-        } else if n.contains(&q) || q.contains(&n) {
+        } else if allow_fuzzy && (n.contains(&q) || (!n_norm.is_empty() && n_norm.contains(&q_norm))) {
             70
         } else {
             0
@@ -585,6 +677,46 @@ fn parse_session_switch(after_trigger: &str, sessions: &[SessionRef]) -> RouteDe
     }
 }
 
+fn is_current_query(body: &str) -> bool {
+    if contains_any(
+        body,
+        &["修", "改", "删除", "创建", "跑", "执行", "bug", "功能", "模块", "位置", "配置"],
+    ) {
+        return false;
+    }
+    if contains_any(body, QUERY_CURRENT) {
+        return true;
+    }
+    let has_object = contains_any(
+        body,
+        &["工作目录", "工作项目", "工作区", "项目", "目录", "仓库", "会话", "对话", "模型"],
+    );
+    let has_which = contains_any(body, &["哪个", "哪一个", "哪儿", "哪里", "什么"]);
+    let has_now = contains_any(body, &["当前", "现在", "目前", "我们", "我"]);
+    has_object && has_which && has_now
+}
+
+fn find_after_ci<'a>(body: &'a str, trigger: &str) -> Option<&'a str> {
+    if let Some(idx) = body.find(trigger) {
+        return body.get(idx + trigger.len()..);
+    }
+    let needle = trigger.to_lowercase();
+    for (byte_idx, _) in body.char_indices() {
+        let candidate = &body[byte_idx..];
+        let lower = candidate.to_lowercase();
+        if lower.starts_with(&needle) {
+            let matched_chars = trigger.chars().count();
+            let end_offset = candidate
+                .char_indices()
+                .nth(matched_chars)
+                .map(|(i, _)| i)
+                .unwrap_or(candidate.len());
+            return candidate.get(end_offset..);
+        }
+    }
+    None
+}
+
 /// Rule-based parse. Ordinary tasks return [`RouteDecision::Passthrough`]
 /// untouched — mentioning a project mid-task never hijacks the message.
 pub fn parse_route(
@@ -598,30 +730,20 @@ pub fn parse_route(
     }
     let body = strip_polite(&normalized);
 
-    // Pre-task queries are settled by the bridge (main assistant
-    // layer) from its own pointer table. Sessions first: "列出这个
-    // 项目下的所有会话" mentions both objects but asks for sessions.
-    // Content markers veto even contiguous phrases: "列出项目里的
-    // 文件" is determined work, not a pointer-table query.
-    let content_task = contains_any(body, CONTENT_TASK_MARKERS);
-    if !content_task
-        && (contains_any(body, LIST_SESSIONS) || is_enumeration_query(body, SESSION_OBJECTS))
-    {
+    // Exact pointer-table queries stay high priority unless content markers
+    // veto them ("列出项目里的文件" is determined work, not a list query).
+    let content_task = contains_any(body, CONTENT_TASK_MARKERS) || has_path_or_file_hint(body);
+    if !content_task && contains_any(body, LIST_MODELS) {
+        return RouteDecision::ListModels;
+    }
+    if !content_task && contains_any(body, LIST_SESSIONS) {
         return RouteDecision::ListSessions;
     }
-    if !content_task
-        && (contains_any(body, LIST_WORKSPACES) || is_enumeration_query(body, WORKSPACE_OBJECTS))
-    {
+    if !content_task && contains_any(body, LIST_WORKSPACES) {
         return RouteDecision::ListWorkspaces;
     }
-    if contains_any(body, QUERY_CURRENT)
-        && !contains_any(body, &["修", "改", "删除", "创建", "跑", "执行", "bug"])
-    {
-        return RouteDecision::QueryCurrent;
-    }
     for trigger in NEW_SESSION {
-        if let Some(idx) = body.to_lowercase().find(&trigger.to_lowercase()) {
-            let rest = &body[idx + trigger.len()..];
+        if let Some(rest) = find_after_ci(body, trigger) {
             return RouteDecision::NewSession { task: extract_task(rest) };
         }
     }
@@ -643,6 +765,22 @@ pub fn parse_route(
             return parse_workspace_switch(rest, true, workspaces);
         }
     }
+    // Compositional list queries run after explicit switch/new-session
+    // triggers (so "切到 camera 后列出所有会话" preserves the switch)
+    // and before QUERY_CURRENT (so "当前项目下的对话有哪些" lists
+    // sessions rather than answering only "当前项目").
+    if !content_task && is_enumeration_query(body, MODEL_OBJECTS) {
+        return RouteDecision::ListModels;
+    }
+    if !content_task && is_enumeration_query(body, SESSION_OBJECTS) {
+        return RouteDecision::ListSessions;
+    }
+    if !content_task && is_enumeration_query(body, WORKSPACE_OBJECTS) {
+        return RouteDecision::ListWorkspaces;
+    }
+    if is_current_query(body) {
+        return RouteDecision::QueryCurrent;
+    }
     for trigger in WEAK_TRIGGERS {
         if let Some(rest) = strip_trigger(body, trigger) {
             return parse_workspace_switch(rest, false, workspaces);
@@ -663,23 +801,42 @@ fn strip_trigger<'a>(body: &'a str, trigger: &str) -> Option<&'a str> {
     None
 }
 
-/// Parse a numbered confirmation reply: "2", "第2个", "选2", "二号".
-/// Returns a 0-based index when within `count`.
+/// Parse a numbered confirmation reply: "2", "第2个", "选2", "二号",
+/// "切换到7", "切到第 7 个", "换到 3". Returns a 0-based index within `count`.
 pub fn parse_confirmation_reply(text: &str, count: usize) -> Option<usize> {
-    let t = normalize(text);
-    let t = t.trim();
+    let normalized = normalize(text);
+    let mut t = strip_polite(&normalized).trim();
+    for prefix in [
+        "切换到", "切换至", "切到", "切至", "换到", "转到", "进入", "打开", "接管", "恢复", "选择",
+        "去", "选",
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            t = rest.trim_start();
+            break;
+        }
+    }
     let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
     let n: Option<usize> = if !digits.is_empty()
         && t.chars().all(|c| c.is_ascii_digit() || "第个号选 ".contains(c))
     {
         digits.parse().ok()
     } else {
-        match t {
-            "一" | "第一个" | "一号" | "选一" => Some(1),
-            "二" | "第二个" | "二号" | "选二" => Some(2),
-            "三" | "第三个" | "三号" | "选三" => Some(3),
-            "四" | "第四个" | "四号" | "选四" => Some(4),
-            "五" | "第五个" | "五号" | "选五" => Some(5),
+        let stripped = t
+            .strip_prefix('第')
+            .unwrap_or(t)
+            .trim_end_matches(|c| matches!(c, '个' | '号' | ' '))
+            .trim();
+        match stripped {
+            "一" => Some(1),
+            "二" => Some(2),
+            "三" => Some(3),
+            "四" => Some(4),
+            "五" => Some(5),
+            "六" => Some(6),
+            "七" => Some(7),
+            "八" => Some(8),
+            "九" => Some(9),
+            "十" => Some(10),
             _ => None,
         }
     };
@@ -694,9 +851,26 @@ pub fn parse_confirmation_reply(text: &str, count: usize) -> Option<usize> {
 pub fn parse_dispatch_confirmation(text: &str) -> bool {
     matches!(
         normalize(text).trim().to_lowercase().as_str(),
-        "确认" | "好" | "好的" | "是" | "是的" | "可以" | "行" | "嗯" | "对" | "就这样"
+        "确认" | "确定" | "好" | "好的" | "是" | "是的" | "可以" | "行" | "对" | "就这样"
             | "开始" | "开始吧" | "yes" | "ok" | "okay" | "yep"
     )
+}
+
+/// Stricter confirmation for high-impact actions (e.g. switching outside
+/// registered/allowed workspace roots).
+pub fn parse_strict_confirmation(text: &str) -> bool {
+    matches!(
+        normalize(text).trim().to_lowercase().as_str(),
+        "确认" | "确定" | "是" | "是的" | "好的" | "yes" | "ok" | "okay"
+    )
+}
+
+/// True when a message inside an already-bound session is clearly a large
+/// task/code/log dump where skipping the small-model router saves latency
+/// without risking missed natural-language routing commands.
+pub fn is_obvious_task_for_model_skip(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.contains("```") || trimmed.chars().count() > 240 || trimmed.lines().count() >= 5
 }
 
 /// True when the message *might* be a routing instruction but the rules
@@ -708,7 +882,8 @@ pub fn looks_like_routing(text: &str, workspaces: &[WorkspaceRef]) -> bool {
     let lower = body.to_lowercase();
     let hints = [
         "切", "换个项目", "换项目", "另一个项目", "别的项目", "项目里", "目录里", "工作区",
-        "会话", "对话", "switch", "workspace",
+        "工作目录", "哪个目录", "哪个项目", "哪个会话", "哪一个", "模型",
+        "会话", "对话", "switch", "workspace", "model",
         // Enumeration queries must reach the bridge even when the rule
         // phrasing is novel; the translator classifies them as
         // list_workspaces/list_sessions instead of passthrough.
@@ -755,6 +930,11 @@ mod tests {
         assert_eq!(parse_route("当前在哪个项目", &workspaces(), &sessions()), RouteDecision::QueryCurrent);
         assert_eq!(parse_route("有哪些项目", &workspaces(), &sessions()), RouteDecision::ListWorkspaces);
         assert_eq!(parse_route("有哪些会话", &workspaces(), &sessions()), RouteDecision::ListSessions);
+        assert_eq!(parse_route("有哪些模型我可以选择", &workspaces(), &sessions()), RouteDecision::ListModels);
+        assert_eq!(parse_route("能用哪些模型", &workspaces(), &sessions()), RouteDecision::ListModels);
+        assert_eq!(parse_route("查看所有可用模型", &workspaces(), &sessions()), RouteDecision::ListModels);
+        assert_eq!(parse_route("现在用的是什么模型", &workspaces(), &sessions()), RouteDecision::QueryCurrent);
+        assert_eq!(parse_route("帮我用模型分析这个 bug", &workspaces(), &sessions()), RouteDecision::Passthrough);
     }
 
     #[test]
@@ -816,12 +996,47 @@ mod tests {
             "列出会话里的报错",
             "把 camera 项目的水平仪 bug 修了",
             "帮我看看这个 bug",
+            "把所有项目都编译一下",
+            "帮我跑一下所有项目的测试",
+            "查看这个项目的测试结果",
+            "查看这个项目的依赖",
+            "列出 src 目录",
+            "把聊天记录导出来给我看",
+            "查看 src/main.rs 的内容",
+            "请问这个功能在哪个项目里",
         ] {
             assert_eq!(
                 parse_route(text, &workspaces(), &sessions()),
                 RouteDecision::Passthrough,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn switch_and_new_session_beat_loose_list_queries() {
+        match parse_route("新开一个会话，帮我查看所有项目", &workspaces(), &sessions()) {
+            RouteDecision::NewSession { task } => {
+                assert_eq!(task.as_deref(), Some("帮我查看所有项目"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_route("切到 camera 项目后列出所有会话", &workspaces(), &sessions()) {
+            RouteDecision::SwitchWorkspace { workspace, task } => {
+                assert_eq!(workspace.name, "camera");
+                assert_eq!(task.as_deref(), Some("项目后列出所有会话"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unicode_case_fold_prefix_does_not_panic() {
+        match parse_route("İ 新开一个会话，聊聊计划", &workspaces(), &sessions()) {
+            RouteDecision::NewSession { task } => {
+                assert_eq!(task.as_deref(), Some("聊聊计划"));
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 
@@ -911,17 +1126,72 @@ mod tests {
         assert_eq!(parse_confirmation_reply("2", 3), Some(1));
         assert_eq!(parse_confirmation_reply("第2个", 3), Some(1));
         assert_eq!(parse_confirmation_reply("选二", 3), Some(1));
+        assert_eq!(parse_confirmation_reply("切换到7", 7), Some(6));
+        assert_eq!(parse_confirmation_reply("切到第 7 个", 7), Some(6));
+        assert_eq!(parse_confirmation_reply("换到七号", 7), Some(6));
         assert_eq!(parse_confirmation_reply("5", 3), None);
         assert_eq!(parse_confirmation_reply("帮我修 bug", 3), None);
     }
 
     #[test]
+    fn real_world_work_dir_uuid_and_underscore_cases() {
+        let ws = vec![
+            WorkspaceRef::new(
+                Some("e23c628f-ac04-491c-aae6-f06828661b8c".into()),
+                "dsh-bot".into(),
+                r"E:\dsh-bot".into(),
+            ),
+            WorkspaceRef::new(
+                Some("5f62ce37-fd2a-4d89-9e08-9c4eee5bef80".into()),
+                "LumePlex_绿色无卡密版_v2.1.1".into(),
+                r"E:\po\pluz\LumePlex_绿色无卡密版_v2.1.1".into(),
+            ),
+            WorkspaceRef::new(
+                Some("b74252c7-e034-429b-969b-294ba83a82bd".into()),
+                "dsh_tmp".into(),
+                r"E:\dsh_tmp".into(),
+            ),
+        ];
+
+        assert_eq!(
+            parse_route("当前我们在哪个工作目录下面", &ws, &[]),
+            RouteDecision::QueryCurrent
+        );
+        assert!(looks_like_routing("当前我们在哪个工作目录下面", &ws));
+
+        // "7" must NOT substring-match UUIDs containing '7'.
+        assert!(rank_workspaces("7", &ws).is_empty());
+
+        // WeCom strips underscores, so "DSHTMP" must still resolve to "dsh_tmp".
+        match parse_route("切换到DSHTMP", &ws, &[]) {
+            RouteDecision::SwitchWorkspace { workspace, task } => {
+                assert_eq!(workspace.name, "dsh_tmp");
+                assert_eq!(task, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_route("切换到LumePlex绿色无卡密版v2.1.1", &ws, &[]) {
+            RouteDecision::SwitchWorkspace { workspace, task } => {
+                assert_eq!(workspace.name, "LumePlex_绿色无卡密版_v2.1.1");
+                assert_eq!(task, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn dispatch_confirmation_words() {
-        for text in ["确认", "好", "好的", "是", "可以", "行", "开始吧", "ok", "Yes"] {
+        for text in ["确认", "确定", "好", "好的", "是", "可以", "行", "开始吧", "ok", "Yes"] {
             assert!(parse_dispatch_confirmation(text), "{text}");
         }
-        for text in ["好，帮我改一下", "确认一下这个 bug", "取消", "2", ""] {
+        for text in ["嗯", "好，帮我改一下", "确认一下这个 bug", "取消", "2", ""] {
             assert!(!parse_dispatch_confirmation(text), "{text}");
+        }
+        for text in ["确认", "确定", "是", "好的", "yes", "ok"] {
+            assert!(parse_strict_confirmation(text), "{text}");
+        }
+        for text in ["行", "嗯", "好", "可以", "开始吧"] {
+            assert!(!parse_strict_confirmation(text), "{text}");
         }
     }
 
