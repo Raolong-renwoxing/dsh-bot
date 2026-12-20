@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Pencil, RefreshCw, ShieldCheck } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Pencil, RefreshCw, ShieldCheck } from 'lucide-react'
 import { formatTime } from '../lib/api'
 import { resolveAvatar } from '../lib/avatars'
 import type {
@@ -28,8 +28,7 @@ export type BotTabId =
   | 'approvals'
   | 'activity'
 
-const BOT_TABS: Array<{ id: BotTabId; label: string }> = [
-  { id: 'chat', label: '指令' },
+const BOT_TABS: Array<{ id: Exclude<BotTabId, 'chat'>; label: string }> = [
   { id: 'schedules', label: '定时' },
   { id: 'memory', label: '记忆' },
   { id: 'skills', label: '技能' },
@@ -66,7 +65,12 @@ export function BotWorkspaceView(props: {
   onEditBot: () => void
   initialTab?: BotTabId
 }) {
-  const [tab, setTab] = useState<BotTabId>(props.initialTab ?? 'chat')
+  const [layer, setLayer] = useState<'flow' | 'detail'>(
+    props.initialTab && props.initialTab !== 'chat' ? 'detail' : 'flow',
+  )
+  const [tab, setTab] = useState<Exclude<BotTabId, 'chat'>>(
+    props.initialTab && props.initialTab !== 'chat' ? props.initialTab : 'schedules',
+  )
   const { bot } = props
   const avatar = resolveAvatar(bot.avatar.avatarId)
   const botChannels = props.channels.filter((c) => c.defaultBotId === bot.id)
@@ -80,10 +84,26 @@ export function BotWorkspaceView(props: {
   return (
     <div className="bot-workspace">
       <header className="bot-header">
-        <img className="bot-header-avatar" src={avatar.src} alt={`${bot.name} 的头像：${avatar.name}`} />
+        <button
+          type="button"
+          className="bot-header-entry"
+          onClick={() => setLayer(layer === 'flow' ? 'detail' : 'flow')}
+          aria-label={layer === 'flow' ? `进入 ${bot.name} 的详情与配置` : `返回 ${bot.name} 的指令流`}
+          title={layer === 'flow' ? '点击头像进入详情与配置' : '点击头像返回指令流'}
+        >
+          <img className="bot-header-avatar" src={avatar.src} alt={`${bot.name} 的头像：${avatar.name}`} />
+        </button>
         <div className="bot-header-main">
           <div className="db-row">
-            <h1 className="bot-header-name">{bot.name}</h1>
+            <button
+              type="button"
+              className="bot-header-name-btn"
+              onClick={() => setLayer(layer === 'flow' ? 'detail' : 'flow')}
+              title={layer === 'flow' ? '进入详情与配置' : '返回指令流'}
+            >
+              <h1 className="bot-header-name">{bot.name}</h1>
+              <ChevronRight size={18} className="bot-header-chevron" />
+            </button>
             <span className={`online-pill ${online ? 'is-online' : ''}`}>
               <span className={`db-dot ${online ? 'db-dot-connected' : 'db-dot-disconnected'}`} />
               {online ? '在线' : '待连接'}
@@ -104,7 +124,12 @@ export function BotWorkspaceView(props: {
         </div>
       </header>
 
-      <nav className="bot-tabs" aria-label={`${bot.name} 的功能页签`}>
+      {layer === 'detail' && (
+        <>
+          <button type="button" className="quiet-link detail-back" onClick={() => setLayer('flow')}>
+            <ArrowLeft size={14} /> 返回指令流
+          </button>
+          <nav className="bot-tabs" aria-label={`${bot.name} 的详情页签`}>
         {BOT_TABS.map((t) => (
           <button
             key={t.id}
@@ -116,11 +141,13 @@ export function BotWorkspaceView(props: {
             {t.label}
             {t.id === 'approvals' && pending.length > 0 && <span className="bot-tab-badge">{pending.length}</span>}
           </button>
-        ))}
-      </nav>
+            ))}
+          </nav>
+        </>
+      )}
 
       <section className="bot-panel">
-        {tab === 'chat' && (
+        {layer === 'flow' && (
           <div className="quiet-col">
             <p className="quiet-lead">
               {online
@@ -181,7 +208,7 @@ export function BotWorkspaceView(props: {
           </div>
         )}
 
-        {tab === 'schedules' && (
+        {layer === 'detail' && tab === 'schedules' && (
           <SchedulesView
             schedules={botSchedules}
             bots={props.bots}
@@ -192,7 +219,7 @@ export function BotWorkspaceView(props: {
           />
         )}
 
-        {tab === 'memory' && (
+        {layer === 'detail' && tab === 'memory' && (
           <MemoryView
             key={bot.id}
             memories={props.memories}
@@ -203,7 +230,7 @@ export function BotWorkspaceView(props: {
           />
         )}
 
-        {tab === 'skills' && (
+        {layer === 'detail' && tab === 'skills' && (
           <div className="quiet-col">
             <p className="quiet-lead">技能说明书系统还没上线。现在能控制的是{bot.name}被授权的工具组，改动在编辑 Bot里。</p>
             <div className="quiet-rows">
@@ -226,7 +253,7 @@ export function BotWorkspaceView(props: {
           </div>
         )}
 
-        {tab === 'connectors' && (
+        {layer === 'detail' && tab === 'connectors' && (
           <div className="quiet-col">
             <p className="quiet-lead">连接器是控制链路的接口：企微是指令入口，翻译官把自然语言转成控制命令，DSH 是被控制的编程工具。</p>
             <div className="quiet-rows">
@@ -258,7 +285,7 @@ export function BotWorkspaceView(props: {
           </div>
         )}
 
-        {tab === 'executor' && (
+        {layer === 'detail' && tab === 'executor' && (
           <DshConnectionView
             dshStatus={props.dshStatus}
             mcpStatus={props.mcpStatus}
@@ -268,7 +295,7 @@ export function BotWorkspaceView(props: {
           />
         )}
 
-        {tab === 'approvals' && (
+        {layer === 'detail' && tab === 'approvals' && (
           <div className="quiet-col">
             {pending.length === 0 ? (
               <p className="quiet-lead">现在没有等你确认的操作。危险动作出现时会在这里和企微里同时提醒，你在企微里回复即可批准或拒绝。</p>
@@ -291,7 +318,7 @@ export function BotWorkspaceView(props: {
           </div>
         )}
 
-        {tab === 'activity' && (
+        {layer === 'detail' && tab === 'activity' && (
           <div className="quiet-col">
             {props.logs.length === 0 ? (
               <p className="quiet-lead">还没有活动记录。指令投递、指针切换和审批结果会记在这里。</p>

@@ -858,3 +858,12 @@ html, body, #root {
   .bot-header-avatar { width: 64px; height: 64px; }
   .bot-header-name { font-size: 24px; }
 }
+.bot-header-entry { border: none; background: transparent; padding: 0; cursor: pointer; border-radius: 50%; flex: none; }
+.bot-header-entry:hover .bot-header-avatar { box-shadow: 0 0 0 3px var(--accent-soft); }
+.bot-header-name-btn {
+  display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent;
+  padding: 0; cursor: pointer; color: var(--text); font: inherit;
+}
+.bot-header-chevron { color: var(--text-faint); }
+.bot-header-name-btn:hover .bot-header-chevron { color: var(--accent-strong); }
+.detail-back { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 6px; }
