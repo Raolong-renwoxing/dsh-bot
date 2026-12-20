@@ -87,7 +87,7 @@ pub const CAPABILITIES: &[Capability] = &[
     cap("干活", "目录浏览", "（桌面端选目录）", CapabilityHandler::Desktop, false, true, "directoryPicker/list"),
     // ---- 记忆 ----
     cap("记忆", "记住偏好", "记住我喜欢简洁回复", CapabilityHandler::DshTask, false, true, "DSH 经 memory_append 写入"),
-    cap("记忆", "查记忆", "你还记得发布计划吗", CapabilityHandler::DshTask, false, true, "memory_search/read；新会话只注入索引+命中片段"),
+    cap("记忆", "查记忆", "你还记得发布计划吗", CapabilityHandler::DshTask, false, true, "memory_search/read；桥不向 DSH 会话注入任何提示词/记忆"),
     cap("记忆", "对话压缩入记忆", "（自动）对话长了自动摘要", CapabilityHandler::Bridge, false, true, "摘要进 Bot 记忆，候选条目待确认"),
     cap("记忆", "删记忆", "忘掉那条偏好", CapabilityHandler::DshTask, false, true, "memory_delete，TEAM.md 不可删"),
     // ---- 定时 ----

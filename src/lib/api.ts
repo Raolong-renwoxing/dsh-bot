@@ -29,6 +29,8 @@ export const api = {
   getOverview: () => invoke<AppOverview>('get_overview'),
   sendDesktopMessage: (botId: string, text: string) =>
     invoke<void>('send_desktop_message', { botId, text }),
+  resolveRouteConfirmation: (confirmId: string, approve: boolean) =>
+    invoke<string>('resolve_route_confirmation', { confirmId, approve }),
 
   getDshStatus: () => invoke<DshStatusSnapshot>('get_dsh_status'),
   getDshConfig: () => invoke<DshConnectionConfig>('get_dsh_config'),

@@ -4,7 +4,8 @@
 //! may only *pick* a workspace/session id from the candidate list the
 //! bridge sends; [`validate_model_command`] rejects anything else, and
 //! low confidence becomes a numbered confirmation instead of a switch.
-//! Output side: the harness result -> a polished reply, but only when
+//! Output side: replies are humanized in the bot's voice by default
+//! (de-AI flavour, compressed), but only when
 //! every fact token (paths, numbers, `code`, error text) survives
 //! verbatim; otherwise the original is sent unchanged.
 //!
@@ -297,10 +298,7 @@ pub fn fact_tokens(text: &str) -> Vec<String> {
 /// go to the user exactly as the harness produced them.
 pub fn should_polish(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 4000 {
-        return false;
-    }
-    if trimmed.contains("```") {
+    if trimmed.is_empty() || trimmed.chars().count() > 8000 {
         return false;
     }
     let diff_lines = trimmed
@@ -325,13 +323,82 @@ pub fn should_polish(text: &str) -> bool {
     log_lines < 3
 }
 
-/// A polished reply is accepted only if every fact token is still there.
+/// Critical fragments that must not be smoothed away: negations,
+/// failures, warnings, pending user actions — the "hidden" info a
+/// casual rewrite tends to drop.
+pub fn critical_fragments(text: &str) -> Vec<String> {
+    const MARKERS: &[&str] = &[
+        "失败", "错误", "报错", "警告", "注意", "风险", "无法", "不能", "不要", "未完成",
+        "没通过", "待确认", "需要你", "请确认", "超时", "拒绝", "跳过", "回滚", "未验证",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for frag in text.split(['。', '；', '\n']) {
+        let frag = frag.trim().trim_start_matches(['-', '*', ' ']);
+        if frag.chars().count() >= 4
+            && frag.chars().count() <= 90
+            && MARKERS.iter().any(|m| frag.contains(m))
+            && !out.iter().any(|x| x == frag)
+        {
+            out.push(frag.to_string());
+        }
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+/// Fenced code blocks, which must survive polishing byte-for-byte.
+pub fn code_blocks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        match after.find("```") {
+            Some(end) => {
+                out.push(after[..end].to_string());
+                rest = &after[end + 3..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Fact checklist handed to the polisher and re-verified after:
+/// fact tokens + critical fragments.
+pub fn fact_checklist(text: &str) -> Vec<String> {
+    let mut items = fact_tokens(text);
+    for frag in critical_fragments(text) {
+        if !items.iter().any(|x| x == &frag) {
+            items.push(frag);
+        }
+    }
+    items
+}
+
+/// Accepted only if every fact token, every critical marker and
+/// every code block survives. Anything less -> verbatim original.
 pub fn polish_is_faithful(original: &str, polished: &str) -> bool {
     let polished = polished.trim();
     if polished.is_empty() {
         return false;
     }
-    fact_tokens(original).iter().all(|token| polished.contains(token.as_str()))
+    if !fact_tokens(original).iter().all(|t| polished.contains(t.as_str())) {
+        return false;
+    }
+    if !code_blocks(original).iter().all(|b| polished.contains(b.trim())) {
+        return false;
+    }
+    // Each critical fragment's marker must still be present so a
+    // failure/warning/pending item cannot be polished away.
+    critical_fragments(original).iter().all(|frag| {
+        ["失败", "错误", "报错", "警告", "注意", "风险", "无法", "不能", "不要", "未完成",
+         "没通过", "待确认", "需要你", "请确认", "超时", "拒绝", "跳过", "回滚", "未验证"]
+            .iter()
+            .filter(|m| frag.contains(**m))
+            .all(|m| polished.contains(m))
+    })
 }
 
 pub struct TranslatorClient {
@@ -464,15 +531,31 @@ impl TranslatorClient {
         )
     }
 
-    /// Polish a final reply. Returns the original on any failure or when
-    /// the polished text drops a fact token.
-    pub async fn polish_output(&self, original: &str) -> String {
+    /// Humanize a final reply in the bot's voice: extract the fact
+    /// checklist first, restate like a person chatting (short =
+    /// light touch, long = compress), then verify every fact
+    /// survived; otherwise return the verbatim original.
+    pub async fn polish_output(&self, original: &str, persona: &str) -> String {
         if !self.polish_enabled() || !should_polish(original) {
             return original.to_string();
         }
-        let system = "把执行结果整理成一句结论先行、简洁自然的中文回复。\
-文件路径、数字、测试结果、报错、退出码、反引号里的内容必须原样保留，一个字都不能改；不要添加原文没有的事实；不要输出代码块。只输出整理后的回复。";
-        match self.chat(system, original, 800).await {
+        let long = original.chars().count() > 600;
+        let system = "你是这个 bot 本人，正在企业微信里把编程工具 DSH 的执行结果转述给主人。\
+目标：去 AI 味，像真人聊天，带你的人设口吻。回复简短有力度：第一句说清结果，之后分块短句说干了啥、还剩啥；后台做了很多也不堆解释。\
+硬约束（违反任何一条都不行）：\
+1) factChecklist 里的每一项都必须保留，路径、数字、报错、代码、测试结果、退出码原样，一个字不改；代码块整块原样保留。\
+2) 不曲解、不遗漏重要或隐藏信息：失败、警告、未完成、待确认、需要主人决定的事必须明说，不许美化成成功。\
+3) 不添加原文没有的事实，不承诺原文没承诺的事。\
+4) 禁用 AI 腔套话：不要用“综上所述/值得注意的是/总的来说/希望对你有帮助/如有需要”这类话；不要分点列一二三，除非原文就是清单。\
+短回复只轻润色、别扩写；长回复压缩成结论加两三块短句，关键细节不丢。只输出转述后的消息本身。";
+        let user = json!({
+            "persona": persona,
+            "mode": if long { "long: compress, keep key details" } else { "short: light touch only" },
+            "factChecklist": fact_checklist(original),
+            "original": original,
+        })
+        .to_string();
+        match self.chat(system, &user, if long { 1200 } else { 600 }).await {
             Ok(polished) if polish_is_faithful(original, &polished) => polished.trim().to_string(),
             _ => original.to_string(),
         }
@@ -664,7 +747,26 @@ mod tests {
         let original = "改好了 `src/main.rs`，测试 42 passed，退出码 0";
         assert!(polish_is_faithful(original, "已完成：`src/main.rs` 修改完毕，42 passed，退出码 0。"));
         assert!(!polish_is_faithful(original, "已完成，测试都通过了。"));
-        assert!(!should_polish("```rust\nfn main() {}\n```"));
+        // Code blocks may be humanized around, but must survive verbatim.
+        assert!(should_polish("改好了\n```rust\nfn main() {}\n```"));
+        assert!(polish_is_faithful(
+            "改好了\n```rust\nfn main() {}\n```",
+            "好啦，改完了：\n```rust\nfn main() {}\n```"
+        ));
+        assert!(!polish_is_faithful(
+            "改好了\n```rust\nfn main() {}\n```",
+            "好啦，改完了，代码就不贴了"
+        ));
+        // Critical info cannot be polished away.
+        assert!(!polish_is_faithful(
+            "测试 42 passed，但部署失败，需要你确认是否回滚。",
+            "测试 42 passed，都搞定啦"
+        ));
+        assert!(polish_is_faithful(
+            "测试 42 passed，但部署失败，需要你确认是否回滚。",
+            "测试 42 passed，不过部署失败了，要不要回滚需要你确认一下"
+        ));
+        assert!(!fact_checklist("部署失败，需要你确认").is_empty());
         assert!(should_polish("任务完成了，结果在报告里。"));
     }
 }

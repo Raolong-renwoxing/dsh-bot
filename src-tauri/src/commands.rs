@@ -29,6 +29,19 @@ pub async fn send_desktop_message(
 }
 
 #[tauri::command]
+pub async fn resolve_route_confirmation(
+    state: State<'_, AppState>,
+    confirm_id: String,
+    approve: bool,
+) -> Result<String, String> {
+    state
+        .gw
+        .resolve_route_confirmation(&confirm_id, approve)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn get_overview(state: State<'_, AppState>) -> Result<AppOverview, String> {
     Ok(state.gw.get_overview().await)
 }

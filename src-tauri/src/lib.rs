@@ -117,6 +117,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_overview,
             commands::send_desktop_message,
+            commands::resolve_route_confirmation,
             commands::get_dsh_status,
             commands::get_dsh_config,
             commands::update_dsh_config,

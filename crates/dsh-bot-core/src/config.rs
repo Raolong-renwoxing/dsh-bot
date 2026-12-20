@@ -218,8 +218,9 @@ pub struct TranslatorConfig {
     pub api_key: String,
     #[serde(default = "default_translator_timeout_ms")]
     pub timeout_ms: u64,
-    /// Polish the final text reply. Facts (paths/numbers/errors) are
-    /// verified unchanged before a polished reply is used.
+    /// Humanize the final reply in the bot's own voice (de-AI,
+    /// compress, keep every fact). Default ON; any fact loss in
+    /// validation falls back to the verbatim original.
     #[serde(default = "default_true")]
     pub polish_output: bool,
     /// Below this confidence a model-proposed switch needs confirmation.
@@ -425,7 +426,7 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(!cfg.translator.enabled);
         assert!(!cfg.translator.is_ready());
-        assert!(cfg.translator.polish_output);
+        assert!(cfg.translator.polish_output); // humanized forwarding by default
         assert_eq!(cfg.translator.timeout_ms, 6_000);
     }
 

@@ -169,6 +169,7 @@ export interface AppOverview {
   schedulesCount: number
   activeSchedulesCount: number
   pendingApprovals: Array<{ id: string; chatKey: string; title: string; reason: string; createdAt: string }>
+  pendingRouteConfirmations: Array<{ confirmId: string; botId: string; heading: string; guardOverride: boolean }>
   pendingQuestionsCount: number
   runningSessions: Array<{ sessionId: string; title: string; cwd?: string | null; state: string; updatedAt?: string | null }>
   recentAudit: AuditEntry[]

@@ -104,6 +104,22 @@ export function BotWorkspaceView(props: {
     const el = chatRef.current
     if (el) el.scrollTop = el.scrollHeight
   }, [timeline.length, layer])
+  const routePending = (props.overview?.pendingRouteConfirmations ?? []).filter(
+    (p) => p.botId === bot.id,
+  )
+  const [resolving, setResolving] = useState<string | null>(null)
+  const resolveCard = async (confirmId: string, approve: boolean) => {
+    if (resolving) return
+    setResolving(confirmId)
+    try {
+      await api.resolveRouteConfirmation(confirmId, approve)
+    } catch (e) {
+      props.onToast(e instanceof Error ? e.message : String(e), true)
+    } finally {
+      setResolving(null)
+      await props.onRefresh()
+    }
+  }
   const send = async () => {
     const text = draft.trim()
     if (!text || sending) return
@@ -146,24 +162,19 @@ export function BotWorkspaceView(props: {
               <span className={`db-dot ${online ? 'db-dot-connected' : 'db-dot-disconnected'}`} />
               {online ? '在线' : '待连接'}
             </span>
-            {bot.isMain && <span className="db-badge db-badge-blue">主 Bot</span>}
           </div>
-          <p className="bot-header-desc">
-            {running.length > 0
-              ? `${running.length} 个任务执行中`
-              : pending.length > 0
-                ? `${pending.length} 条操作等你确认（在企微里回复）`
-                : online
-                  ? '在下面或企微里发指令，对话同步显示'
-                  : '待连接：企微或 DSH 执行器还没连上'}
-          </p>
+          {(running.length > 0 || !online) && (
+            <p className="bot-header-desc">
+              {running.length > 0 ? `${running.length} 个任务执行中` : '待连接'}
+            </p>
+          )}
         </div>
         <div className="db-row">
           <button type="button" className="db-btn db-btn-sm" onClick={() => void props.onRefresh()} aria-label="刷新状态">
             <RefreshCw size={13} />
           </button>
-          <button type="button" className="db-btn db-btn-sm" onClick={props.onEditBot}>
-            <Pencil size={13} /> 编辑 Bot
+          <button type="button" className="db-btn db-btn-sm" onClick={props.onEditBot} aria-label="编辑 Bot" title="编辑 Bot">
+            <Pencil size={13} />
           </button>
         </div>
       </header>
@@ -213,6 +224,36 @@ export function BotWorkspaceView(props: {
                 </div>
               ),
             )}
+            {routePending.map((p) => (
+              <div className="im-row" key={p.confirmId}>
+                <img className="im-avatar" src={avatar.src} alt="" />
+                <div className="im-col">
+                  <span className="im-source">bot 控制层 · 待确认</span>
+                  <div className={`im-confirm-card${p.guardOverride ? ' is-danger' : ''}`}>
+                    <p>{p.heading.replace(/\*\*/g, '').replace(/`/g, '')}</p>
+                    <div className="im-confirm-actions">
+                      <button
+                        type="button"
+                        className="im-confirm-approve"
+                        disabled={resolving !== null}
+                        onClick={() => void resolveCard(p.confirmId, true)}
+                      >
+                        {p.guardOverride ? '确认切换' : '批准执行'}
+                      </button>
+                      <button
+                        type="button"
+                        className="im-confirm-cancel"
+                        disabled={resolving !== null}
+                        onClick={() => void resolveCard(p.confirmId, false)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                    <span className="im-confirm-hint">企微里也可以点，任一端处理后另一端自动失效</span>
+                  </div>
+                </div>
+              </div>
+            ))}
           </div>
           <div className="im-composer">
             <textarea
@@ -325,10 +366,10 @@ export function BotWorkspaceView(props: {
         {layer === 'detail' && tab === 'approvals' && (
           <div className="quiet-col">
             {pending.length === 0 ? (
-              <p className="quiet-lead">现在没有等你确认的操作。危险动作出现时会在这里和企微里同时提醒，你在企微里回复即可批准或拒绝。</p>
+              <p className="quiet-lead">现在没有等你确认的操作。确认卡会同时出现在对话页和企微里，任一端批准或取消即可。</p>
             ) : (
               <>
-                <p className="quiet-lead">有 {pending.length} 条操作等你确认，在企微里回复即可。</p>
+                <p className="quiet-lead">有 {pending.length} 条操作等你确认。</p>
                 <div className="quiet-rows">
                   {pending.map((a) => (
                     <div className="quiet-row" key={a.id}>

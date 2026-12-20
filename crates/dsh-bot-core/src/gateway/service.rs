@@ -11,8 +11,7 @@ use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::bots::{
-    build_bot_context_prompt, BotActor, BotModelSelection, BotProfile, BotRegistry, ChatBinding,
-    PromptContextInfo,
+    BotActor, BotModelSelection, BotProfile, BotRegistry, ChatBinding,
 };
 use crate::config::{
     detect_legacy_wecom_channels, mask_secret_id, parse_dsh_launch_url, AppConfig,
@@ -78,6 +77,7 @@ pub struct AppOverview {
     pub schedules_count: usize,
     pub active_schedules_count: usize,
     pub pending_approvals: Vec<PendingApprovalView>,
+    pub pending_route_confirmations: Vec<PendingRouteView>,
     pub running_sessions: Vec<RunningSessionView>,
     pub pending_questions_count: usize,
     pub recent_audit: Vec<AuditEntry>,
@@ -212,6 +212,23 @@ struct PendingRouteConfirmation {
     /// registered/allowed roots; the guard is not re-applied.
     guard_override: bool,
     expires_at: std::time::Instant,
+    /// Confirmation heading shown identically on WeCom card and
+    /// desktop approval card (same pending state, either end wins).
+    heading: String,
+    bot_id: String,
+    /// Single-action confirmations get approve/cancel buttons;
+    /// numbered lists are answered by typing the number.
+    actionable: bool,
+}
+
+/// Desktop view of a pending route confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRouteView {
+    pub confirm_id: String,
+    pub bot_id: String,
+    pub heading: String,
+    pub guard_override: bool,
 }
 
 fn parse_route_card_key(event_key: &str) -> Option<(&str, bool)> {
@@ -410,7 +427,6 @@ pub struct GatewayService {
 
     channels: RwLock<HashMap<String, Arc<WeComChannel>>>,
     session_meta: Mutex<HashMap<String, SessionRuntimeMeta>>,
-    injected_sessions: Mutex<HashSet<String>>,
     last_active_session: Mutex<Option<String>>,
     pending_approval_events: Mutex<HashMap<String, String>>, // dsh event_id -> approval_id
     pending_question_events: Mutex<HashMap<String, String>>, // dsh event_id -> call_id
@@ -535,7 +551,6 @@ impl GatewayService {
                 dispatcher,
                 channels: RwLock::new(HashMap::new()),
                 session_meta: Mutex::new(HashMap::new()),
-                injected_sessions: Mutex::new(HashSet::new()),
                 last_active_session: Mutex::new(None),
                 pending_approval_events: Mutex::new(HashMap::new()),
                 pending_question_events: Mutex::new(HashMap::new()),
@@ -580,7 +595,14 @@ impl GatewayService {
             let weak = weak_polish.clone();
             Box::pin(async move {
                 match weak.upgrade() {
-                    Some(s) => s.translator_client().await.polish_output(&text).await,
+                    Some(s) => {
+                        let persona = {
+                            let reg = s.bots.lock().unwrap();
+                            let bot = reg.get_main_bot();
+                            format!("名字：{}；角色：{}；人设：{}", bot.name, bot.role, bot.description)
+                        };
+                        s.translator_client().await.polish_output(&text, &persona).await
+                    }
                     None => text,
                 }
             })
@@ -1057,6 +1079,7 @@ impl GatewayService {
             schedules_count: schedules.len(),
             active_schedules_count,
             pending_approvals: self.approvals.list_pending(),
+            pending_route_confirmations: self.pending_route_views(),
             running_sessions: self.running_sessions().await,
             pending_questions_count: self.questions.pending_count(),
             recent_audit: self.audit.list_recent(15, None),
@@ -1319,13 +1342,12 @@ impl GatewayService {
         self.session_meta.lock().unwrap().insert(session_id.to_string(), meta);
     }
 
-    pub fn mark_prompt_dirty(&self) {
-        self.injected_sessions.lock().unwrap().clear();
-    }
+    /// Kept for API compatibility: the bridge no longer injects any
+    /// system prompt / memory index into DSH sessions, so there is
+    /// nothing to mark dirty.
+    pub fn mark_prompt_dirty(&self) {}
 
-    pub fn clear_session_injected(&self, session_id: &str) {
-        self.injected_sessions.lock().unwrap().remove(session_id);
-    }
+    pub fn clear_session_injected(&self, _session_id: &str) {}
 
     pub fn get_bot_for_session(&self, session_id: Option<&str>) -> BotProfile {
         let bot_id = self.get_session_meta(session_id).map(|m| m.bot_id);
@@ -1383,7 +1405,6 @@ impl GatewayService {
                 hop_count: 0,
             },
         );
-        self.injected_sessions.lock().unwrap().remove(&session_id);
 
         if let Some(model) = binding.override_model.as_ref().or(bot.default_model.as_ref()) {
             let _ = self
@@ -1492,27 +1513,8 @@ impl GatewayService {
             .session_rename(&session_id, &format!("[{}→{}] 协作", from_bot.name, target_bot.name))
             .await;
 
-        let max_mem = self.config.read().await.policy.memory_index_max_chars;
-        let ctx_block = {
-            let reg = self.bots.lock().unwrap();
-            let mut mem = self.memory.lock().unwrap();
-            build_bot_context_prompt(
-                PromptContextInfo {
-                    bot: target_bot,
-                    binding: None,
-                    session_id: &session_id,
-                    cwd,
-                    model_label: None,
-                    max_memory_chars: max_mem,
-                },
-                &reg,
-                &mut mem,
-            )
-        };
-        let prompt = format!(
-            "{ctx_block}\n\n[来自同事 Bot「{}」的协作请求]\n\n{message}",
-            from_bot.name
-        );
+        // Bridge only: no system prompt / memory injection into DSH.
+        let prompt = format!("[来自同事 Bot「{}」的协作请求]\n\n{message}", from_bot.name);
 
         let _ = self.dsh.ensure_follow_session(&session_id).await;
         if mode == "async" {
@@ -1676,6 +1678,109 @@ impl GatewayService {
         self.handle_inbound_message(msg).await;
         self.notify_state_changed("desktop-message");
         Ok(())
+    }
+
+    /// Pending single-action confirmations for the desktop approval
+    /// card. Same state as the WeCom card: whichever end resolves
+    /// first removes it, so it can never execute twice.
+    pub fn pending_route_views(&self) -> Vec<PendingRouteView> {
+        let now = std::time::Instant::now();
+        self.pending_route_confirmations
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.actionable && p.expires_at > now)
+            .map(|p| PendingRouteView {
+                confirm_id: p.confirm_id.clone(),
+                bot_id: p.bot_id.clone(),
+                heading: p.heading.clone(),
+                guard_override: p.guard_override,
+            })
+            .collect()
+    }
+
+    /// Resolve a pending confirmation from the desktop card.
+    /// Atomically removes it first (WeCom card then reports expired).
+    pub async fn resolve_route_confirmation(
+        self: &Arc<Self>,
+        confirm_id: &str,
+        approve: bool,
+    ) -> Result<String> {
+        let taken = {
+            let mut map = self.pending_route_confirmations.lock().unwrap();
+            let key = map
+                .iter()
+                .find(|(_, p)| {
+                    p.confirm_id == confirm_id && p.expires_at > std::time::Instant::now()
+                })
+                .map(|(k, _)| k.clone());
+            key.and_then(|k| map.remove(&k).map(|p| (k, p)))
+        };
+        let Some((chat_key, pending)) = taken else {
+            anyhow::bail!("这张确认卡已处理或已过期，没有执行任何操作");
+        };
+        let binding = self.bots.lock().unwrap().get_binding(&chat_key);
+        let (channel_id, chat_type, chat_id, user_id) = match &binding {
+            Some(b) => (
+                b.channel_id.clone(),
+                b.chat_type.clone(),
+                b.chat_id.clone(),
+                b.user_id.clone().unwrap_or_else(|| "desktop".into()),
+            ),
+            None => {
+                // chat_key = {channel}:{type}:{chat}; chat may contain ':'
+                let mut it = chat_key.splitn(3, ':');
+                (
+                    it.next().unwrap_or_default().to_string(),
+                    it.next().unwrap_or("single").to_string(),
+                    it.next().unwrap_or_default().to_string(),
+                    "desktop".to_string(),
+                )
+            }
+        };
+        let ch = self
+            .get_channel(&channel_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("企微通道不存在，确认未执行"))?;
+        let mut msg = WeComInboundMessage {
+            channel_id: channel_id.clone(),
+            channel_name: ch.current_config().name,
+            msg_id: format!("desktop-card-{}", Utc::now().timestamp_millis()),
+            ai_bot_id: ch.current_config().bot_id,
+            chat_type,
+            chat_id,
+            user_id,
+            text: pending.original_text.clone(),
+            raw_msg_type: "desktop".into(),
+            quote_text: None,
+            quote_msg_id: None,
+            attachments: Vec::new(),
+            response_url: None,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            frame: crate::wecom::ReplyFrameRef {
+                headers: crate::wecom::FrameHeaders { req_id: String::new() },
+            },
+        };
+        if !approve {
+            self.reply_control_result(&msg, &chat_key, &ch, "好的，已取消，DSH 未收到任何操作。", true)
+                .await;
+            self.notify_state_changed("desktop-card");
+            return Ok("已取消".into());
+        }
+        msg.text = pending.original_text.clone();
+        self.reply_control_result(
+            &msg,
+            &chat_key,
+            &ch,
+            "已批准，正在执行，结果马上同步。",
+            true,
+        )
+        .await;
+        let (workspaces, sessions, _models) = self.route_candidates().await;
+        self.execute_pending_candidate(&pending, 0, &msg, &chat_key, &ch, &workspaces, &sessions)
+            .await;
+        self.notify_state_changed("desktop-card");
+        Ok("已批准并执行".into())
     }
 
     async fn handle_inbound_message(self: &Arc<Self>, msg: WeComInboundMessage) {
@@ -3378,6 +3483,10 @@ impl GatewayService {
         });
         let confirm_id = format!("rt-{}", Uuid::new_v4().simple());
         let use_card = !is_list_query && candidates.len() == 1;
+        let bot_id = {
+            let binding = self.bots.lock().unwrap().get_binding(chat_key);
+            self.resolve_bot_for_channel(binding.as_ref(), &ch.current_config()).id
+        };
         self.pending_route_confirmations.lock().unwrap().insert(
             chat_key.to_string(),
             PendingRouteConfirmation {
@@ -3387,6 +3496,9 @@ impl GatewayService {
                 original_text: msg.text.clone(),
                 guard_override,
                 expires_at: std::time::Instant::now() + Duration::from_secs(600),
+                heading: heading.to_string(),
+                bot_id,
+                actionable: use_card,
             },
         );
         if use_card {
@@ -4306,7 +4418,7 @@ impl GatewayService {
             &msg,
             &chat_key,
             &ch,
-            "已收到批准，正在执行（新建/接管会话、设置模型强度、投递任务），结果马上同步。",
+            "已批准，正在执行，结果马上同步。",
             true,
         )
         .await;
@@ -4362,7 +4474,6 @@ impl GatewayService {
             EscapeCommand::Reset => {
                 if let Some(sid) = binding.as_ref().and_then(|b| b.session_id.as_deref()) {
                     self.dispatcher.abort_stream(sid);
-                    self.injected_sessions.lock().unwrap().remove(sid);
                 }
                 let _ = self.bots.lock().unwrap().clear_binding_session(chat_key);
                 self.audit
@@ -4501,68 +4612,11 @@ impl GatewayService {
             }
         };
 
-        // Prepend Bot context block on first turn or after persona/memory update
-        let should_inject = self.injected_sessions.lock().unwrap().insert(session_id.clone());
-        let outgoing = if should_inject {
-            let max_mem = self.config.read().await.policy.memory_index_max_chars;
-            let cwd = resolve_effective_cwd(Some(&binding), &bot);
-            let model_label = binding
-                .override_model
-                .as_ref()
-                .or(bot.default_model.as_ref())
-                .map(|m| format!("{}/{}", m.provider, m.model));
-            let ctx_block = {
-                let reg = self.bots.lock().unwrap();
-                let mut mem = self.memory.lock().unwrap();
-                build_bot_context_prompt(
-                    PromptContextInfo {
-                        bot: &bot,
-                        binding: Some(&binding),
-                        session_id: &session_id,
-                        cwd: Some(&cwd),
-                        model_label: model_label.as_deref(),
-                        max_memory_chars: max_mem,
-                    },
-                    &reg,
-                    &mut mem,
-                )
-            };
-            // Relevant-memory hits only (summary + indexed fragments),
-            // capped; raw conversation history is never injected.
-            let hits_block = {
-                let mut terms: Vec<String> = Vec::new();
-                if let Some(base) = cwd.rsplit(['/', '\\']).find(|x| !x.is_empty()) {
-                    terms.push(base.to_string());
-                }
-                for w in final_text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
-                    if w.len() >= 3 && !terms.iter().any(|t| t == w) {
-                        terms.push(w.to_string());
-                    }
-                    if terms.len() >= 6 {
-                        break;
-                    }
-                }
-                let actor = BotActor::Bot { bot_id: bot.id.clone(), is_main: bot.is_main };
-                let mut mem = self.memory.lock().unwrap();
-                let hits = mem.search(&terms.join(" "), &actor, Some(&chat_key), 3);
-                let mut block = String::new();
-                for h in hits {
-                    let line = format!("- {}：{}\n", h.entry.title, h.snippet.trim());
-                    if block.chars().count() + line.chars().count() > 1200 {
-                        break;
-                    }
-                    block.push_str(&line);
-                }
-                block
-            };
-            if hits_block.is_empty() {
-                format!("{ctx_block}\n\n{final_text}")
-            } else {
-                format!("{ctx_block}\n\n### 相关记忆命中（索引检索）\n{hits_block}\n{final_text}")
-            }
-        } else {
-            final_text
-        };
+        // Bridge only: task text is delivered verbatim. No system
+        // prompt, persona block, memory index or habit summary is
+        // injected into the DSH session (habits only feed the small
+        // model's classification on the bridge side).
+        let outgoing = final_text;
 
         let _ = self.dsh.ensure_follow_session(&session_id).await;
         let source = self.dsh_source_for_session(&chat_key, &session_id);
@@ -4585,7 +4639,7 @@ impl GatewayService {
                 self.record_control_result(
                     &msg,
                     &chat_key,
-                    &format!("任务已投递到 DSH 会话，等待回复（问「哪些任务在跑」可查进度）"),
+                    &"任务已投递到 DSH，等待回复。",
                     true,
                 )
                 .await;
@@ -4633,8 +4687,8 @@ impl GatewayService {
     /// >=30k chars for this bot, and >=40 entries since the last
     /// summary. The extractive summary (<=3000 chars, with source
     /// session/time) is saved into the bot's own memory under topic
-    /// `conversation-summary`; new sessions inject the capped memory
-    /// index + search hits, never raw history.
+    /// `conversation-summary` for bridge-side reference only; nothing
+    /// is injected into DSH sessions.
     async fn maybe_compress_timeline(&self, bot_id: &str, session_id: &str) {
         if bot_id.is_empty() {
             return;
