@@ -35,9 +35,9 @@ use crate::gateway::guide::{
 use crate::gateway::merge::{ChatMessageMerger, MergedSubmission};
 use crate::gateway::questions::{QuestionBroker, QuestionOption, QuestionOutcome, QuestionPromptItem};
 use crate::gateway::routing::{
-    is_obvious_task_for_model_skip, looks_like_routing, parse_confirmation_reply,
-    parse_dispatch_confirmation, parse_route, parse_strict_confirmation,
-    ControlOps, ModelRef, RouteDecision, SessionRef, WorkspaceRef,
+    is_option_reply, looks_like_routing, parse_confirmation_reply, parse_dispatch_confirmation,
+    parse_route, parse_strict_confirmation, sanitize_task, ControlOps, ModelRef, RouteDecision,
+    SessionRef, WorkspaceRef,
 };
 use crate::gateway::source::{
     MessageSource, QuoteResolution, SentMessage, SentRegistry, CONTROL_LABEL,
@@ -2102,7 +2102,7 @@ impl GatewayService {
                     } else if state.effort == EffortChoice::Unknown {
                         state.effort = EffortChoice::Default;
                     }
-                    state.task = Some(msg.text.clone());
+                    state.task = sanitize_task(Some(msg.text.clone()));
                     self.start_guide(
                         state,
                         msg,
@@ -2528,25 +2528,16 @@ impl GatewayService {
             }
             GuideReply::Unknown => {
                 // A fresh query/list abandons the guide and is answered
-                // normally; an ordinary task is held as the guide's task.
+                // normally. Anything else just re-asks the question.
                 let decision = parse_route(text, &workspaces, &sessions);
                 if decision.is_bridge_handled() {
                     self.pending_guides.lock().unwrap().remove(chat_key);
                     return false;
                 }
-                if state.task.is_none() && text.chars().count() > 2 {
-                    state.task = Some(text.to_string());
-                    self.render_guide(
-                        state,
-                        msg,
-                        chat_key,
-                        ch,
-                        &workspaces,
-                        &sessions,
-                        Some("任务记下了，先把下面选完："),
-                    )
-                    .await;
-                } else {
+                {
+                    // Unknown text inside the guide is never stashed as
+                    // a task: that is how a stray number/option word
+                    // used to leak into DSH after the switch. Re-ask.
                     self.render_guide(
                         state,
                         msg,
@@ -2817,9 +2808,9 @@ impl GatewayService {
                 "会话已开启：\n{}\n{}",
                 state.summary_lines().join("\n"),
                 if state.task.is_some() {
-                    "正在投递任务，投递结果马上同步。"
+                    "正在投递你确认过的任务，投递结果马上同步。"
                 } else {
-                    "直接发任务就行。"
+                    "需要输入什么命令、执行什么任务吗？我等你下一条明确任务，不会自行解读。"
                 }
             ),
             true,
@@ -2997,153 +2988,53 @@ impl GatewayService {
                 return true;
             }
 
-            // When the model is ready, give it the pending list so natural
-            // replies ("就选最后一个", "切到刚才那个 tmp", "算了不切了") work.
-            if model_ready && !is_obvious_task_for_model_skip(&msg.text) {
-                let (workspaces, sessions, models) = self.route_candidates().await;
-                let pending_refs = Self::build_pending_candidate_refs(&pending.candidates);
-                let current = self.format_current_route_summary(chat_key, &workspaces, &sessions);
-                match client
-                    .translate_input(
-                        &msg.text,
-                        &workspaces,
-                        &sessions,
-                        &models,
-                        &pending_refs,
-                        &current,
-                    )
-                    .await
-                {
-                    Ok(RouteDecision::SelectCandidate { index }) => {
-                        self.pending_route_confirmations.lock().unwrap().remove(chat_key);
-                        self.execute_pending_candidate(
-                            &pending,
-                            index,
-                            msg,
-                            chat_key,
-                            ch,
-                            &workspaces,
-                            &sessions,
-                        )
-                        .await;
-                        return true;
-                    }
-                    Ok(RouteDecision::CancelPending) => {
-                        self.pending_route_confirmations.lock().unwrap().remove(chat_key);
-                        let _ = ch
-                            .reply_markdown(
-                                &msg.frame,
-                                &msg.chat_id,
-                                "好的，已取消切换，任务没有发出去。",
-                            )
-                            .await;
-                        return true;
-                    }
-                    Ok(RouteDecision::Passthrough) => {
-                        self.pending_route_confirmations.lock().unwrap().remove(chat_key);
-                        return self.gate_dsh_dispatch(msg, chat_key, ch, &workspaces, &sessions).await;
-                    }
-                    Ok(new_decision) => {
-                        self.pending_route_confirmations.lock().unwrap().remove(chat_key);
-                        self.execute_route_decision(
-                            new_decision,
-                            msg,
-                            chat_key,
-                            ch,
-                            &workspaces,
-                            &sessions,
-                            false,
-                            false,
-                        )
-                        .await;
-                        return true;
-                    }
-                    Err(err) => {
-                        self.audit
-                            .record("warn", "routing", &msg.user_id, err, None)
-                            .await;
-                    }
-                }
+            // Deterministic only: a reply that is not a number /
+            // confirm / cancel for this list never gets reinterpreted
+            // by the small model. An out-of-range option word keeps
+            // the list alive and re-prompts; real new work drops the
+            // pending list and continues below.
+            if is_option_reply(text) {
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    "这个编号不在刚才的列表里。回复列表里的编号选，或回复「取消」放弃。",
+                )
+                .await;
+                return true;
             }
-
-            // Not a match for the pending list: drop it and continue normally.
             self.pending_route_confirmations.lock().unwrap().remove(chat_key);
         }
 
-        let unbound = self.is_chat_unbound(chat_key);
-        if model_ready {
-            if !unbound
-                && is_obvious_task_for_model_skip(&msg.text)
-                && !Self::might_route_message(&msg.text)
+        // Simplified control plane: deterministic rules first. The
+        // small model only classifies a message the rules could not
+        // settle but that still smells like a control instruction;
+        // it never reinterprets numbered replies (consumed above)
+        // and never splits tasks out of control sentences.
+        let (workspaces, sessions, models) = self.route_candidates().await;
+        let rule_decision = parse_route(&msg.text, &workspaces, &sessions);
+        let decision = if !matches!(rule_decision, RouteDecision::Passthrough) {
+            rule_decision
+        } else if model_ready && looks_like_routing(&msg.text, &workspaces) {
+            let current = self.format_current_route_summary(chat_key, &workspaces, &sessions);
+            match client
+                .translate_input(&msg.text, &workspaces, &sessions, &models, &[], &current)
+                .await
             {
-                let (workspaces, sessions, _models) = self.route_candidates().await;
-                return self.gate_dsh_dispatch(msg, chat_key, ch, &workspaces, &sessions).await;
-            }
-            let (workspaces, sessions, models) = self.route_candidates().await;
-            let rule_decision = parse_route(&msg.text, &workspaces, &sessions);
-
-            // Fast path: short unambiguous pointer-table queries skip the API call.
-            // Queries/lists are bridge business: the rule decision
-            // always wins, so asking about the current project can
-            // never be re-interpreted as "create a session" by the
-            // small model and pop a task card.
-            let is_fast_path = matches!(
-                rule_decision,
-                RouteDecision::ListCapabilities
-                    | RouteDecision::SearchSessions { .. }
-                    | RouteDecision::StopCurrent
-                    | RouteDecision::CompactCurrent
-                    | RouteDecision::QueryCurrent
-                    | RouteDecision::ListWorkspaces
-                    | RouteDecision::ListSessions
-                    | RouteDecision::ListModels
-                    | RouteDecision::ListEfforts
-            );
-            let decision = if is_fast_path {
-                rule_decision
-            } else {
-                let current = self.format_current_route_summary(chat_key, &workspaces, &sessions);
-                match client
-                    .translate_input(&msg.text, &workspaces, &sessions, &models, &[], &current)
-                    .await
-                {
-                    Ok(RouteDecision::SelectCandidate { .. } | RouteDecision::CancelPending) => {
-                        rule_decision
-                    }
-                    Ok(model_decision) => model_decision,
-                    Err(err) => {
-                        self.audit
-                            .record("warn", "routing", &msg.user_id, err, None)
-                            .await;
-                        rule_decision
-                    }
+                Ok(RouteDecision::SelectCandidate { .. } | RouteDecision::CancelPending) => {
+                    rule_decision
                 }
-            };
-
-            if matches!(decision, RouteDecision::Passthrough) {
-                return self.gate_dsh_dispatch(msg, chat_key, ch, &workspaces, &sessions).await;
+                Ok(model_decision) => model_decision,
+                Err(err) => {
+                    self.audit
+                        .record("warn", "routing", &msg.user_id, err, None)
+                        .await;
+                    rule_decision
+                }
             }
-            self.execute_route_decision(
-                decision,
-                msg,
-                chat_key,
-                ch,
-                &workspaces,
-                &sessions,
-                false,
-                false,
-            )
-            .await;
-            return true;
-        }
-
-        // Translator not configured: deterministic rule router only.
-        if !Self::might_route_message(&msg.text) {
-            let (workspaces, sessions, _models) = self.route_candidates().await;
-            return self.gate_dsh_dispatch(msg, chat_key, ch, &workspaces, &sessions).await;
-        }
-        let (workspaces, sessions, _models) = self.route_candidates().await;
-        let decision = parse_route(&msg.text, &workspaces, &sessions);
+        } else {
+            rule_decision
+        };
         if matches!(decision, RouteDecision::Passthrough) {
             return self.gate_dsh_dispatch(msg, chat_key, ch, &workspaces, &sessions).await;
         }
@@ -3162,6 +3053,17 @@ impl GatewayService {
         workspaces: &[WorkspaceRef],
         sessions: &[SessionRef],
     ) -> bool {
+        // Hard guard: option/confirmation/greeting text is never work.
+        if sanitize_task(Some(msg.text.clone())).is_none() {
+            self.reply_control(
+                msg,
+                chat_key,
+                ch,
+                "这条是选项/确认/寒暄，我不发给 DSH。需要输入什么命令、执行什么任务吗？",
+            )
+            .await;
+            return true;
+        }
         if !self.dsh.is_connected() {
             let _ = ch
                 .reply_markdown(
@@ -3214,7 +3116,7 @@ impl GatewayService {
             // No session yet: collect project/session/model/effort
             // step by step instead of popping a create-session card.
             let mut state = GuideState::default();
-            state.task = Some(msg.text.clone());
+            state.task = sanitize_task(Some(msg.text.clone()));
             self.start_guide(
                 state,
                 msg,
@@ -3396,6 +3298,13 @@ impl GatewayService {
     }
 
     async fn deliver_routed_task(&self, task: &str, msg: &WeComInboundMessage) {
+        // Last line of defence: a consumed number/option/greeting
+        // must never reach DSH as a prompt, whatever path produced it.
+        let Some(task) = sanitize_task(Some(task.to_string())) else {
+            tracing::warn!("[gateway] refused to deliver non-task text to DSH: {task:?}");
+            return;
+        };
+        let task = task.as_str();
         let mut routed = msg.clone();
         routed.text = task.to_string();
         routed.quote_text = None;
@@ -4109,6 +4018,15 @@ impl GatewayService {
                     workspaces,
                     sessions,
                     Some(&format!("没找到叫「{query}」的项目。下面这些里选一个？")),
+                )
+                .await;
+            }
+            RouteDecision::OrphanOption => {
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    "现在没有待选的列表，这个编号/选项我不发给 DSH。想干活直接说任务；想切换说「开会话」或「有哪些项目/模型」。",
                 )
                 .await;
             }

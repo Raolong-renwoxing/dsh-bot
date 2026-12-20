@@ -39,6 +39,7 @@ pub enum RouteIntent {
     SwitchAndTask,
     SelectCandidate,
     CancelPending,
+    OrphanOption,
     Passthrough,
 }
 
@@ -183,6 +184,10 @@ pub enum RouteDecision {
     SelectCandidate { index: usize },
     /// User cancelled the currently active pending confirmation.
     CancelPending,
+    /// A bare option reply ("3", "第2个", "默认", "确认") with no
+    /// active numbered list to consume it. Bridge answers and stops;
+    /// an option word is NEVER task text for DSH.
+    OrphanOption,
 }
 
 impl RouteDecision {
@@ -221,6 +226,7 @@ impl RouteDecision {
             }
             RouteDecision::SelectCandidate { .. } => RouteIntent::SelectCandidate,
             RouteDecision::CancelPending => RouteIntent::CancelPending,
+            RouteDecision::OrphanOption => RouteIntent::OrphanOption,
         }
     }
 
@@ -462,12 +468,7 @@ fn extract_task(after_target: &str) -> Option<String> {
             break;
         }
     }
-    let task = rest.trim();
-    if task.is_empty() {
-        None
-    } else {
-        Some(task.to_string())
-    }
+    sanitize_task(Some(rest.trim().to_string()))
 }
 
 /// Score a free-text query against one workspace: exact id (100) >
@@ -799,6 +800,11 @@ pub fn parse_route(
     }
     let body = strip_polite(&normalized);
 
+    // Bare option replies belong to a numbered list; with no list
+    // active (the service consumes those first) they are never work.
+    if is_option_reply(body) || is_filler_only(body) {
+        return RouteDecision::OrphanOption;
+    }
     if crate::gateway::capabilities::is_capability_query(body) {
         return RouteDecision::ListCapabilities;
     }
@@ -926,47 +932,62 @@ fn parse_control_ops(body: &str) -> Option<RouteDecision> {
                 ops.effort = Some(value);
                 continue;
             }
-            if ["切换", "切到", "换到", "调到", "设为", "改为", "到", "为"]
+            if ["切换", "切到", "换到", "调到", "设为", "改为"]
                 .iter()
                 .any(|v| c.contains(v))
             {
-                if let Some(value) = extract_switch_value(c) {
-                    ops.effort = Some(normalize_effort(&value));
-                    continue;
+                match extract_switch_value(c) {
+                    Some(value) => {
+                        ops.effort = Some(normalize_effort(&value));
+                        continue;
+                    }
+                    // "切换一下强度" with no value: list the levels.
+                    None => return Some(RouteDecision::ListEfforts),
                 }
             }
         }
         if c.contains("模型")
-            && ["切换", "切到", "换到", "换成", "改用"]
+            && ["切换", "切到", "换到", "换成", "改用", "换个", "换一个"]
                 .iter()
                 .any(|v| c.contains(v))
         {
-            if let Some(value) = extract_switch_value(c) {
-                ops.model_query = Some(value);
-                continue;
+            match extract_switch_value(c) {
+                Some(value) => {
+                    ops.model_query = Some(value);
+                    continue;
+                }
+                // "你好，切换一下模型": no target named — list models
+                // for a numbered pick. The whole message is control;
+                // the greeting is consumed here, never a task.
+                None => return Some(RouteDecision::ListModels),
             }
         }
-        task_clauses.push(clause);
+        // Only explicit work clauses ride along; greetings/filler and
+        // leftover fragments of a control sentence are consumed.
+        if is_explicit_work(clause) {
+            task_clauses.push(clause);
+        }
     }
     if ops.model_query.is_none() && ops.effort.is_none() {
         return None;
     }
-    let task = {
-        let joined = task_clauses.join("，");
-        let joined = joined.trim().trim_start_matches("然后").trim().to_string();
-        if joined.is_empty() { None } else { Some(joined) }
-    };
+    let task = sanitize_task(Some(task_clauses.join("，")));
     Some(RouteDecision::Control { ops, task })
 }
 
 /// "模型切换到那个16" -> "16"; "强度切换到 max" -> "max".
 fn extract_switch_value(clause: &str) -> Option<String> {
     let mut rest = clause;
+    let mut found = false;
     for marker in ["切换到", "切到", "换到", "换成", "调到", "设为", "改为", "改用", "到", "为", "用"] {
         if let Some(idx) = rest.find(marker) {
             rest = &rest[idx + marker.len()..];
+            found = true;
             break;
         }
+    }
+    if !found {
+        return None;
     }
     let value = rest
         .trim()
@@ -998,6 +1019,98 @@ fn strip_trigger<'a>(body: &'a str, trigger: &str) -> Option<&'a str> {
         return body.get(needle.len()..).map(|s| s.trim_start());
     }
     None
+}
+
+
+/// True for a bare option/confirmation reply: a number ("3", "第2个",
+/// "选3", "二号"), or an option word alone （默认/跳过/上一步/取消/
+/// 确认/好/是/开始）, or an effort word alone (max/高）. Such text is
+/// an answer to a numbered list — once consumed it must never be
+/// re-delivered to DSH as a task, and with no list active it is
+/// answered by the bridge, never dispatched.
+pub fn is_option_reply(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '？' | '?' | ' ' | '　'))
+        .to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    if matches!(
+        t.as_str(),
+        "默认" | "跳过" | "就默认" | "用默认" | "skip" | "default" | "上一步" | "返回"
+            | "改选" | "重选" | "回退" | "back" | "取消" | "算了" | "不用了" | "退出"
+            | "cancel" | "确认" | "确定" | "好" | "好的" | "是" | "是的" | "可以" | "行"
+            | "对" | "就这样" | "开始" | "开始吧" | "yes" | "ok" | "okay" | "yep"
+            | "low" | "medium" | "high" | "max" | "低" | "中" | "高" | "最低" | "中等"
+            | "最高" | "最大" | "拉满"
+    ) {
+        return true;
+    }
+    // Numbered forms only: digits (optionally 第/选 prefix, 个/号 suffix)
+    // or a single Chinese numeral. parse_confirmation_reply with a
+    // generous count does the shape check.
+    parse_confirmation_reply(&t, 999).is_some()
+}
+
+/// A task candidate is real work only when it is non-empty and not a
+/// bare option reply. Every path that stores or delivers a task runs
+/// through here, so a consumed number can never leak into DSH.
+pub fn sanitize_task(task: Option<String>) -> Option<String> {
+    task.map(|t| {
+        t.trim()
+            .trim_start_matches("然后")
+            .trim_start_matches("接着")
+            .trim()
+            .to_string()
+    })
+    .filter(|t| !t.is_empty() && !is_option_reply(t) && !is_filler_only(t))
+}
+
+/// Greetings / politeness / filler with no work content: "你好",
+/// "您好呀", "谢谢", "麻烦了", "请", "帮我" alone. A control message
+/// carrying only filler besides the control words is consumed whole
+/// by the control layer; the filler never becomes a task prompt.
+pub fn is_filler_only(text: &str) -> bool {
+    let mut t = text.trim().to_lowercase();
+    loop {
+        let before = t.clone();
+        for w in [
+            "你好", "您好", "哈喽", "hello", "hi", "谢谢", "感谢", "麻烦了", "麻烦",
+            "辛苦了", "请", "帮我", "帮忙", "一下", "一下子", "呀", "啊", "呢", "哦",
+            "嗯", "好的", "好", "ok",
+        ] {
+            if let Some(rest) = t.strip_prefix(w) {
+                t = rest.trim_start_matches(|c: char| {
+                    matches!(c, '，' | ',' | '。' | '！' | '!' | '？' | '?' | ' ' | '　' | '～' | '~')
+                }).to_string();
+            }
+        }
+        if t == before {
+            break;
+        }
+    }
+    t.is_empty()
+}
+
+/// Explicit work content: a clause the user clearly gave as work
+/// (work verb or content object), not leftover filler from a control
+/// sentence. Only such clauses may ride along as a task, and only
+/// after the confirmation card shows them verbatim.
+fn is_explicit_work(clause: &str) -> bool {
+    if is_filler_only(clause) || is_option_reply(clause) {
+        return false;
+    }
+    let lower = clause.to_lowercase();
+    contains_any(&lower, CONTENT_TASK_MARKERS)
+        || [
+            "把", "修", "改", "写", "跑", "查", "看", "做", "实现", "添加", "删除",
+            "检查", "分析", "生成", "创建", "更新", "运行", "测试", "部署", "提交",
+            "找", "搜", "读", "打开", "继续", "聊聊", "讨论", "整理", "导出",
+            "fix", "run", "check", "add", "update", "create",
+        ]
+        .iter()
+        .any(|v| lower.contains(v))
 }
 
 /// Parse a numbered confirmation reply: "2", "第2个", "选2", "二号",
@@ -1492,4 +1605,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn option_replies_are_never_tasks() {
+        // Regression: user picked a model by number; the number itself
+        // was then delivered to DSH as a task. Option/confirmation/
+        // greeting text must be consumed by the control layer only.
+        for text in ["3", "第2个", "选3", "二号", "确认", "好", "是", "默认", "取消", "max", "你好"] {
+            assert_eq!(
+                parse_route(text, &workspaces(), &sessions()),
+                RouteDecision::OrphanOption,
+                "{text}"
+            );
+            assert_eq!(sanitize_task(Some(text.to_string())), None, "{text}");
+        }
+        assert_eq!(sanitize_task(Some("把水平仪 bug 修了".into())).as_deref(), Some("把水平仪 bug 修了"));
+    }
+
+    #[test]
+    fn greeting_plus_control_is_consumed_whole() {
+        // Regression: "你好，切换一下模型" switched the model, then
+        // sent "你好" into the task conversation.
+        assert_eq!(
+            parse_route("你好，切换一下模型", &workspaces(), &sessions()),
+            RouteDecision::ListModels
+        );
+        assert_eq!(
+            parse_route("你好，切换一下强度", &workspaces(), &sessions()),
+            RouteDecision::ListEfforts
+        );
+        match parse_route("谢谢，模型切换到 deepseek-chat", &workspaces(), &sessions()) {
+            RouteDecision::Control { task, .. } => assert_eq!(task, None),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Explicit work in the same sentence still rides along verbatim.
+        match parse_route("你好，模型切换到 deepseek-chat，然后把测试跑一下", &workspaces(), &sessions()) {
+            RouteDecision::Control { task, .. } => {
+                assert_eq!(task.as_deref(), Some("把测试跑一下"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_without_task_waits_for_next_instruction() {
+        // Switching/creating alone carries no task: after confirmation
+        // the bot reports where it landed and asks what to do next.
+        match parse_route("切到 camera 项目", &workspaces(), &sessions()) {
+            RouteDecision::SwitchWorkspace { task, .. } => assert_eq!(task, None),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_route("新建一个会话", &workspaces(), &sessions()) {
+            RouteDecision::NewSession { task } => assert_eq!(task, None),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

@@ -885,3 +885,15 @@ html, body, #root {
 .timeline-fold { border: 1px dashed var(--border); border-radius: 14px; padding: 10px 14px; }
 .timeline-fold summary { cursor: pointer; color: var(--text-muted); }
 .timeline-summary-line { color: var(--text-muted); padding: 3px 0; }
+
+/* IM conversation mirror: user right, bot/DSH left. */
+.im-chat { display: flex; flex-direction: column; gap: 14px; max-width: 760px; margin: 0 auto; width: 100%; }
+.im-empty { text-align: center; color: var(--muted, #8a7f6d); padding: 48px 0; }
+.im-row { display: flex; gap: 8px; align-items: flex-start; }
+.im-row.is-me { flex-direction: row-reverse; align-items: flex-end; }
+.im-avatar { width: 34px; height: 34px; border-radius: 10px; flex: none; }
+.im-col { display: flex; flex-direction: column; gap: 3px; max-width: 78%; }
+.im-source { font-size: 11px; color: var(--muted, #8a7f6d); }
+.im-bubble { white-space: pre-wrap; word-break: break-word; line-height: 1.55; padding: 9px 13px; border-radius: 14px; border-top-left-radius: 4px; background: #fffdf8; border: 1px solid rgba(120,100,70,.14); }
+.im-bubble.is-me { background: #95ec69; border: none; border-radius: 14px; border-top-right-radius: 4px; max-width: 78%; }
+.im-time { font-size: 11px; color: var(--muted, #8a7f6d); flex: none; }

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::TranslatorConfig;
-use crate::gateway::routing::{ModelRef, RouteDecision, SessionRef, WorkspaceRef};
+use crate::gateway::routing::{sanitize_task, ModelRef, RouteDecision, SessionRef, WorkspaceRef};
 
 /// Structured command the model must return. Unknown fields are ignored;
 /// missing/invalid fields fail validation and trigger rule fallback.
@@ -118,12 +118,9 @@ pub fn validate_model_command(
     pending_candidates: &[PendingCandidateRef],
     min_confidence: f64,
 ) -> Result<RouteDecision, String> {
-    let task = command
-        .task
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
+    // The translator only classifies; a bare option word it echoes
+    // back as "task" is not work and must never reach DSH.
+    let task = sanitize_task(command.task.clone());
     let confident = command.confidence.is_finite() && command.confidence >= min_confidence;
     match command.intent.trim() {
         "passthrough" => Ok(RouteDecision::Passthrough),
