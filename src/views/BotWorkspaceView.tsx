@@ -29,7 +29,7 @@ export type BotTabId =
   | 'activity'
 
 const BOT_TABS: Array<{ id: BotTabId; label: string }> = [
-  { id: 'chat', label: '对话' },
+  { id: 'chat', label: '指令' },
   { id: 'schedules', label: '定时' },
   { id: 'memory', label: '记忆' },
   { id: 'skills', label: '技能' },
@@ -43,7 +43,7 @@ const TOOL_GROUP_LABELS: Array<{ key: keyof BotProfile['toolGroups']; label: str
   { key: 'control', label: '控制', hint: '切换工作区与会话' },
   { key: 'memory', label: '记忆', hint: '读写长期记忆' },
   { key: 'schedule', label: '定时', hint: '创建与管理定时任务' },
-  { key: 'collab', label: '协作', hint: '和其他助手互通' },
+  { key: 'collab', label: '协作', hint: '控制其他 Bot 链接的工具' },
   { key: 'files', label: '文件', hint: '读写工作区文件' },
 ]
 
@@ -88,10 +88,10 @@ export function BotWorkspaceView(props: {
               <span className={`db-dot ${online ? 'db-dot-connected' : 'db-dot-disconnected'}`} />
               {online ? '在线' : '待连接'}
             </span>
-            {bot.isMain && <span className="db-badge db-badge-blue">主助手</span>}
+            {bot.isMain && <span className="db-badge db-badge-blue">主 Bot</span>}
           </div>
           <p className="bot-header-desc">
-            {bot.description || bot.role || '在企微里和它说话，它会指挥执行器干活。'}
+            {bot.description || bot.role || '控制层：接收企微指令，翻译成控制命令，投递到链接的编程工具。'}
           </p>
         </div>
         <div className="db-row">
@@ -99,7 +99,7 @@ export function BotWorkspaceView(props: {
             <RefreshCw size={13} />
           </button>
           <button type="button" className="db-btn db-btn-sm" onClick={props.onEditBot}>
-            <Pencil size={13} /> 编辑人设
+            <Pencil size={13} /> 编辑 Bot
           </button>
         </div>
       </header>
@@ -124,23 +124,23 @@ export function BotWorkspaceView(props: {
           <div className="quiet-col">
             <p className="quiet-lead">
               {online
-                ? `已经就绪。在企微里给${bot.name}发消息，说人话派活就行，比如「去 camera 项目把水平仪 bug 修了」。`
-                : `还差连接：${!executorOnline ? '执行器未在线' : ''}${!executorOnline && !wecomOnline ? '、' : ''}${!wecomOnline ? '企微机器人未连上这个助手' : ''}。连好后就能在企微里派活。`}
+                ? `控制链路已就绪：企微 → ${bot.name} → DSH。在企微里下自然语言指令，翻译官会转成控制命令，先拨项目/会话指针，再把任务投递到目标会话。比如「去 camera 项目把水平仪 bug 修了」。`
+                : `控制链路还差连接：${!executorOnline ? 'DSH 执行器未在线' : ''}${!executorOnline && !wecomOnline ? '、' : ''}${!wecomOnline ? '企微机器人未连上这个 Bot' : ''}。连好后企微指令才能经 Bot 控制 DSH。`}
             </p>
             <div className="quiet-rows">
               <div className="quiet-row">
-                <span>执行器</span>
+                <span>DSH 执行器（被控制端）</span>
                 <span className={executorOnline ? 'quiet-ok' : 'quiet-muted'}>{executorOnline ? '在线' : '离线'}</span>
               </div>
               <div className="quiet-row">
-                <span>企微机器人</span>
+                <span>企微入口</span>
                 <span className={wecomOnline ? 'quiet-ok' : 'quiet-muted'}>
                   {botChannels.length === 0 ? '未绑定' : wecomOnline ? '在线' : '未连接'}
                 </span>
               </div>
               <div className="quiet-row">
-                <span>理解模型</span>
-                <span className={translatorReady ? 'quiet-ok' : 'quiet-muted'}>{translatorReady ? '已就绪' : '未配置，走规则匹配'}</span>
+                <span>翻译官小模型</span>
+                <span className={translatorReady ? 'quiet-ok' : 'quiet-muted'}>{translatorReady ? '已就绪' : '未配置，走规则翻译'}</span>
               </div>
             </div>
 
@@ -156,8 +156,21 @@ export function BotWorkspaceView(props: {
             )}
 
             <div className="chat-hint-input" aria-disabled="true">
-              在企微里发消息和{bot.name}对话，桌面端这里看状态与设置
+              指令入口在企微；这里是控制面，看链路状态、审批与任务记录
             </div>
+            {props.logs.length > 0 && (
+              <div className="quiet-col" style={{ gap: 10 }}>
+                <strong>最近任务记录</strong>
+                <div className="quiet-rows">
+                  {props.logs.slice(0, 5).map((l, i) => (
+                    <div className="quiet-row" key={`${l.ts}-${i}`}>
+                      <span>{l.summary}<span className="quiet-row-hint">{l.actor} · {l.category}</span></span>
+                      <span className="quiet-muted">{formatTime(l.ts)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {!online && (
               <div className="db-row">
                 <button type="button" className="db-btn db-btn-primary" onClick={() => props.onJump('overview')}>
@@ -192,7 +205,7 @@ export function BotWorkspaceView(props: {
 
         {tab === 'skills' && (
           <div className="quiet-col">
-            <p className="quiet-lead">技能说明书系统还没上线。现在能控制的是{bot.name}被授权的工具组，改动在编辑人设里。</p>
+            <p className="quiet-lead">技能说明书系统还没上线。现在能控制的是{bot.name}被授权的工具组，改动在编辑 Bot里。</p>
             <div className="quiet-rows">
               {TOOL_GROUP_LABELS.map((g) => (
                 <div className="quiet-row" key={g.key}>
@@ -208,14 +221,14 @@ export function BotWorkspaceView(props: {
               </div>
             </div>
             <div>
-              <button type="button" className="db-btn" onClick={props.onEditBot}>编辑人设调整授权</button>
+              <button type="button" className="db-btn" onClick={props.onEditBot}>编辑 Bot调整授权</button>
             </div>
           </div>
         )}
 
         {tab === 'connectors' && (
           <div className="quiet-col">
-            <p className="quiet-lead">连接器是{bot.name}对外收发和理解消息的通道。</p>
+            <p className="quiet-lead">连接器是控制链路的接口：企微是指令入口，翻译官把自然语言转成控制命令，DSH 是被控制的编程工具。</p>
             <div className="quiet-rows">
               {botChannels.length === 0 ? (
                 <div className="quiet-row"><span>企微机器人</span><span className="quiet-muted">未绑定</span></div>
@@ -281,7 +294,7 @@ export function BotWorkspaceView(props: {
         {tab === 'activity' && (
           <div className="quiet-col">
             {props.logs.length === 0 ? (
-              <p className="quiet-lead">还没有活动记录。派活、切换项目和审批结果会记在这里。</p>
+              <p className="quiet-lead">还没有活动记录。指令投递、指针切换和审批结果会记在这里。</p>
             ) : (
               <div className="quiet-rows">
                 {props.logs.slice(0, 30).map((l, i) => (

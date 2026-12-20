@@ -26,9 +26,9 @@ import './styles/app.css'
 type TabId = 'workspace' | 'overview' | 'wecom' | 'bots' | 'security'
 
 const SETTINGS_ITEMS: Array<{ id: Exclude<TabId, 'workspace'>; label: string; subtitle: string; icon: typeof LayoutDashboard }> = [
-  { id: 'overview', label: '开始使用', subtitle: '四步就绪检查，配好就能在企微里派活', icon: LayoutDashboard },
+  { id: 'overview', label: '开始使用', subtitle: '四步就绪检查，配好后在企微里下指令控制 DSH', icon: LayoutDashboard },
   { id: 'wecom', label: '企微机器人', subtitle: '扫码添加机器人，在企微里收发消息', icon: MessageSquare },
-  { id: 'bots', label: '助手人设', subtitle: '每个助手的性格、模型与权限', icon: Users },
+  { id: 'bots', label: 'Bot 设置', subtitle: '每个 Bot 的模型、权限与控制范围', icon: Users },
   { id: 'security', label: '高级设置', subtitle: '使用人名单、运行策略与日志', icon: Settings },
 ]
 
@@ -166,7 +166,7 @@ export default function App() {
       {
         id: 'act:new-bot',
         group: '操作',
-        title: '新建助手',
+        title: '新建 Bot',
         action: () => {
           setTab('bots')
           setNewBotTrigger((n) => n + 1)
@@ -186,7 +186,7 @@ export default function App() {
     for (const b of bots) {
       items.push({
         id: `bot:${b.id}`,
-        group: '我的助手',
+        group: '我的 Bot',
         title: b.name,
         subtitle: b.role,
         action: () => openBot(b.id),
@@ -214,16 +214,16 @@ export default function App() {
           <img className="brand-avatar" src={resolveAvatar(null).src} alt="DSH Bot" />
           <div>
             <div className="brand-title">DSH Bot</div>
-            <div className="brand-sub">你的个人智能助手</div>
+            <div className="brand-sub">编程工具控制层</div>
           </div>
         </div>
 
         <div className="sidebar-section-head">
-          <span>我的助手</span>
+          <span>我的 Bot</span>
           <button
             type="button"
             className="icon-btn"
-            aria-label="新建助手"
+            aria-label="新建 Bot"
             onClick={() => {
               setTab('bots')
               setNewBotTrigger((n) => n + 1)
@@ -233,10 +233,10 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="bot-list" aria-label="助手列表">
+        <nav className="bot-list" aria-label="Bot 列表">
           {bots.length === 0 && (
             <p className="db-kpi-hint" style={{ padding: '4px 10px' }}>
-              还没有助手，点右上角 + 新建一个。
+              还没有 Bot，点右上角 + 新建一个。
             </p>
           )}
           {bots.map((bot) => {
@@ -285,7 +285,7 @@ export default function App() {
           </button>
           <div className="db-kpi-hint" style={{ padding: '0 4px', display: 'flex', justifyContent: 'space-between' }}>
             <span className="db-row" style={{ gap: 4 }}>
-              <Sparkles size={11} /> 说人话，派活给执行器
+              <Sparkles size={11} /> 自然语言转控制命令
             </span>
             <span>v0.2.0</span>
           </div>
@@ -333,7 +333,7 @@ export default function App() {
               />
             ) : (
               <div className="quiet-col" style={{ maxWidth: 560, margin: '64px auto' }}>
-                <p className="quiet-lead">还没有助手。先完成连接，再新建一个助手，就能在企微里派活了。</p>
+                <p className="quiet-lead">还没有 Bot。先完成连接，再新建一个 Bot，企微指令就能经它控制 DSH。</p>
                 <div className="db-row">
                   <button type="button" className="db-btn db-btn-primary" onClick={() => setTab('overview')}>
                     开始使用
@@ -346,7 +346,7 @@ export default function App() {
                       setNewBotTrigger((n) => n + 1)
                     }}
                   >
-                    新建助手
+                    新建 Bot
                   </button>
                 </div>
               </div>
