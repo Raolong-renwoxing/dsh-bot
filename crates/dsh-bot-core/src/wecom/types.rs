@@ -92,6 +92,8 @@ pub struct WeComInboundMessage {
     pub text: String,
     pub raw_msg_type: String,
     pub quote_text: Option<String>,
+    /// Quoted message id when WeCom provides one (quote.msgid etc.).
+    pub quote_msg_id: Option<String>,
     pub attachments: Vec<InboundMediaAttachment>,
     pub response_url: Option<String>,
     pub timestamp_ms: i64,

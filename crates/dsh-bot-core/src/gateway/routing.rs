@@ -29,6 +29,7 @@ pub enum RouteIntent {
     ListWorkspaces,
     ListSessions,
     ListModels,
+    ListEfforts,
     SwitchWorkspace,
     SwitchSession,
     SwitchModel,
@@ -155,6 +156,7 @@ pub enum RouteDecision {
     ListWorkspaces,
     ListSessions,
     ListModels,
+    ListEfforts,
     SwitchWorkspace { workspace: WorkspaceRef, task: Option<String> },
     SwitchSession { session: SessionRef, task: Option<String> },
     SwitchModel { model: ModelRef },
@@ -191,6 +193,7 @@ impl RouteDecision {
             RouteDecision::ListWorkspaces => RouteIntent::ListWorkspaces,
             RouteDecision::ListSessions => RouteIntent::ListSessions,
             RouteDecision::ListModels => RouteIntent::ListModels,
+            RouteDecision::ListEfforts => RouteIntent::ListEfforts,
             RouteDecision::SwitchModel { .. } => RouteIntent::SwitchModel,
             RouteDecision::SwitchWorkspace { task, .. }
             | RouteDecision::SwitchSession { task, .. } => {
@@ -299,6 +302,11 @@ const NEW_SESSION: &[&str] = &[
     "新开一个对话",
     "新建对话",
     "new session",
+    "开会话",
+    "开始会话",
+    "开启会话",
+    "开个会话",
+    "开始干活",
 ];
 
 /// Strong switch triggers: the user is unambiguously asking to move.
@@ -791,6 +799,11 @@ pub fn parse_route(
     // Exact pointer-table queries stay high priority unless content markers
     // veto them ("列出项目里的文件" is determined work, not a list query).
     let content_task = contains_any(body, CONTENT_TASK_MARKERS) || has_path_or_file_hint(body);
+    // Effort talk in any phrasing ("模型强度", "强度有哪些", "effort")
+    // is a bridge query with options — never a task, never a card.
+    if crate::gateway::guide::is_effort_query(body) {
+        return RouteDecision::ListEfforts;
+    }
     if !content_task && contains_any(body, LIST_MODELS) {
         return RouteDecision::ListModels;
     }
@@ -874,14 +887,19 @@ fn parse_control_ops(body: &str) -> Option<RouteDecision> {
             ops.current_dir = true;
             continue;
         }
-        if (c.contains("强度") || lower.contains("effort"))
-            && ["切换", "切到", "换到", "调到", "设为", "改为", "到", "为"]
+        if c.contains("强度") || lower.contains("effort") {
+            if let Some(value) = crate::gateway::guide::parse_effort_value(c) {
+                ops.effort = Some(value);
+                continue;
+            }
+            if ["切换", "切到", "换到", "调到", "设为", "改为", "到", "为"]
                 .iter()
                 .any(|v| c.contains(v))
-        {
-            if let Some(value) = extract_switch_value(c) {
-                ops.effort = Some(normalize_effort(&value));
-                continue;
+            {
+                if let Some(value) = extract_switch_value(c) {
+                    ops.effort = Some(normalize_effort(&value));
+                    continue;
+                }
             }
         }
         if c.contains("模型")
@@ -1036,7 +1054,7 @@ pub fn looks_like_routing(text: &str, workspaces: &[WorkspaceRef]) -> bool {
         // list_workspaces/list_sessions instead of passthrough.
         "列出", "列一下", "列举", "有哪些", "所有项目", "全部项目", "工作项目",
         "所有会话", "全部会话", "项目列表", "会话列表", "模型切换", "切换模型", "强度切换", "推理强度", "effort",
-        "有哪些功能", "你能做什么", "帮助", "搜索会话", "压缩上下文", "停止当前任务",
+        "有哪些功能", "你能做什么", "帮助", "搜索会话", "压缩上下文", "停止当前任务", "模型强度", "思考强度", "强度", "开会话", "开始会话", "开启会话",
     ];
     if hints.iter().any(|h| lower.contains(h)) {
         return true;
@@ -1192,6 +1210,49 @@ mod tests {
         match parse_route("İ 新开一个会话，聊聊计划", &workspaces(), &sessions()) {
             RouteDecision::NewSession { task } => {
                 assert_eq!(task.as_deref(), Some("聊聊计划"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn effort_talk_and_queries_never_become_tasks() {
+        // Queries answer in the bridge and flow into the guide; they
+        // must never parse as a task/new-session dispatch.
+        for text in ["模型强度", "强度有哪些", "思考强度", "effort", "选一下强度"] {
+            assert_eq!(
+                parse_route(text, &workspaces(), &sessions()),
+                RouteDecision::ListEfforts,
+                "{text}"
+            );
+            assert!(looks_like_routing(text, &workspaces()), "{text}");
+        }
+        assert_eq!(
+            parse_route("当前项目是什么", &workspaces(), &sessions()),
+            RouteDecision::QueryCurrent
+        );
+        match parse_route("强度max", &workspaces(), &sessions()) {
+            RouteDecision::Control { ops, task } => {
+                assert_eq!(ops.effort.as_deref(), Some("max"));
+                assert_eq!(task, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_route("开会话", &workspaces(), &sessions()) {
+            RouteDecision::NewSession { task } => assert_eq!(task, None),
+            other => panic!("unexpected {other:?}"),
+        }
+        // One sentence with everything: compound control, no task text.
+        match parse_route(
+            "新建会话，当前目录，模型切换到那个16，强度切换到 max",
+            &workspaces(),
+            &sessions(),
+        ) {
+            RouteDecision::Control { ops, task } => {
+                assert!(ops.new_session && ops.current_dir);
+                assert_eq!(ops.model_query.as_deref(), Some("16"));
+                assert_eq!(ops.effort.as_deref(), Some("max"));
+                assert_eq!(task, None);
             }
             other => panic!("unexpected {other:?}"),
         }

@@ -18,6 +18,8 @@ pub struct ActiveStream {
     pub stream_id: String,
     pub frame: ReplyFrameRef,
     pub accumulated: String,
+    /// Source label prefixed to every bubble of this turn.
+    pub source_label: String,
     pub last_push_at: Option<Instant>,
     pub closed: bool,
 }
@@ -65,6 +67,7 @@ impl StreamDispatcher {
         channel: &Arc<WeComChannel>,
         chat_id: &str,
         frame: ReplyFrameRef,
+        source_label: String,
     ) {
         let stream_id = format!(
             "s-{}-{}",
@@ -78,6 +81,7 @@ impl StreamDispatcher {
             stream_id: stream_id.clone(),
             frame: frame.clone(),
             accumulated: String::new(),
+            source_label,
             last_push_at: Some(Instant::now()),
             closed: false,
         };
@@ -162,7 +166,7 @@ impl StreamDispatcher {
                         active.channel_id.clone(),
                         active.frame.clone(),
                         active.stream_id.clone(),
-                        active.accumulated.clone(),
+                        format!("{}\n\n{}", active.source_label, active.accumulated),
                     ))
                 } else {
                     None
@@ -267,7 +271,7 @@ impl StreamDispatcher {
 
             if let Some(a) = active {
                 if !a.closed {
-                    let composed = if !body.trim().is_empty() {
+                    let composed = format!("{}\n\n{}", a.source_label, if !body.trim().is_empty() {
                         if footer.is_empty() {
                             body.clone()
                         } else {
@@ -277,7 +281,7 @@ impl StreamDispatcher {
                         footer
                     } else {
                         EMPTY_REPLY_TEXT.to_string()
-                    };
+                    });
                     if let Some(ch) = get_channel(&a.channel_id) {
                         if let Err(err) = ch.end_stream(&a.frame, &a.stream_id, &a.chat_id, &composed).await {
                             tracing::warn!("[stream] end_stream failed: {err}");

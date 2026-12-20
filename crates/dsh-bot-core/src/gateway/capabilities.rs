@@ -74,7 +74,7 @@ pub const CAPABILITIES: &[Capability] = &[
     cap("项目与会话", "等待会话完成", "（内部）", CapabilityHandler::DshApi, false, false, "session/wait 仅内部协作同步用"),
     // ---- 模型与权限 ----
     cap("模型与权限", "切换模型", "模型切换到 deepseek-chat", CapabilityHandler::DshApi, true, true, "session/selectModel，歧义列编号不猜"),
-    cap("模型与权限", "切换推理强度", "强度切换到 max", CapabilityHandler::DshApi, true, true, "reasoningEffort，须带模型一起设"),
+    cap("模型与权限", "切换推理强度", "模型强度 / 强度切换到 max", CapabilityHandler::DshApi, true, true, "reasoningEffort，须带模型一起设"),
     cap("模型与权限", "复合控制", "新建会话，当前目录，模型切到 X，强度 max", CapabilityHandler::DshApi, true, true, "逐项确认，设置不进 prompt"),
     cap("模型与权限", "权限预设", "切到只读权限", CapabilityHandler::DshApi, true, false, "permissionPresets/set 接口在，桥层自然语言未接通；DSH 内可经 MCP 工具，提权走审批卡"),
     cap("模型与权限", "工具审批", "（DSH 请求时企微弹卡）批准 / 拒绝", CapabilityHandler::Bridge, true, true, "approval/request 拦截转发企微"),

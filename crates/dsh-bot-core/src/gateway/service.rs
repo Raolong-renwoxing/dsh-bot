@@ -28,17 +28,24 @@ use crate::fs_util::{resolve_data_dir, resolve_dsh_home, InstanceLock};
 use crate::gateway::approval::{ApprovalBroker, ApprovalDecision, ApprovalRequest, PendingApprovalView};
 use crate::gateway::audit::{build_timeline_summary, AuditEntry, AuditLog};
 use crate::gateway::escape::{parse_escape_command, EscapeCommand};
+use crate::gateway::guide::{
+    parse_guide_reply, EffortChoice, GuideOption, GuideReply, GuideState, GuideStep, ModelChoice,
+    SessionMode, EFFORT_LEVELS,
+};
 use crate::gateway::merge::{ChatMessageMerger, MergedSubmission};
 use crate::gateway::questions::{QuestionBroker, QuestionOption, QuestionOutcome, QuestionPromptItem};
 use crate::gateway::routing::{
     is_obvious_task_for_model_skip, looks_like_routing, parse_confirmation_reply,
-    parse_dispatch_confirmation, parse_route, parse_strict_confirmation, rank_workspaces,
+    parse_dispatch_confirmation, parse_route, parse_strict_confirmation,
     ControlOps, ModelRef, RouteDecision, SessionRef, WorkspaceRef,
+};
+use crate::gateway::source::{
+    MessageSource, QuoteResolution, SentMessage, SentRegistry, CONTROL_LABEL,
 };
 use crate::gateway::stream::{PendingDelegationReport, StreamDispatcher};
 use crate::gateway::translator::{PendingCandidateRef, TranslatorClient, TranslatorTestResult};
 use crate::gateway::workspace_guard::{
-    evaluate_workspace_switch, resolve_effective_cwd, same_directory, WorkspaceCandidate,
+    resolve_effective_cwd, same_directory, WorkspaceCandidate,
 };
 use crate::memory::{MemoryAddress, MemoryScope, MemoryStore};
 use crate::schedule::bridge::format_schedule_push_markdown;
@@ -162,6 +169,7 @@ impl TranslatorConfigView {
 /// is stored here so a switch+task sentence is delivered exactly once,
 /// after the user picks — never dropped, never duplicated.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // legacy pending variants kept for in-flight confirmations
 enum PendingRouteCandidate {
     Workspace(WorkspaceRef),
     Session(SessionRef),
@@ -171,6 +179,8 @@ enum PendingRouteCandidate {
     /// Deliver an approved task directly to the currently bound session.
     SendTask,
     Control { ops: ControlOps, model: Option<(String, String, String)> },
+    /// Final guided-open-session plan, all four elements collected.
+    Guide(GuideState),
     ModelChoice { ops: ControlOps, provider: String, model: String, name: String },
 }
 
@@ -230,10 +240,16 @@ fn build_route_confirm_card(
     if command.is_empty() {
         command = strip_md_inline(heading);
     }
-    let fields = vec![TemplateCardField {
-        key: "意图".to_string(),
-        value: intent.clone(),
-    }];
+    let fields = vec![
+        TemplateCardField {
+            key: "来源".to_string(),
+            value: "bot 控制层".to_string(),
+        },
+        TemplateCardField {
+            key: "意图".to_string(),
+            value: intent.clone(),
+        },
+    ];
     SimpleTemplateCardSpec {
         title: if guard_override {
             "确认高风险操作".to_string()
@@ -363,6 +379,8 @@ pub struct GatewayService {
     pending_approval_events: Mutex<HashMap<String, String>>, // dsh event_id -> approval_id
     pending_question_events: Mutex<HashMap<String, String>>, // dsh event_id -> call_id
     pending_route_confirmations: Mutex<HashMap<String, PendingRouteConfirmation>>,
+    pending_guides: Mutex<HashMap<String, GuideState>>,
+    sent_messages: Mutex<SentRegistry>,
     dsh_state: Mutex<(DshConnectionState, Option<String>, String)>,
     mcp_runtime: Mutex<(bool, u16, bool)>, // (running, bound_port, registered_in_dsh)
     lock: Mutex<Option<InstanceLock>>,
@@ -486,6 +504,8 @@ impl GatewayService {
                 pending_approval_events: Mutex::new(HashMap::new()),
                 pending_question_events: Mutex::new(HashMap::new()),
                 pending_route_confirmations: Mutex::new(HashMap::new()),
+                pending_guides: Mutex::new(HashMap::new()),
+                sent_messages: Mutex::new(SentRegistry::new(200)),
                 dsh_state: Mutex::new((DshConnectionState::Disconnected, None, "未连接".into())),
                 mcp_runtime: Mutex::new((false, init_port, false)),
                 lock: Mutex::new(None),
@@ -1751,6 +1771,12 @@ impl GatewayService {
                     label: name.clone(),
                     detail: Some(format!("{provider}/{model}")),
                 },
+                PendingRouteCandidate::Guide(_) => PendingCandidateRef {
+                    index: i + 1,
+                    kind: "guide".to_string(),
+                    label: "开启会话".to_string(),
+                    detail: None,
+                },
                 PendingRouteCandidate::SendTask => PendingCandidateRef {
                     index: i + 1,
                     kind: "send_task".to_string(),
@@ -1794,6 +1820,893 @@ impl GatewayService {
         }
     }
 
+    // ---- Source labeling + quoted-message routing ----
+
+    fn record_sent(&self, chat_key: &str, text: &str, source: MessageSource) {
+        self.sent_messages.lock().unwrap().record(SentMessage {
+            chat_key: chat_key.to_string(),
+            msg_id: None,
+            text: text.to_string(),
+            source,
+        });
+    }
+
+    /// Control-layer reply: labeled, and recorded for quote matching.
+    async fn reply_control(
+        &self,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        text: &str,
+    ) {
+        let labeled = if text.starts_with(CONTROL_LABEL) {
+            text.to_string()
+        } else {
+            format!("{CONTROL_LABEL}\n{text}")
+        };
+        self.record_sent(chat_key, &labeled, MessageSource::Control);
+        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &labeled).await;
+    }
+
+    fn dsh_source_for_session(&self, chat_key: &str, session_id: &str) -> MessageSource {
+        let binding = self.bots.lock().unwrap().get_binding(chat_key);
+        let sel = binding.as_ref().and_then(|b| b.override_model.clone());
+        MessageSource::Dsh {
+            workspace_path: binding.as_ref().and_then(|b| b.workspace_path.clone()),
+            session_id: session_id.to_string(),
+            session_title: None,
+            model: sel.as_ref().map(|m| format!("{}/{}", m.provider, m.model)),
+            effort: sel.and_then(|m| m.reasoning_effort),
+        }
+    }
+
+    /// Resolve a quoted message to its source conversation. Registry
+    /// first (control replies + recorded DSH replies), then the
+    /// timeline audit for DSH bodies sent before this version.
+    fn resolve_quote(
+        &self,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+    ) -> QuoteResolution {
+        let resolution = self.sent_messages.lock().unwrap().resolve(
+            chat_key,
+            msg.quote_msg_id.as_deref(),
+            msg.quote_text.as_deref(),
+        );
+        if resolution != QuoteResolution::NotFound {
+            return resolution;
+        }
+        let Some(quote) = msg.quote_text.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return QuoteResolution::NotFound;
+        };
+        let needle = crate::gateway::source::normalize_quote(quote);
+        if needle.chars().count() < 4 {
+            return QuoteResolution::NotFound;
+        }
+        let mut sources: Vec<MessageSource> = Vec::new();
+        for entry in self.audit.list_recent(300, Some("timeline-dsh")) {
+            let hay = crate::gateway::source::normalize_quote(&entry.summary);
+            if hay.contains(&needle) || (needle.contains(&hay) && hay.chars().count() >= 4) {
+                if let Some(sid) = entry
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d["sessionId"].as_str())
+                {
+                    let source = self.dsh_source_for_session(chat_key, sid);
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                }
+            }
+        }
+        match sources.len() {
+            0 => QuoteResolution::NotFound,
+            1 => QuoteResolution::Found(sources.remove(0)),
+            _ => QuoteResolution::Ambiguous(sources),
+        }
+    }
+
+    /// Handle a quoted reply. Returns Some(handled) when the quote
+    /// decides routing; None to continue normal processing.
+    async fn handle_quote(
+        &self,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+    ) -> Option<bool> {
+        if msg.quote_text.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
+            && msg.quote_msg_id.is_none()
+        {
+            return None;
+        }
+        let (workspaces, sessions, _models) = self.route_candidates().await;
+        match self.resolve_quote(msg, chat_key) {
+            QuoteResolution::Found(MessageSource::Control) => {
+                // Continue the control-layer flow as-is.
+                None
+            }
+            QuoteResolution::Found(source @ MessageSource::Dsh { .. }) => {
+                let target = source.session_id().unwrap_or_default().to_string();
+                let current = self
+                    .bots
+                    .lock()
+                    .unwrap()
+                    .get_binding(chat_key)
+                    .and_then(|b| b.session_id)
+                    .unwrap_or_default();
+                let decision = parse_route(&msg.text, &workspaces, &sessions);
+                if !matches!(decision, RouteDecision::Passthrough) {
+                    return None;
+                }
+                if current == target {
+                    // Same session follow-up: no repeated confirmation.
+                    self.deliver_routed_task(&msg.text, msg).await;
+                    Some(true)
+                } else {
+                    // Cross-session quote: confirm takeover via guide.
+                    let session = sessions.iter().find(|s| s.id == target).cloned();
+                    let mut state = GuideState::default();
+                    self.prefill_guide_from_binding(
+                        &mut state,
+                        chat_key,
+                        ch,
+                        &workspaces,
+                        &sessions,
+                    );
+                    if let MessageSource::Dsh { workspace_path, .. } = &source {
+                        if let Some(path) = workspace_path {
+                            state.workspace = workspaces
+                                .iter()
+                                .find(|w| same_directory(&w.path, path))
+                                .cloned()
+                                .or_else(|| {
+                                    let name = path
+                                        .rsplit(['/', '\\'])
+                                        .find(|s| !s.is_empty())
+                                        .unwrap_or(path)
+                                        .to_string();
+                                    Some(WorkspaceRef::new(None, name, path.clone()))
+                                });
+                        }
+                    }
+                    state.session_mode = Some(SessionMode::History);
+                    state.session = session.or_else(|| {
+                        Some(SessionRef {
+                            id: target.clone(),
+                            title: String::new(),
+                            cwd: state.workspace.as_ref().map(|w| w.path.clone()),
+                        })
+                    });
+                    if state.model == ModelChoice::Unknown {
+                        state.model = ModelChoice::Default { known: None };
+                        state.effort = EffortChoice::Default;
+                    } else if state.effort == EffortChoice::Unknown {
+                        state.effort = EffortChoice::Default;
+                    }
+                    state.task = Some(msg.text.clone());
+                    self.start_guide(
+                        state,
+                        msg,
+                        chat_key,
+                        ch,
+                        &workspaces,
+                        &sessions,
+                        Some(&format!(
+                            "你引用的是 {} 的回复。切过去接管那个会话再继续，需要你确认：",
+                            source.label()
+                        )),
+                    )
+                    .await;
+                    Some(true)
+                }
+            }
+            QuoteResolution::Ambiguous(sources) => {
+                let labels: Vec<String> = sources.iter().map(|s| s.label()).collect();
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    &format!(
+                        "你引用的那条我匹配到多个来源，不确定是哪条：{}。你直接说要去哪个项目/会话，或者重新发任务，我按当前会话处理。",
+                        labels.join("、")
+                    ),
+                )
+                .await;
+                Some(true)
+            }
+            QuoteResolution::NotFound => {
+                // Say so plainly, then process normally.
+                self.audit
+                    .record(
+                        "info",
+                        "routing",
+                        &msg.user_id,
+                        "引用消息未匹配到来源，按普通消息处理".to_string(),
+                        None,
+                    )
+                    .await;
+                None
+            }
+        }
+    }
+
+    // ---- Guided open-session flow ----
+
+    fn prefill_guide_from_binding(
+        &self,
+        state: &mut GuideState,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        workspaces: &[WorkspaceRef],
+        sessions: &[SessionRef],
+    ) {
+        let binding = self.bots.lock().unwrap().get_binding(chat_key);
+        let ch_cfg = ch.current_config();
+        let bot = self.resolve_bot_for_channel(binding.as_ref(), &ch_cfg);
+        if state.workspace.is_none() {
+            if let Some(path) = binding.as_ref().and_then(|b| b.workspace_path.clone()) {
+                state.workspace = workspaces
+                    .iter()
+                    .find(|w| same_directory(&w.path, &path))
+                    .cloned()
+                    .or_else(|| {
+                        let name = path
+                            .rsplit(['/', '\\'])
+                            .find(|s| !s.is_empty())
+                            .unwrap_or(&path)
+                            .to_string();
+                        Some(WorkspaceRef::new(
+                            binding.as_ref().and_then(|b| b.workspace_id.clone()),
+                            name,
+                            path,
+                        ))
+                    });
+            }
+        }
+        if state.session.is_none() {
+            if let Some(sid) = binding
+                .as_ref()
+                .and_then(|b| b.session_id.clone())
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Some(s) = sessions.iter().find(|s| s.id == sid) {
+                    state.session = Some(s.clone());
+                    if state.session_mode.is_none() {
+                        state.session_mode = Some(SessionMode::History);
+                    }
+                }
+            }
+        }
+        if state.model == ModelChoice::Unknown {
+            if let Some(sel) = binding
+                .as_ref()
+                .and_then(|b| b.override_model.clone())
+                .or_else(|| bot.default_model.clone())
+            {
+                state.model = ModelChoice::Default {
+                    known: Some(ModelRef::new(sel.provider, sel.model.clone(), sel.model)),
+                };
+            }
+        }
+    }
+
+    async fn start_guide(
+        &self,
+        mut state: GuideState,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        workspaces: &[WorkspaceRef],
+        sessions: &[SessionRef],
+        heading: Option<&str>,
+    ) {
+        state.step = state.next_missing().unwrap_or(GuideStep::Confirm);
+        self.render_guide(state, msg, chat_key, ch, workspaces, sessions, heading)
+            .await;
+    }
+
+    async fn render_guide(
+        &self,
+        state: GuideState,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        workspaces: &[WorkspaceRef],
+        sessions: &[SessionRef],
+        heading: Option<&str>,
+    ) {
+        self.render_guide_preset(state, None, msg, chat_key, ch, workspaces, sessions, heading)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn render_guide_with_options(
+        &self,
+        state: GuideState,
+        options: Vec<GuideOption>,
+        heading: &str,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        workspaces: &[WorkspaceRef],
+        sessions: &[SessionRef],
+    ) {
+        self.render_guide_preset(
+            state,
+            Some(options),
+            msg,
+            chat_key,
+            ch,
+            workspaces,
+            sessions,
+            Some(heading),
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn render_guide_preset(
+        &self,
+        mut state: GuideState,
+        preset: Option<Vec<GuideOption>>,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        workspaces: &[WorkspaceRef],
+        sessions: &[SessionRef],
+        heading: Option<&str>,
+    ) {
+        state.step = state.next_missing().unwrap_or(GuideStep::Confirm);
+        if state.step == GuideStep::Confirm {
+            self.pending_guides.lock().unwrap().remove(chat_key);
+            let heading = format!(
+                "信息收集齐了，确认一下再开启会话：\n{}\n是否开启会话？批准前 DSH 那边不会收到任何操作；回复「上一步」可改选。",
+                state.summary_lines().join("\n")
+            );
+            let task = state.task.clone();
+            self.store_pending_confirmation(
+                msg,
+                chat_key,
+                ch,
+                vec![PendingRouteCandidate::Guide(state)],
+                task,
+                false,
+                &heading,
+            )
+            .await;
+            return;
+        }
+        let (question, options): (String, Vec<GuideOption>) = if let Some(preset) = preset {
+            (String::new(), preset)
+        } else {
+            match state.step {
+            GuideStep::Project => {
+                if workspaces.is_empty() {
+                    self.pending_guides.lock().unwrap().remove(chat_key);
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            "还没有可用的项目。先在执行器里打开一个项目，或在桌面端高级设置里添加允许的目录，再说「开会话」。",
+                        )
+                        .await;
+                    return;
+                }
+                (
+                    "先定一下：在哪个项目（工作目录）干活？回复编号选：".to_string(),
+                    workspaces
+                        .iter()
+                        .take(20)
+                        .cloned()
+                        .map(GuideOption::Workspace)
+                        .collect(),
+                )
+            }
+            GuideStep::SessionMode => {
+                let name = state
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.name.clone())
+                    .unwrap_or_default();
+                (
+                    format!("项目定了：**{name}**。接着选会话方式，回复编号："),
+                    vec![GuideOption::History, GuideOption::New],
+                )
+            }
+            GuideStep::SessionPick => {
+                let cwd = state.workspace.as_ref().map(|w| w.path.clone());
+                let in_project: Vec<SessionRef> = sessions
+                    .iter()
+                    .filter(|s| match (&cwd, &s.cwd) {
+                        (Some(c), Some(sc)) => same_directory(sc, c),
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect();
+                let listed = if in_project.is_empty() {
+                    sessions.to_vec()
+                } else {
+                    in_project
+                };
+                if listed.is_empty() {
+                    (
+                        "这个项目还没有历史会话。回复 1 新建一个：".to_string(),
+                        vec![GuideOption::New],
+                    )
+                } else {
+                    (
+                        "选一个历史会话接管，回复编号：".to_string(),
+                        listed
+                            .into_iter()
+                            .take(15)
+                            .map(GuideOption::Session)
+                            .collect(),
+                    )
+                }
+            }
+            GuideStep::Model => {
+                let models: Vec<ModelRef> = if self.dsh.is_connected() {
+                    self.dsh
+                        .models_catalog()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|m| ModelRef::new(m.provider, m.model, m.name))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut opts = vec![GuideOption::DefaultModel];
+                opts.extend(models.into_iter().take(19).map(GuideOption::Model));
+                (
+                    "模型用默认还是自己选？回复编号（回复「默认」也行）：".to_string(),
+                    opts,
+                )
+            }
+            GuideStep::Effort => {
+                let mut opts: Vec<GuideOption> = EFFORT_LEVELS
+                    .iter()
+                    .map(|(v, _)| GuideOption::Effort(v.to_string()))
+                    .collect();
+                opts.push(GuideOption::DefaultEffort);
+                (
+                    "最后选模型强度（思考强度），回复编号，也可以直接说 low / medium / high / max："
+                        .to_string(),
+                    opts,
+                )
+            }
+            GuideStep::Confirm => unreachable!(),
+            }
+        };
+        state.options = options;
+        state.touch();
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(h) = heading {
+            lines.push(h.to_string());
+        }
+        let collected = state.summary_lines();
+        if !collected.is_empty() {
+            lines.push(format!("已定：\n{}", collected.join("\n")));
+        }
+        lines.push(question);
+        for (i, option) in state.options.iter().enumerate() {
+            lines.push(format!("{}. {}", i + 1, option.label()));
+        }
+        lines.push(
+            "回复编号选；「默认/跳过」用默认；「上一步」改选；「取消」放弃。10 分钟内有效。"
+                .to_string(),
+        );
+        self.pending_guides
+            .lock()
+            .unwrap()
+            .insert(chat_key.to_string(), state);
+        self.reply_control(msg, chat_key, ch, &lines.join("\n")).await;
+    }
+
+    /// Returns true when the guide consumed the reply. Numbered replies
+    /// have priority over ordinary routing while a guide is active.
+    async fn handle_guide_reply(
+        &self,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+    ) -> bool {
+        let state = {
+            let mut map = self.pending_guides.lock().unwrap();
+            match map.get(chat_key) {
+                Some(g) if g.expires_at > std::time::Instant::now() => Some(g.clone()),
+                Some(_) => {
+                    map.remove(chat_key);
+                    None
+                }
+                None => None,
+            }
+        };
+        let Some(mut state) = state else {
+            return false;
+        };
+        let text = msg.text.trim();
+        let (workspaces, sessions, _models) = self.route_candidates().await;
+        match parse_guide_reply(text, state.options.len()) {
+            GuideReply::Cancel => {
+                self.pending_guides.lock().unwrap().remove(chat_key);
+                let _ = ch
+                    .reply_markdown(
+                        &msg.frame,
+                        &msg.chat_id,
+                        "好的，已取消开会话，DSH 那边什么都没收到。",
+                    )
+                    .await;
+                true
+            }
+            GuideReply::Back => {
+                if state.back() {
+                    self.render_guide(state, msg, chat_key, ch, &workspaces, &sessions, None)
+                        .await;
+                } else {
+                    let _ = ch
+                        .reply_markdown(&msg.frame, &msg.chat_id, "已经是第一步了，回复编号选，或「取消」放弃。")
+                        .await;
+                }
+                true
+            }
+            GuideReply::Select(index) => {
+                if state.apply(index) {
+                    self.render_guide(state, msg, chat_key, ch, &workspaces, &sessions, None)
+                        .await;
+                }
+                true
+            }
+            GuideReply::Default => {
+                let index = state.options.iter().position(|o| {
+                    matches!(o, GuideOption::DefaultModel | GuideOption::DefaultEffort)
+                });
+                let index = index.or(match state.step {
+                    // Skip = current/first project, new session, most recent.
+                    GuideStep::Project | GuideStep::SessionPick => Some(0),
+                    GuideStep::SessionMode => state
+                        .options
+                        .iter()
+                        .position(|o| matches!(o, GuideOption::New)),
+                    _ => None,
+                });
+                match index {
+                    Some(i) if state.apply(i) => {
+                        self.render_guide(state, msg, chat_key, ch, &workspaces, &sessions, None)
+                            .await;
+                    }
+                    _ => {
+                        self.render_guide(
+                            state,
+                            msg,
+                            chat_key,
+                            ch,
+                            &workspaces,
+                            &sessions,
+                            Some("这一步没有默认项，回复编号选一个："),
+                        )
+                        .await;
+                    }
+                }
+                true
+            }
+            GuideReply::Effort(value) => {
+                if state.step == GuideStep::Effort {
+                    if let Some(i) = state
+                        .options
+                        .iter()
+                        .position(|o| matches!(o, GuideOption::Effort(e) if e == &value))
+                    {
+                        state.apply(i);
+                    }
+                } else {
+                    state.effort = EffortChoice::Chosen(value);
+                    state.step = state.next_missing().unwrap_or(GuideStep::Confirm);
+                }
+                self.render_guide(state, msg, chat_key, ch, &workspaces, &sessions, None)
+                    .await;
+                true
+            }
+            GuideReply::Unknown => {
+                // A fresh query/list abandons the guide and is answered
+                // normally; an ordinary task is held as the guide's task.
+                let decision = parse_route(text, &workspaces, &sessions);
+                if decision.is_bridge_handled() {
+                    self.pending_guides.lock().unwrap().remove(chat_key);
+                    return false;
+                }
+                if state.task.is_none() && text.chars().count() > 2 {
+                    state.task = Some(text.to_string());
+                    self.render_guide(
+                        state,
+                        msg,
+                        chat_key,
+                        ch,
+                        &workspaces,
+                        &sessions,
+                        Some("任务记下了，先把下面选完："),
+                    )
+                    .await;
+                } else {
+                    self.render_guide(
+                        state,
+                        msg,
+                        chat_key,
+                        ch,
+                        &workspaces,
+                        &sessions,
+                        Some("没看懂，回复编号选就行："),
+                    )
+                    .await;
+                }
+                true
+            }
+        }
+    }
+
+    /// Compound control ("新建会话，当前目录，模型切到 X，强度 max")
+    /// enters the guide prefilled with whatever was said; only the
+    /// missing elements are asked. Ambiguous model references list
+    /// candidates, never guessed.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_control_guide(
+        &self,
+        ops: ControlOps,
+        task: Option<String>,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        workspaces: &[WorkspaceRef],
+        sessions: &[SessionRef],
+    ) {
+        let mut state = GuideState::default();
+        self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+        if ops.new_session {
+            state.session_mode = Some(SessionMode::New);
+            state.session = None;
+        }
+        if !ops.current_dir && state.workspace.is_some() && ops.new_session {
+            // "新建会话" without a directory still asks which project,
+            // unless the user said current dir.
+            state.workspace = None;
+        }
+        if let Some(effort) = &ops.effort {
+            if matches!(effort.as_str(), "low" | "medium" | "high" | "max" | "minimal" | "xhigh") {
+                state.effort = EffortChoice::Chosen(effort.clone());
+            } else {
+                let _ = ch
+                    .reply_markdown(
+                        &msg.frame,
+                        &msg.chat_id,
+                        &format!("强度「{effort}」不是我认识的档位。回复「模型强度」我列出来让你选，没有发进会话。"),
+                    )
+                    .await;
+                return;
+            }
+        }
+        state.task = task;
+        if let Some(query) = ops.model_query.as_deref() {
+            let catalog = if self.dsh.is_connected() {
+                self.dsh.models_catalog().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if catalog.is_empty() {
+                let _ = ch
+                    .reply_markdown(
+                        &msg.frame,
+                        &msg.chat_id,
+                        "拿不到 DSH 的模型列表，模型这一项现在选不了，我不会把设置指令当任务发进会话。执行器连通后再发一次。",
+                    )
+                    .await;
+                return;
+            }
+            let q = query.trim().to_lowercase();
+            let numeric_only = !q.is_empty() && q.chars().all(|c| c.is_ascii_digit());
+            let exact: Vec<&DshModelInfo> = catalog
+                .iter()
+                .filter(|m| {
+                    m.model.to_lowercase() == q
+                        || m.name.to_lowercase() == q
+                        || format!("{}/{}", m.provider, m.model).to_lowercase() == q
+                })
+                .collect();
+            let contains: Vec<&DshModelInfo> = catalog
+                .iter()
+                .filter(|m| m.model.to_lowercase().contains(&q) || m.name.to_lowercase().contains(&q))
+                .collect();
+            if !numeric_only && exact.len() == 1 {
+                let m = exact[0];
+                state.model = ModelChoice::Chosen(ModelRef::new(
+                    m.provider.clone(),
+                    m.model.clone(),
+                    m.name.clone(),
+                ));
+            } else if !numeric_only && exact.is_empty() && contains.len() == 1 {
+                let m = contains[0];
+                state.model = ModelChoice::Chosen(ModelRef::new(
+                    m.provider.clone(),
+                    m.model.clone(),
+                    m.name.clone(),
+                ));
+            } else {
+                let pool: Vec<&DshModelInfo> = if contains.is_empty() {
+                    catalog.iter().collect()
+                } else {
+                    contains
+                };
+                state.model = ModelChoice::Unknown;
+                state.step = GuideStep::Model;
+                let options: Vec<GuideOption> = pool
+                    .into_iter()
+                    .take(20)
+                    .map(|m| {
+                        GuideOption::Model(ModelRef::new(
+                            m.provider.clone(),
+                            m.model.clone(),
+                            m.name.clone(),
+                        ))
+                    })
+                    .collect();
+                self.render_guide_with_options(
+                    state,
+                    options,
+                    &format!("「{query}」指的是哪个模型？我不猜，回复编号选一个："),
+                    msg,
+                    chat_key,
+                    ch,
+                    workspaces,
+                    sessions,
+                )
+                .await;
+                return;
+            }
+        }
+        self.start_guide(state, msg, chat_key, ch, workspaces, sessions, None)
+            .await;
+    }
+
+    async fn execute_guide(
+        &self,
+        state: GuideState,
+        msg: &WeComInboundMessage,
+        chat_key: &str,
+        ch: &Arc<WeComChannel>,
+        workspaces: &[WorkspaceRef],
+        _sessions: &[SessionRef],
+    ) {
+        if !self.dsh.is_connected() {
+            let _ = ch
+                .reply_markdown(
+                    &msg.frame,
+                    &msg.chat_id,
+                    "执行器还没连接，会话没有开启。先在桌面端「连接执行器」里连上，再说「开会话」。",
+                )
+                .await;
+            return;
+        }
+        let Some(workspace) = state.workspace.clone() else {
+            return;
+        };
+        let ch_cfg = ch.current_config();
+        let existing = self.bots.lock().unwrap().get_binding(chat_key);
+        let bot = self.resolve_bot_for_channel(existing.as_ref(), &ch_cfg);
+        let mut binding = self.get_or_create_binding(msg, chat_key, &bot);
+        let session_id = match (state.session_mode, &state.session) {
+            (Some(SessionMode::History), Some(s)) => s.id.clone(),
+            _ => match self
+                .create_session_in(&workspace.path, binding.clone(), &bot)
+                .await
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            &format!("新建会话失败：{err}。任务没有发出去。"),
+                        )
+                        .await;
+                    return;
+                }
+            },
+        };
+        binding = self
+            .bots
+            .lock()
+            .unwrap()
+            .get_binding(chat_key)
+            .unwrap_or(binding);
+        binding.bot_id = bot.id.clone();
+        binding.session_id = Some(session_id.clone());
+        binding.workspace_id = workspace.id.clone().or_else(|| {
+            workspaces
+                .iter()
+                .find(|w| same_directory(&w.path, &workspace.path))
+                .and_then(|w| w.id.clone())
+        });
+        binding.workspace_path = Some(workspace.path.clone());
+        binding.override_cwd = Some(workspace.path.clone());
+        binding.harness_id = "dsh".to_string();
+        binding.last_route_at = Some(Utc::now().to_rfc3339());
+
+        // Apply model/effort only when the user chose something; pure
+        // defaults leave DSH settings untouched.
+        let chosen_model = match &state.model {
+            ModelChoice::Chosen(m) => Some(m.clone()),
+            ModelChoice::Default { known } => known.clone(),
+            ModelChoice::Unknown => None,
+        };
+        let chosen_effort = match &state.effort {
+            EffortChoice::Chosen(e) => Some(e.clone()),
+            _ => None,
+        };
+        let need_apply = matches!(state.model, ModelChoice::Chosen(_)) || chosen_effort.is_some();
+        if need_apply {
+            if let Some(m) = &chosen_model {
+                if let Err(err) = self
+                    .dsh
+                    .session_select_model(&session_id, &m.provider, &m.model, chosen_effort.as_deref())
+                    .await
+                {
+                    let _ = self.bots.lock().unwrap().upsert_binding(binding);
+                    let _ = ch
+                        .reply_markdown(
+                            &msg.frame,
+                            &msg.chat_id,
+                            &format!("会话已开启，但模型/强度设置失败：{err}。任务没有发出去。"),
+                        )
+                        .await;
+                    return;
+                }
+                binding.override_model = Some(BotModelSelection {
+                    provider: m.provider.clone(),
+                    model: m.model.clone(),
+                    reasoning_effort: chosen_effort.clone(),
+                });
+            }
+        }
+        let _ = self.bots.lock().unwrap().upsert_binding(binding);
+        self.set_session_meta(
+            &session_id,
+            SessionRuntimeMeta {
+                chat_key: Some(chat_key.to_string()),
+                channel_id: Some(msg.channel_id.clone()),
+                chat_id: Some(msg.chat_id.clone()),
+                chat_type: Some(msg.chat_type.clone()),
+                bot_id: bot.id.clone(),
+                hop_count: 0,
+            },
+        );
+        self.audit
+            .record(
+                "info",
+                "routing",
+                &msg.user_id,
+                format!("引导开会话：{}", state.summary_lines().join("；")),
+                Some(json!({ "botId": bot.id, "sessionId": session_id })),
+            )
+            .await;
+        let _ = ch
+            .reply_markdown(
+                &msg.frame,
+                &msg.chat_id,
+                &format!(
+                    "会话已开启：\n{}\n{}",
+                    state.summary_lines().join("\n"),
+                    if state.task.is_some() {
+                        "任务已发过去。"
+                    } else {
+                        "直接发任务就行。"
+                    }
+                ),
+            )
+            .await;
+        if let Some(task) = state.task.clone() {
+            self.deliver_routed_task(&task, msg).await;
+        }
+    }
+
     async fn execute_pending_candidate(
         &self,
         pending: &PendingRouteConfirmation,
@@ -1811,6 +2724,10 @@ impl GatewayService {
             }
             PendingRouteCandidate::ModelChoice { ops, provider, model, name } => {
                 self.execute_control_ops(ops.clone(), Some((provider.clone(), model.clone(), name.clone())), pending.task.clone(), msg, chat_key, ch, false).await;
+                return;
+            }
+            PendingRouteCandidate::Guide(state) => {
+                self.execute_guide(state.clone(), msg, chat_key, ch, workspaces, sessions).await;
                 return;
             }
             _ => {}
@@ -1838,6 +2755,7 @@ impl GatewayService {
             },
             PendingRouteCandidate::SendTask
             | PendingRouteCandidate::Control { .. }
+            | PendingRouteCandidate::Guide(_)
             | PendingRouteCandidate::ModelChoice { .. } => unreachable!(),
         };
         self.execute_route_decision(
@@ -1886,6 +2804,16 @@ impl GatewayService {
             return false;
         }
 
+        // Quoted replies continue their source conversation.
+        if let Some(handled) = self.handle_quote(msg, chat_key, ch).await {
+            return handled;
+        }
+        // Guided open-session replies (numbers/default/back/cancel)
+        // have priority over ordinary routing and the translator.
+        if self.handle_guide_reply(msg, chat_key, ch).await {
+            return true;
+        }
+
         let client = self.translator_client().await;
         let model_ready = client.is_ready();
 
@@ -1903,6 +2831,20 @@ impl GatewayService {
         };
         if let Some(pending) = pending {
             let text = msg.text.trim();
+            if matches!(text, "上一步" | "返回" | "改选" | "重选")
+                && matches!(pending.candidates.first(), Some(PendingRouteCandidate::Guide(_)))
+            {
+                self.pending_route_confirmations.lock().unwrap().remove(chat_key);
+                if let Some(PendingRouteCandidate::Guide(mut state)) =
+                    pending.candidates.first().cloned()
+                {
+                    state.back();
+                    let (workspaces, sessions, _models) = self.route_candidates().await;
+                    self.render_guide(state, msg, chat_key, ch, &workspaces, &sessions, None)
+                        .await;
+                }
+                return true;
+            }
             if matches!(text, "取消" | "算了" | "不用了" | "cancel") {
                 self.pending_route_confirmations.lock().unwrap().remove(chat_key);
                 let _ = ch
@@ -2018,20 +2960,22 @@ impl GatewayService {
             let rule_decision = parse_route(&msg.text, &workspaces, &sessions);
 
             // Fast path: short unambiguous pointer-table queries skip the API call.
+            // Queries/lists are bridge business: the rule decision
+            // always wins, so asking about the current project can
+            // never be re-interpreted as "create a session" by the
+            // small model and pop a task card.
             let is_fast_path = matches!(
                 rule_decision,
                 RouteDecision::ListCapabilities
                     | RouteDecision::SearchSessions { .. }
                     | RouteDecision::StopCurrent
                     | RouteDecision::CompactCurrent
-            ) || (msg.text.trim().chars().count() <= 18
-                && matches!(
-                    rule_decision,
-                    RouteDecision::QueryCurrent
-                        | RouteDecision::ListWorkspaces
-                        | RouteDecision::ListSessions
-                        | RouteDecision::ListModels
-                ));
+                    | RouteDecision::QueryCurrent
+                    | RouteDecision::ListWorkspaces
+                    | RouteDecision::ListSessions
+                    | RouteDecision::ListModels
+                    | RouteDecision::ListEfforts
+            );
             let decision = if is_fast_path {
                 rule_decision
             } else {
@@ -2144,24 +3088,25 @@ impl GatewayService {
             )
             .await;
         } else {
-            let heading = format_confirm_heading(
-                "新建会话并投递任务",
-                &format!("`session/create` + `session/prompt`：「{summary}」"),
-            );
-            self.store_pending_confirmation(
+            // No session yet: collect project/session/model/effort
+            // step by step instead of popping a create-session card.
+            let mut state = GuideState::default();
+            state.task = Some(msg.text.clone());
+            self.start_guide(
+                state,
                 msg,
                 chat_key,
                 ch,
-                vec![PendingRouteCandidate::NewSession],
-                Some(msg.text.clone()),
-                false,
-                &heading,
+                workspaces,
+                sessions,
+                Some(&format!("任务记下了：「{summary}」。先把会话选好，我一步步问：")),
             )
             .await;
         }
         true
     }
 
+    #[allow(dead_code)]
     async fn notify_switch_result(
         &self,
         ch: &Arc<WeComChannel>,
@@ -2257,6 +3202,9 @@ impl GatewayService {
                     PendingRouteCandidate::SendTask => {
                         lines.push(format!("{}. **投递任务到当前会话**", i + 1));
                     }
+                    PendingRouteCandidate::Guide(_) => {
+                        lines.push(format!("{}. **开启会话**", i + 1));
+                    }
                     PendingRouteCandidate::Control { .. } => {
                         lines.push(format!("{}. **执行上面的控制操作**", i + 1));
                     }
@@ -2305,9 +3253,10 @@ impl GatewayService {
             // Interactive WeCom card with approve/cancel buttons; automatically
             // falls back to markdown if the client rejects template_card.
             let card = build_route_confirm_card(&confirm_id, heading, guard_override);
+            self.record_sent(chat_key, heading, MessageSource::Control);
             let _ = ch.send_template_card(&msg.chat_id, &card, Some(&msg.frame)).await;
         } else {
-            let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &lines.join("\n")).await;
+            self.reply_control(msg, chat_key, ch, &lines.join("\n")).await;
         }
     }
 
@@ -2315,11 +3264,13 @@ impl GatewayService {
         let mut routed = msg.clone();
         routed.text = task.to_string();
         routed.quote_text = None;
+        routed.quote_msg_id = None;
         routed.attachments = Vec::new();
         self.dispatch_merged_message(task.to_string(), routed.clone(), vec![routed])
             .await;
     }
 
+    #[allow(dead_code)]
     async fn switch_to_workspace(
         &self,
         workspace: &WorkspaceRef,
@@ -2409,6 +3360,7 @@ impl GatewayService {
         }
     }
 
+    #[allow(dead_code)]
     async fn switch_to_session(
         &self,
         session: &SessionRef,
@@ -2754,19 +3706,19 @@ impl GatewayService {
         ch: &Arc<WeComChannel>,
         workspaces: &[WorkspaceRef],
         sessions: &[SessionRef],
-        guard_override: bool,
-        dispatch_confirmed: bool,
+        _guard_override: bool,
+        _dispatch_confirmed: bool,
     ) {
         match decision {
             RouteDecision::Passthrough => {}
             RouteDecision::ListCapabilities => {
-                let _ = ch
-                    .reply_markdown(
-                        &msg.frame,
-                        &msg.chat_id,
-                        &crate::gateway::capabilities::render_capabilities_help(),
-                    )
-                    .await;
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    &crate::gateway::capabilities::render_capabilities_help(),
+                )
+                .await;
             }
             RouteDecision::SearchSessions { query } => {
                 if !self.dsh.is_connected() {
@@ -2847,107 +3799,45 @@ impl GatewayService {
                             .map(|m| format!("{}/{}", m.provider, m.model))
                             .unwrap_or_else(|| "跟随 DSH 默认".to_string());
                         format!(
-                            "当前在 **{name}**（`{cwd}`），会话：{session_title}，模型：`{model_label}`。\n想换项目说「切到 项目名」，看模型说「有哪些模型」。"
+                            "当前在 **{name}**（`{cwd}`），会话：{session_title}，模型：`{model_label}`。\n要开始干活回复「开会话」，我一步步带你选项目、会话、模型和强度；也可以直接问「有哪些项目/模型/强度」。"
                         )
                     }
-                    None => "还没绑定项目。直接发第一条任务，我会自动开始；也可以说「有哪些项目」先看看。".to_string(),
+                    None => "还没绑定项目。回复「开会话」我一步步带你选项目、会话、模型和强度；也可以先问「有哪些项目」。".to_string(),
                 };
-                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &text).await;
+                self.reply_control(msg, chat_key, ch, &text).await;
             }
             RouteDecision::ListWorkspaces => {
-                if workspaces.is_empty() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "还没有可切换的项目。先在执行器里打开一个项目，或在桌面端高级设置里添加允许的目录。",
-                        )
-                        .await;
-                } else {
-                    // Numbered list held as a pending selection: the
-                    // user replies a number to confirm taking over
-                    // that project; until then nothing reaches DSH.
-                    let candidates: Vec<PendingRouteCandidate> = workspaces
-                        .iter()
-                        .take(20)
-                        .cloned()
-                        .map(PendingRouteCandidate::Workspace)
-                        .collect();
-                    self.store_pending_confirmation_with_opts(
-                        msg,
-                        chat_key,
-                        ch,
-                        candidates,
-                        None,
-                        false,
-                        "所有工作项目都在这儿了。回复编号我就切过去接管（不发任务），也可以直接说「切到 名字」：",
-                        None,
-                        true,
-                    )
-                    .await;
-                }
+                // Answer + next question: picking a number starts the
+                // guided flow, it does not switch anything yet.
+                let mut state = GuideState::default();
+                state.step = GuideStep::Project;
+                self.start_guide(
+                    state,
+                    msg,
+                    chat_key,
+                    ch,
+                    workspaces,
+                    sessions,
+                    Some("所有工作项目都在这儿了。要在哪个项目干活？"),
+                )
+                .await;
             }
             RouteDecision::ListSessions => {
-                // "这个项目下的所有会话" means the currently bound
-                // project: filter by its directory when we know it
-                // and it has sessions; otherwise fall back to all.
-                let binding = self.bots.lock().unwrap().get_binding(chat_key);
-                let current_session_id = binding.as_ref().and_then(|b| b.session_id.clone());
-                let current_cwd = binding.as_ref().and_then(|b| {
-                    b.workspace_path.clone().or_else(|| {
-                        let ch_cfg = ch.current_config();
-                        let bot = self.resolve_bot_for_channel(Some(b), &ch_cfg);
-                        Some(resolve_effective_cwd(Some(b), &bot))
-                    })
-                });
-                let in_project: Vec<SessionRef> = match &current_cwd {
-                    Some(cwd) => sessions
-                        .iter()
-                        .filter(|s| {
-                            s.cwd.as_deref().map(|c| same_directory(c, cwd)).unwrap_or(false)
-                        })
-                        .cloned()
-                        .collect(),
-                    None => Vec::new(),
-                };
-                let (listed, heading) = if in_project.is_empty() {
-                    (
-                        sessions.to_vec(),
-                        "最近的会话都在这儿了。回复编号我就切过去接管（不发任务），也可以说「接管会话 标题」：",
-                    )
-                } else {
-                    (
-                        in_project,
-                        "这个项目下的会话都在这儿了。回复编号我就切过去接管（不发任务），也可以说「接管会话 标题」：",
-                    )
-                };
-                if listed.is_empty() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "还没有会话。确定要开始干活时直接发任务，我会新建一个并投递过去。",
-                        )
-                        .await;
-                } else {
-                    let candidates: Vec<PendingRouteCandidate> = listed
-                        .into_iter()
-                        .take(15)
-                        .map(PendingRouteCandidate::Session)
-                        .collect();
-                    self.store_pending_confirmation_with_opts(
-                        msg,
-                        chat_key,
-                        ch,
-                        candidates,
-                        None,
-                        false,
-                        heading,
-                        current_session_id.as_deref(),
-                        true,
-                    )
-                    .await;
-                }
+                let mut state = GuideState::default();
+                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                state.session = None;
+                state.session_mode = Some(SessionMode::History);
+                state.step = GuideStep::SessionPick;
+                self.start_guide(
+                    state,
+                    msg,
+                    chat_key,
+                    ch,
+                    workspaces,
+                    sessions,
+                    Some("这个项目下的会话都在这儿了。"),
+                )
+                .await;
             }
             RouteDecision::ListModels => {
                 if !self.dsh.is_connected() {
@@ -2960,396 +3850,174 @@ impl GatewayService {
                         .await;
                     return;
                 }
-                let models: Vec<ModelRef> = self
-                    .dsh
-                    .models_catalog()
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|m| ModelRef::new(m.provider, m.model, m.name))
-                    .collect();
-                if models.is_empty() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "DSH 当前没有返回可选模型，请检查 DSH 侧的模型配置。",
-                        )
-                        .await;
-                    return;
-                }
-                let ch_cfg = ch.current_config();
-                let binding = self.bots.lock().unwrap().get_binding(chat_key);
-                let bot = self.resolve_bot_for_channel(binding.as_ref(), &ch_cfg);
-                let current_model_key = binding
-                    .as_ref()
-                    .and_then(|b| b.override_model.as_ref())
-                    .or(bot.default_model.as_ref())
-                    .map(|m| format!("{}/{}", m.provider, m.model));
-                let candidates: Vec<PendingRouteCandidate> = models
-                    .into_iter()
-                    .take(20)
-                    .map(PendingRouteCandidate::Model)
-                    .collect();
-                self.store_pending_confirmation_with_opts(
+                let mut state = GuideState::default();
+                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                state.model = ModelChoice::Unknown;
+                state.effort = EffortChoice::Unknown;
+                state.step = GuideStep::Model;
+                self.start_guide(
+                    state,
                     msg,
                     chat_key,
                     ch,
-                    candidates,
-                    None,
-                    false,
-                    "当前可选的执行模型都在这儿了。回复编号我就切过去：",
-                    current_model_key.as_deref(),
-                    true,
+                    workspaces,
+                    sessions,
+                    Some("当前可选的执行模型都在这儿了。"),
+                )
+                .await;
+            }
+            RouteDecision::ListEfforts => {
+                let mut state = GuideState::default();
+                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                state.effort = EffortChoice::Unknown;
+                state.step = GuideStep::Effort;
+                self.start_guide(
+                    state,
+                    msg,
+                    chat_key,
+                    ch,
+                    workspaces,
+                    sessions,
+                    Some("模型强度（思考强度）有这几档，选一档我就记下："),
                 )
                 .await;
             }
             RouteDecision::SwitchModel { model } => {
-                if !self.dsh.is_connected() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "执行器还没连接，连上之后才能切换模型。",
-                        )
-                        .await;
-                    return;
-                }
-                if !dispatch_confirmed {
-                    let heading = format_confirm_heading(
-                        "切换执行模型",
-                        &format!("`session/selectModel` → `{}`（`{}`）", model.name, model.key),
-                    );
-                    self.store_pending_confirmation(
-                        msg,
-                        chat_key,
-                        ch,
-                        vec![PendingRouteCandidate::Model(model)],
-                        None,
-                        guard_override,
-                        &heading,
-                    )
-                    .await;
-                    return;
-                }
-                let ch_cfg = ch.current_config();
-                let existing = self.bots.lock().unwrap().get_binding(chat_key);
-                let bot = self.resolve_bot_for_channel(existing.as_ref(), &ch_cfg);
-                let mut binding = self.get_or_create_binding(msg, chat_key, &bot);
-                if let Some(sid) = binding.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                    if let Err(err) = self
-                        .dsh
-                        .session_select_model(sid, &model.provider, &model.model, None)
-                        .await
-                    {
-                        let _ = ch
-                            .reply_markdown(
-                                &msg.frame,
-                                &msg.chat_id,
-                                &format!("切到模型 `{}` 失败：{err}", model.key),
-                            )
-                            .await;
-                        return;
-                    }
-                }
-                binding.override_model = Some(BotModelSelection {
-                    provider: model.provider.clone(),
-                    model: model.model.clone(),
-                    reasoning_effort: None,
-                });
-                binding.last_route_at = Some(Utc::now().to_rfc3339());
-                let _ = self.bots.lock().unwrap().upsert_binding(binding);
-                self.audit
-                    .record(
-                        "info",
-                        "routing",
-                        &msg.user_id,
-                        format!("切换执行模型为 {}", model.key),
-                        None,
-                    )
-                    .await;
-                let _ = ch
-                    .reply_markdown(
-                        &msg.frame,
-                        &msg.chat_id,
-                        &format!("已切换到模型 `{}`（`{}`）。", model.name, model.key),
-                    )
+                let mut state = GuideState::default();
+                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                state.model = ModelChoice::Chosen(model);
+                state.effort = EffortChoice::Unknown;
+                self.start_guide(state, msg, chat_key, ch, workspaces, sessions, None)
                     .await;
             }
             RouteDecision::SwitchWorkspace { workspace, task } => {
-                if !self.dsh.is_connected() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "执行器还没连接，先在桌面端「连接执行器」里连上，再发一次切换。任务没有发出去。",
-                        )
-                        .await;
-                    return;
-                }
-                if !guard_override {
-                    let registered: Vec<String> =
-                        workspaces.iter().map(|w| w.path.clone()).collect();
-                    let roots = self.config.read().await.policy.allowed_workspace_roots.clone();
-                    let check = evaluate_workspace_switch(&workspace.path, &registered, &roots);
-                    if !check.allowed_without_confirm {
-                        self.store_pending_confirmation(
-                            msg,
-                            chat_key,
-                            ch,
-                            vec![PendingRouteCandidate::Workspace(workspace.clone())],
-                            task,
-                            true,
-                            &format!(
-                                "**{}**（`{}`）不在已注册项目或允许目录里。确认要切过去吗？",
-                                workspace.name, workspace.path
-                            ),
-                        )
-                        .await;
-                        return;
-                    }
-                }
-                if !dispatch_confirmed {
-                    let heading = match &task {
-                        Some(task) => format_confirm_heading(
-                            "切换项目目录并投递任务",
-                            &format!(
-                                "切换绑定到 `{}`（`{}`），接管最近会话或 `session/create`，再 `session/prompt`：「{}」",
-                                workspace.name,
-                                workspace.path,
-                                summarize_task(task)
-                            ),
-                        ),
-                        None => format_confirm_heading(
-                            "切换项目目录（不发任务）",
-                            &format!(
-                                "切换绑定到 `{}`（`{}`），接管最近会话或 `session/create`",
-                                workspace.name, workspace.path
-                            ),
-                        ),
-                    };
-                    self.store_pending_confirmation(
-                        msg,
-                        chat_key,
-                        ch,
-                        vec![PendingRouteCandidate::Workspace(workspace)],
-                        task,
-                        guard_override,
-                        &heading,
-                    )
+                let mut state = GuideState::default();
+                state.workspace = Some(workspace);
+                state.task = task;
+                self.start_guide(state, msg, chat_key, ch, workspaces, sessions, None)
                     .await;
-                    return;
-                }
-                self.switch_to_workspace(&workspace, task, msg, chat_key, ch).await;
             }
             RouteDecision::SwitchSession { session, task } => {
-                if !self.dsh.is_connected() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "执行器还没连接，先在桌面端「连接执行器」里连上，再发一次切换。任务没有发出去。",
-                        )
-                        .await;
-                    return;
+                let mut state = GuideState::default();
+                if let Some(cwd) = &session.cwd {
+                    state.workspace = workspaces
+                        .iter()
+                        .find(|w| same_directory(&w.path, cwd))
+                        .cloned()
+                        .or_else(|| {
+                            let name = cwd
+                                .rsplit(['/', '\\'])
+                                .find(|s| !s.is_empty())
+                                .unwrap_or(cwd)
+                                .to_string();
+                            Some(WorkspaceRef::new(None, name, cwd.clone()))
+                        });
                 }
-                if !dispatch_confirmed {
-                    let title = if session.title.trim().is_empty() {
-                        "未命名会话"
-                    } else {
-                        session.title.trim()
-                    };
-                    let cwd_note = session
-                        .cwd
-                        .as_deref()
-                        .map(|c| format!("（`{c}`）"))
-                        .unwrap_or_default();
-                    let heading = match &task {
-                        Some(task) => format_confirm_heading(
-                            "接管会话并投递任务",
-                            &format!(
-                                "切换绑定到会话 **{title}**{cwd_note}，再 `session/prompt`：「{}」",
-                                summarize_task(task)
-                            ),
-                        ),
-                        None => format_confirm_heading(
-                            "接管指定会话（不发任务）",
-                            &format!("切换绑定到会话 **{title}**{cwd_note}"),
-                        ),
-                    };
-                    self.store_pending_confirmation(
-                        msg,
-                        chat_key,
-                        ch,
-                        vec![PendingRouteCandidate::Session(session)],
-                        task,
-                        guard_override,
-                        &heading,
-                    )
+                state.session_mode = Some(SessionMode::History);
+                state.session = Some(session);
+                state.task = task;
+                self.start_guide(state, msg, chat_key, ch, workspaces, sessions, None)
                     .await;
-                    return;
-                }
-                self.switch_to_session(&session, task, msg, chat_key, ch, workspaces).await;
             }
             RouteDecision::NewSession { task } => {
-                if !self.dsh.is_connected() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "执行器还没连接，先在桌面端「连接执行器」里连上。任务没有发出去。",
-                        )
-                        .await;
-                    return;
-                }
-                if !dispatch_confirmed {
-                    let heading = match &task {
-                        Some(task) => format_confirm_heading(
-                            "新建会话并投递任务",
-                            &format!(
-                                "`session/create` + `session/prompt`：「{}」",
-                                summarize_task(task)
-                            ),
-                        ),
-                        None => format_confirm_heading(
-                            "在当前项目新建会话（不发任务）",
-                            "`session/create`",
-                        ),
-                    };
-                    self.store_pending_confirmation(
-                        msg,
-                        chat_key,
-                        ch,
-                        vec![PendingRouteCandidate::NewSession],
-                        task,
-                        guard_override,
-                        &heading,
-                    )
-                    .await;
-                    return;
-                }
-                let ch_cfg = ch.current_config();
-                let existing = self.bots.lock().unwrap().get_binding(chat_key);
-                let bot = self.resolve_bot_for_channel(existing.as_ref(), &ch_cfg);
-                let binding = self.get_or_create_binding(msg, chat_key, &bot);
-                let cwd = resolve_effective_cwd(Some(&binding), &bot);
-                match self.create_session_in(&cwd, binding, &bot).await {
-                    Ok(_) => {
-                        let notice = format!(
-                            "已在当前项目新开一个会话。{}",
-                            if task.is_some() { "正在把任务发过去…" } else { "直接发任务就行。" }
-                        );
-                        self.notify_switch_result(ch, msg, &notice, task.is_some()).await;
-                        if let Some(task) = task {
-                            self.deliver_routed_task(&task, msg).await;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = ch
-                            .reply_markdown(
-                                &msg.frame,
-                                &msg.chat_id,
-                                &format!("新开会话失败：{err}。任务没有发出去。"),
-                            )
-                            .await;
-                    }
-                }
-            }
-            RouteDecision::Control { ops, task } => {
-                self.execute_control_ops(ops, None, task, msg, chat_key, ch, dispatch_confirmed)
-                    .await;
-            }
-            RouteDecision::AmbiguousWorkspace { candidates, task } => {
-                self.store_pending_confirmation(
+                let mut state = GuideState::default();
+                state.session_mode = Some(SessionMode::New);
+                state.task = task;
+                self.start_guide(
+                    state,
                     msg,
                     chat_key,
                     ch,
-                    candidates
-                        .into_iter()
-                        .map(|c| PendingRouteCandidate::Workspace(c.workspace))
-                        .collect(),
-                    task,
-                    false,
+                    workspaces,
+                    sessions,
+                    Some("好，开新会话。先定项目："),
+                )
+                .await;
+            }
+            RouteDecision::Control { ops, task } => {
+                self.start_control_guide(ops, task, msg, chat_key, ch, workspaces, sessions)
+                    .await;
+            }
+            RouteDecision::AmbiguousWorkspace { candidates, task } => {
+                let mut state = GuideState::default();
+                state.task = task;
+                state.step = GuideStep::Project;
+                state.options = candidates
+                    .into_iter()
+                    .map(|c| GuideOption::Workspace(c.workspace))
+                    .collect();
+                // Render with only the ambiguous candidates.
+                let options = state.options.clone();
+                self.render_guide_with_options(
+                    state,
+                    options,
                     "有几个同名或相近的项目，你指的是哪个？",
+                    msg,
+                    chat_key,
+                    ch,
+                    workspaces,
+                    sessions,
                 )
                 .await;
             }
             RouteDecision::AmbiguousSession { candidates, task } => {
-                self.store_pending_confirmation(
+                let mut state = GuideState::default();
+                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                state.session = None;
+                state.session_mode = Some(SessionMode::History);
+                state.task = task;
+                state.step = GuideStep::SessionPick;
+                let options: Vec<GuideOption> = candidates
+                    .into_iter()
+                    .map(|c| GuideOption::Session(c.session))
+                    .collect();
+                self.render_guide_with_options(
+                    state,
+                    options,
+                    "有几个相近的会话，你指的是哪个？",
                     msg,
                     chat_key,
                     ch,
-                    candidates
-                        .into_iter()
-                        .map(|c| PendingRouteCandidate::Session(c.session))
-                        .collect(),
-                    task,
-                    false,
-                    "有几个相近的会话，你指的是哪个？",
+                    workspaces,
+                    sessions,
                 )
                 .await;
             }
             RouteDecision::ConfirmWorkspace { workspace, task } => {
-                self.store_pending_confirmation(
-                    msg,
-                    chat_key,
-                    ch,
-                    vec![PendingRouteCandidate::Workspace(workspace.clone())],
-                    task,
-                    false,
-                    &format!("我理解你是想切到 **{}**（`{}`），对吗？", workspace.name, workspace.path),
-                )
-                .await;
+                let mut state = GuideState::default();
+                state.workspace = Some(workspace);
+                state.task = task;
+                self.start_guide(state, msg, chat_key, ch, workspaces, sessions, None)
+                    .await;
             }
             RouteDecision::ConfirmSession { session, task } => {
-                self.store_pending_confirmation(
+                let mut state = GuideState::default();
+                if let Some(cwd) = &session.cwd {
+                    state.workspace = workspaces
+                        .iter()
+                        .find(|w| same_directory(&w.path, cwd))
+                        .cloned();
+                }
+                state.session_mode = Some(SessionMode::History);
+                state.session = Some(session);
+                state.task = task;
+                self.start_guide(state, msg, chat_key, ch, workspaces, sessions, None)
+                    .await;
+            }
+            RouteDecision::TargetNotFound { query, task } => {
+                let mut state = GuideState::default();
+                state.task = task;
+                state.step = GuideStep::Project;
+                self.start_guide(
+                    state,
                     msg,
                     chat_key,
                     ch,
-                    vec![PendingRouteCandidate::Session(session)],
-                    task,
-                    false,
-                    "我理解你是想切到这个会话，对吗？",
+                    workspaces,
+                    sessions,
+                    Some(&format!("没找到叫「{query}」的项目。下面这些里选一个？")),
                 )
                 .await;
-            }
-            RouteDecision::TargetNotFound { query, task } => {
-                let similar: Vec<PendingRouteCandidate> = {
-                    let ranked = rank_workspaces(&query, workspaces);
-                    if ranked.is_empty() {
-                        workspaces
-                            .iter()
-                            .take(5)
-                            .cloned()
-                            .map(PendingRouteCandidate::Workspace)
-                            .collect()
-                    } else {
-                        ranked
-                            .into_iter()
-                            .map(|c| PendingRouteCandidate::Workspace(c.workspace))
-                            .collect()
-                    }
-                };
-                if similar.is_empty() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            &format!("没找到叫「{query}」的项目，也还没有可切换的项目。任务没有发出去。"),
-                        )
-                        .await;
-                } else {
-                    self.store_pending_confirmation(
-                        msg,
-                        chat_key,
-                        ch,
-                        similar,
-                        task,
-                        false,
-                        &format!("没找到叫「{query}」的项目。是不是下面哪个？"),
-                    )
-                    .await;
-                }
             }
             RouteDecision::SelectCandidate { .. } | RouteDecision::CancelPending => {}
         }
@@ -3423,6 +4091,7 @@ impl GatewayService {
                 text: pending.original_text.clone(),
                 raw_msg_type: "card_event".to_string(),
                 quote_text: None,
+                quote_msg_id: None,
                 attachments: Vec::new(),
                 response_url: None,
                 timestamp_ms: Utc::now().timestamp_millis(),
@@ -3686,8 +4355,14 @@ impl GatewayService {
         };
 
         let _ = self.dsh.ensure_follow_session(&session_id).await;
-        self.dispatcher
-            .register_turn_target(&session_id, &ch, &msg.chat_id, msg.frame.clone());
+        let source = self.dsh_source_for_session(&chat_key, &session_id);
+        self.dispatcher.register_turn_target(
+            &session_id,
+            &ch,
+            &msg.chat_id,
+            msg.frame.clone(),
+            source.label(),
+        );
         *self.last_active_session.lock().unwrap() = Some(session_id.clone());
 
         if let Err(err) = self.dsh.session_prompt(&session_id, &outgoing, None).await {
@@ -3861,6 +4536,17 @@ impl GatewayService {
                                         Some(json!({ "botId": bot_id, "sessionId": sid })),
                                     )
                                     .await;
+                                {
+                                    let meta = me.get_session_meta(Some(&sid));
+                                    let ck = meta
+                                        .as_ref()
+                                        .and_then(|m| m.chat_key.clone())
+                                        .unwrap_or_default();
+                                    if !ck.is_empty() {
+                                        let source = me.dsh_source_for_session(&ck, &sid);
+                                        me.record_sent(&ck, &body, source);
+                                    }
+                                }
                                 me.maybe_compress_timeline(&bot_id, &sid).await;
                             }
                             // Check if this turn belonged to a scheduled reminder push

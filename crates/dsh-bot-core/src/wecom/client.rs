@@ -857,6 +857,7 @@ impl WeComChannel {
                 .as_str()
                 .or_else(|| body["quote"]["voice"]["content"].as_str())
                 .map(str::to_string);
+            let quote_msg_id = extract_quote_msg_id(body);
             let cfg = self.current_config();
 
             self.callbacks
@@ -871,6 +872,7 @@ impl WeComChannel {
                     text,
                     raw_msg_type: body["msgtype"].as_str().unwrap_or("text").to_string(),
                     quote_text,
+                    quote_msg_id,
                     attachments,
                     response_url: body["response_url"].as_str().map(str::to_string),
                     timestamp_ms: body["create_time"]
@@ -1120,4 +1122,45 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// WeCom quote payloads vary: try every known id location. In
+/// practice the aibot callback usually carries only quote text, so
+/// callers must fall back to text matching when this returns None.
+pub fn extract_quote_msg_id(body: &Value) -> Option<String> {
+    for path in [
+        &["quote", "msgid"][..],
+        &["quote", "msg_id"][..],
+        &["quote", "id"][..],
+        &["quote", "text", "msgid"][..],
+        &["quote_msgid"][..],
+        &["quote_msg_id"][..],
+    ] {
+        let mut cur = body;
+        for key in path {
+            cur = &cur[key];
+        }
+        if let Some(id) = cur.as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    #[test]
+    fn quote_id_locations() {
+        assert_eq!(
+            extract_quote_msg_id(&json!({"quote": {"msgid": "m1", "text": {"content": "hi"}}})),
+            Some("m1".to_string())
+        );
+        assert_eq!(
+            extract_quote_msg_id(&json!({"quote": {"text": {"content": "hi"}}})),
+            None
+        );
+        assert_eq!(extract_quote_msg_id(&json!({})), None);
+    }
 }
