@@ -1,17 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import {
-  LayoutDashboard,
-  Plug,
-  MessageSquare,
-  Bot,
-  Brain,
-  Clock,
-  ShieldCheck,
-  Sparkles,
-  Search,
-  RefreshCw,
-} from 'lucide-react'
+import { LayoutDashboard, MessageSquare, Plus, Search, Settings, Sparkles, Users } from 'lucide-react'
 import { api, isTauri } from './lib/api'
+import { resolveAvatar } from './lib/avatars'
 import type {
   AppOverview,
   AuditEntry,
@@ -26,37 +16,32 @@ import type {
   TranslatorConfigView,
 } from './lib/types'
 import { CommandPalette, type PaletteItem } from './views/components/CommandPalette'
+import { BotWorkspaceView, type BotTabId } from './views/BotWorkspaceView'
 import { OverviewView } from './views/OverviewView'
-import { DshConnectionView } from './views/DshConnectionView'
 import { WeComView } from './views/WeComView'
 import { BotsView } from './views/BotsView'
-import { MemoryView } from './views/MemoryView'
-import { SchedulesView } from './views/SchedulesView'
 import { SecurityLogsView } from './views/SecurityLogsView'
 import './styles/app.css'
 
-type TabId = 'overview' | 'dsh' | 'wecom' | 'bots' | 'memory' | 'schedules' | 'security'
+type TabId = 'workspace' | 'overview' | 'wecom' | 'bots' | 'security'
 
-const NAV_ITEMS: Array<{ id: TabId; label: string; subtitle: string; icon: typeof LayoutDashboard }> = [
+const SETTINGS_ITEMS: Array<{ id: Exclude<TabId, 'workspace'>; label: string; subtitle: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: '开始使用', subtitle: '四步就绪检查，配好就能在企微里派活', icon: LayoutDashboard },
-  { id: 'dsh', label: '连接执行器', subtitle: '连接 dsh 执行器，它负责真正干活', icon: Plug },
   { id: 'wecom', label: '企微机器人', subtitle: '扫码添加机器人，在企微里收发消息', icon: MessageSquare },
-  { id: 'bots', label: '助手人设', subtitle: '每个助手的性格、模型与权限', icon: Bot },
-  { id: 'memory', label: '记忆', subtitle: '它记住的事，可读可改', icon: Brain },
-  { id: 'schedules', label: '定时任务', subtitle: '到点自动干活，结果推回企微', icon: Clock },
-  { id: 'security', label: '高级设置', subtitle: '使用人名单、运行策略与日志', icon: ShieldCheck },
+  { id: 'bots', label: '助手人设', subtitle: '每个助手的性格、模型与权限', icon: Users },
+  { id: 'security', label: '高级设置', subtitle: '使用人名单、运行策略与日志', icon: Settings },
 ]
 
 function scrollToTranslatorCard() {
   window.setTimeout(() => {
-    document
-      .getElementById('translator-setup')
-      ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    document.getElementById('translator-setup')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }, 60)
 }
 
 export default function App() {
-  const [tab, setTab] = useState<TabId>('overview')
+  const [tab, setTab] = useState<TabId>('workspace')
+  const [selectedBotId, setSelectedBotId] = useState<string | null>(null)
+  const [workspaceTab, setWorkspaceTab] = useState<BotTabId>('chat')
   const [overview, setOverview] = useState<AppOverview | null>(null)
   const [dshStatus, setDshStatus] = useState<DshStatusSnapshot | null>(null)
   const [mcpStatus, setMcpStatus] = useState<McpStatusSnapshot | null>(null)
@@ -74,15 +59,12 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [qrTrigger, setQrTrigger] = useState(0)
   const [newBotTrigger, setNewBotTrigger] = useState(0)
-  const [memBotFilter, setMemBotFilter] = useState<string | null>(null)
 
   const showToast = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError })
     setTimeout(() => setToast((prev) => (prev?.msg === msg ? null : prev)), 3200)
   }, [])
 
-  // Loaded separately from refreshAll's Promise.all: a translator config
-  // failure must not take down the whole page.
   const refreshTranslator = useCallback(async () => {
     if (!isTauri()) return
     try {
@@ -153,10 +135,20 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  const selectedBot = useMemo(
+    () => bots.find((b) => b.id === selectedBotId) ?? bots.find((b) => b.isMain) ?? bots[0] ?? null,
+    [bots, selectedBotId],
+  )
+
+  const openBot = useCallback((botId: string) => {
+    setSelectedBotId(botId)
+    setTab('workspace')
+  }, [])
+
   const paletteItems = useMemo<PaletteItem[]>(() => {
-    const items: PaletteItem[] = NAV_ITEMS.map((t) => ({
+    const items: PaletteItem[] = SETTINGS_ITEMS.map((t) => ({
       id: `tab:${t.id}`,
-      group: '页面',
+      group: '设置',
       title: `跳转到「${t.label}」`,
       subtitle: t.subtitle,
       action: () => setTab(t.id),
@@ -174,7 +166,7 @@ export default function App() {
       {
         id: 'act:new-bot',
         group: '操作',
-        title: '新建助手人设',
+        title: '新建助手',
         action: () => {
           setTab('bots')
           setNewBotTrigger((n) => n + 1)
@@ -194,110 +186,100 @@ export default function App() {
     for (const b of bots) {
       items.push({
         id: `bot:${b.id}`,
-        group: '助手人设',
-        title: `${b.avatar.emoji} ${b.name}`,
+        group: '我的助手',
+        title: b.name,
         subtitle: b.role,
-        action: () => setTab('bots'),
+        action: () => openBot(b.id),
       })
     }
     return items
-  }, [bots])
+  }, [bots, openBot])
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0]
-  const wecomOnline = channels.filter((c) => c.state === 'connected').length
-  const translatorReady = Boolean(translator?.enabled && translator.hasApiKey)
+  const currentSettings = SETTINGS_ITEMS.find((n) => n.id === tab)
+  const executorOnline = dshStatus?.state === 'connected'
+
+  const botStatus = (bot: BotProfile): { online: boolean; text: string } => {
+    const bound = channels.filter((c) => c.defaultBotId === bot.id)
+    const wecomOnline = bound.some((c) => c.state === 'connected')
+    if (executorOnline && wecomOnline) return { online: true, text: bot.role || '随时待命' }
+    if (bound.length === 0) return { online: false, text: '未绑定企微' }
+    if (!executorOnline) return { online: false, text: '执行器离线' }
+    return { online: false, text: '企微未连接' }
+  }
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">
-            <Bot size={20} />
-          </div>
+          <img className="brand-avatar" src={resolveAvatar(null).src} alt="DSH Bot" />
           <div>
             <div className="brand-title">DSH Bot</div>
-            <div className="brand-sub">在企微里指挥 dsh 干活</div>
+            <div className="brand-sub">你的个人智能助手</div>
           </div>
         </div>
 
-        <div className="status-pills">
-          <div className="pill" onClick={() => setTab('dsh')}>
-            <div className="pill-left">
-              <span className={`db-dot db-dot-${dshStatus?.state ?? 'disconnected'}`} />
-              <span className="pill-label">执行器</span>
-            </div>
-            <span className="pill-val">
-              {dshStatus?.state === 'connected' ? '在线' : dshStatus?.state === 'starting' ? '启动中' : '离线'}
-            </span>
-          </div>
-          <div className="pill" onClick={() => setTab('wecom')}>
-            <div className="pill-left">
-              <span className={`db-dot ${wecomOnline > 0 ? 'db-dot-connected' : 'db-dot-disconnected'}`} />
-              <span className="pill-label">企微机器人</span>
-            </div>
-            <span className="pill-val">{wecomOnline} / {channels.length} 在线</span>
-          </div>
-          <div
-            className="pill"
+        <div className="sidebar-section-head">
+          <span>我的助手</span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="新建助手"
             onClick={() => {
-              setTab('overview')
-              scrollToTranslatorCard()
+              setTab('bots')
+              setNewBotTrigger((n) => n + 1)
             }}
           >
-            <div className="pill-left">
-              <span
-                className={`db-dot ${
-                  translatorReady
-                    ? 'db-dot-connected'
-                    : translatorError
-                      ? 'db-dot-error'
-                      : 'db-dot-starting'
-                }`}
-              />
-              <span className="pill-label">理解模型</span>
-            </div>
-            <span className="pill-val">
-              {translatorReady
-                ? '已就绪'
-                : translatorError
-                  ? '读取失败'
-                  : translator && !translator.enabled
-                    ? '已关闭'
-                    : '未配置'}
-            </span>
-          </div>
+            <Plus size={15} />
+          </button>
         </div>
 
-        <nav className="nav-list">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon
-            const count =
-              item.id === 'wecom'
-                ? channels.length
-                : item.id === 'bots'
-                  ? bots.length
-                  : item.id === 'memory'
-                    ? memories.length
-                    : undefined
+        <nav className="bot-list" aria-label="助手列表">
+          {bots.length === 0 && (
+            <p className="db-kpi-hint" style={{ padding: '4px 10px' }}>
+              还没有助手，点右上角 + 新建一个。
+            </p>
+          )}
+          {bots.map((bot) => {
+            const status = botStatus(bot)
+            const active = tab === 'workspace' && selectedBot?.id === bot.id
             return (
               <button
-                key={item.id}
+                key={bot.id}
                 type="button"
-                className={`nav-item ${tab === item.id ? 'is-active' : ''}`}
-                onClick={() => setTab(item.id)}
+                className={`bot-list-item ${active ? 'is-active' : ''}`}
+                aria-pressed={active}
+                onClick={() => openBot(bot.id)}
               >
-                <span className="nav-item-main">
-                  <Icon size={15} />
-                  <span>{item.label}</span>
+                <span className="bot-list-avatar-wrap">
+                  <img className="bot-list-avatar" src={resolveAvatar(bot.avatar.avatarId).src} alt="" />
+                  <span className={`bot-status-dot ${status.online ? 'is-online' : ''}`} />
                 </span>
-                {count !== undefined && count > 0 && <span className="nav-count">{count}</span>}
+                <span className="bot-list-text">
+                  <span className="bot-list-name">{bot.name}</span>
+                  <span className="bot-list-status">{status.text}</span>
+                </span>
               </button>
             )
           })}
         </nav>
 
         <div className="sidebar-footer">
-          <button className="db-btn" style={{ width: '100%', justifyContent: 'space-between' }} onClick={() => setPaletteOpen(true)}>
+          <nav className="settings-links" aria-label="设置">
+            {SETTINGS_ITEMS.map((item) => {
+              const Icon = item.icon
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`settings-link ${tab === item.id ? 'is-active' : ''}`}
+                  onClick={() => setTab(item.id)}
+                >
+                  <Icon size={14} /> {item.label}
+                </button>
+              )
+            })}
+          </nav>
+          <button type="button" className="db-btn" style={{ width: '100%', justifyContent: 'space-between' }} onClick={() => setPaletteOpen(true)}>
             <span className="db-row"><Search size={13} /> 快速搜索</span>
             <span className="db-kbd">Ctrl K</span>
           </button>
@@ -311,17 +293,14 @@ export default function App() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar">
-          <div>
-            <div className="topbar-title">{currentNav.label}</div>
-            <div className="topbar-sub">{currentNav.subtitle}</div>
-          </div>
-          <div className="db-row">
-            <button className="db-btn db-btn-sm" onClick={() => void refreshAll()}>
-              <RefreshCw size={12} /> 刷新
-            </button>
-          </div>
-        </header>
+        {currentSettings && (
+          <header className="topbar">
+            <div>
+              <div className="topbar-title">{currentSettings.label}</div>
+              <div className="topbar-sub">{currentSettings.subtitle}</div>
+            </div>
+          </header>
+        )}
 
         <div className="content-scroll">
           {!isTauri() && (
@@ -330,13 +309,63 @@ export default function App() {
             </div>
           )}
 
+          {tab === 'workspace' &&
+            (selectedBot ? (
+              <BotWorkspaceView
+                key={`${selectedBot.id}-${workspaceTab}`}
+                bot={selectedBot}
+                bots={bots}
+                channels={channels}
+                overview={overview}
+                dshStatus={dshStatus}
+                mcpStatus={mcpStatus}
+                dshLogs={dshLogs}
+                memories={memories}
+                schedules={schedules}
+                logs={logs}
+                policy={policy}
+                translator={translator}
+                onRefresh={refreshAll}
+                onToast={showToast}
+                onJump={(next) => setTab(next)}
+                onEditBot={() => setTab('bots')}
+                initialTab={workspaceTab}
+              />
+            ) : (
+              <div className="quiet-col" style={{ maxWidth: 560, margin: '64px auto' }}>
+                <p className="quiet-lead">还没有助手。先完成连接，再新建一个助手，就能在企微里派活了。</p>
+                <div className="db-row">
+                  <button type="button" className="db-btn db-btn-primary" onClick={() => setTab('overview')}>
+                    开始使用
+                  </button>
+                  <button
+                    type="button"
+                    className="db-btn"
+                    onClick={() => {
+                      setTab('bots')
+                      setNewBotTrigger((n) => n + 1)
+                    }}
+                  >
+                    新建助手
+                  </button>
+                </div>
+              </div>
+            ))}
+
           {tab === 'overview' && (
             <OverviewView
               overview={overview}
               policy={policy}
               translator={translator}
               translatorError={translatorError}
-              onJump={(next) => setTab(next as TabId)}
+              onJump={(next) => {
+                  if (next === 'dsh' || next === 'memory' || next === 'schedules') {
+                    setWorkspaceTab(next === 'dsh' ? 'executor' : next)
+                    setTab('workspace')
+                  } else {
+                    setTab(next as TabId)
+                  }
+                }}
               onOpenQr={() => {
                 setTab('wecom')
                 setQrTrigger((n) => n + 1)
@@ -354,24 +383,8 @@ export default function App() {
             />
           )}
 
-          {tab === 'dsh' && (
-            <DshConnectionView
-              dshStatus={dshStatus}
-              mcpStatus={mcpStatus}
-              logs={dshLogs}
-              onRefresh={refreshAll}
-              onToast={showToast}
-            />
-          )}
-
           {tab === 'wecom' && (
-            <WeComView
-              channels={channels}
-              bots={bots}
-              onRefresh={refreshAll}
-              onToast={showToast}
-              openQrTrigger={qrTrigger}
-            />
+            <WeComView channels={channels} bots={bots} onRefresh={refreshAll} onToast={showToast} openQrTrigger={qrTrigger} />
           )}
 
           {tab === 'bots' && (
@@ -381,50 +394,19 @@ export default function App() {
               onRefresh={refreshAll}
               onToast={showToast}
               openCreateTrigger={newBotTrigger}
-              onOpenBotMemory={(botId) => {
-                setMemBotFilter(botId)
-                setTab('memory')
-              }}
-            />
-          )}
-
-          {tab === 'memory' && (
-            <MemoryView
-              memories={memories}
-              bots={bots}
-              onRefresh={refreshAll}
-              onToast={showToast}
-              initialBotFilter={memBotFilter}
-            />
-          )}
-
-          {tab === 'schedules' && (
-            <SchedulesView
-              schedules={schedules}
-              bots={bots}
-              channels={channels}
-              dshConnected={dshStatus?.state === 'connected'}
-              onRefresh={refreshAll}
-              onToast={showToast}
+              onOpenBotMemory={(botId) => openBot(botId)}
             />
           )}
 
           {tab === 'security' && (
-            <SecurityLogsView
-              policy={policy}
-              logs={logs}
-              onRefresh={refreshAll}
-              onToast={showToast}
-            />
+            <SecurityLogsView policy={policy} logs={logs} onRefresh={refreshAll} onToast={showToast} />
           )}
         </div>
       </main>
 
       <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
 
-      {toast && (
-        <div className={`db-toast ${toast.isError ? 'db-toast-err' : ''}`}>{toast.msg}</div>
-      )}
+      {toast && <div className={`db-toast ${toast.isError ? 'db-toast-err' : ''}`}>{toast.msg}</div>}
     </div>
   )
 }

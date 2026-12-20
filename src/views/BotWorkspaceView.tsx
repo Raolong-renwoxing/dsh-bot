@@ -1,0 +1,300 @@
+import { useState } from 'react'
+import { Pencil, RefreshCw, ShieldCheck } from 'lucide-react'
+import { formatTime } from '../lib/api'
+import { resolveAvatar } from '../lib/avatars'
+import type {
+  AppOverview,
+  AuditEntry,
+  BotProfile,
+  ChannelStatusSnapshot,
+  DshStatusSnapshot,
+  McpStatusSnapshot,
+  MemoryEntryMeta,
+  MergedScheduleEntry,
+  PolicyConfig,
+  TranslatorConfigView,
+} from '../lib/types'
+import { DshConnectionView } from './DshConnectionView'
+import { MemoryView } from './MemoryView'
+import { SchedulesView } from './SchedulesView'
+
+export type BotTabId =
+  | 'chat'
+  | 'schedules'
+  | 'memory'
+  | 'skills'
+  | 'connectors'
+  | 'executor'
+  | 'approvals'
+  | 'activity'
+
+const BOT_TABS: Array<{ id: BotTabId; label: string }> = [
+  { id: 'chat', label: '对话' },
+  { id: 'schedules', label: '定时' },
+  { id: 'memory', label: '记忆' },
+  { id: 'skills', label: '技能' },
+  { id: 'connectors', label: '连接器' },
+  { id: 'executor', label: '执行器' },
+  { id: 'approvals', label: '审批' },
+  { id: 'activity', label: '活动' },
+]
+
+const TOOL_GROUP_LABELS: Array<{ key: keyof BotProfile['toolGroups']; label: string; hint: string }> = [
+  { key: 'control', label: '控制', hint: '切换工作区与会话' },
+  { key: 'memory', label: '记忆', hint: '读写长期记忆' },
+  { key: 'schedule', label: '定时', hint: '创建与管理定时任务' },
+  { key: 'collab', label: '协作', hint: '和其他助手互通' },
+  { key: 'files', label: '文件', hint: '读写工作区文件' },
+]
+
+export function BotWorkspaceView(props: {
+  bot: BotProfile
+  bots: BotProfile[]
+  channels: ChannelStatusSnapshot[]
+  overview: AppOverview | null
+  dshStatus: DshStatusSnapshot | null
+  mcpStatus: McpStatusSnapshot | null
+  dshLogs: string[]
+  memories: MemoryEntryMeta[]
+  schedules: MergedScheduleEntry[]
+  logs: AuditEntry[]
+  policy: PolicyConfig | null
+  translator: TranslatorConfigView | null
+  onRefresh: () => Promise<void>
+  onToast: (msg: string, isError?: boolean) => void
+  onJump: (tab: 'overview' | 'wecom' | 'bots' | 'security') => void
+  onEditBot: () => void
+  initialTab?: BotTabId
+}) {
+  const [tab, setTab] = useState<BotTabId>(props.initialTab ?? 'chat')
+  const { bot } = props
+  const avatar = resolveAvatar(bot.avatar.avatarId)
+  const botChannels = props.channels.filter((c) => c.defaultBotId === bot.id)
+  const wecomOnline = botChannels.some((c) => c.state === 'connected')
+  const executorOnline = props.dshStatus?.state === 'connected'
+  const online = wecomOnline && executorOnline
+  const pending = props.overview?.pendingApprovals ?? []
+  const botSchedules = props.schedules.filter((s) => !s.binding || s.binding.botId === bot.id)
+  const translatorReady = Boolean(props.translator?.enabled && props.translator.hasApiKey)
+
+  return (
+    <div className="bot-workspace">
+      <header className="bot-header">
+        <img className="bot-header-avatar" src={avatar.src} alt={`${bot.name} 的头像：${avatar.name}`} />
+        <div className="bot-header-main">
+          <div className="db-row">
+            <h1 className="bot-header-name">{bot.name}</h1>
+            <span className={`online-pill ${online ? 'is-online' : ''}`}>
+              <span className={`db-dot ${online ? 'db-dot-connected' : 'db-dot-disconnected'}`} />
+              {online ? '在线' : '待连接'}
+            </span>
+            {bot.isMain && <span className="db-badge db-badge-blue">主助手</span>}
+          </div>
+          <p className="bot-header-desc">
+            {bot.description || bot.role || '在企微里和它说话，它会指挥执行器干活。'}
+          </p>
+        </div>
+        <div className="db-row">
+          <button type="button" className="db-btn db-btn-sm" onClick={() => void props.onRefresh()} aria-label="刷新状态">
+            <RefreshCw size={13} />
+          </button>
+          <button type="button" className="db-btn db-btn-sm" onClick={props.onEditBot}>
+            <Pencil size={13} /> 编辑人设
+          </button>
+        </div>
+      </header>
+
+      <nav className="bot-tabs" aria-label={`${bot.name} 的功能页签`}>
+        {BOT_TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            className={`bot-tab ${tab === t.id ? 'is-active' : ''}`}
+            aria-pressed={tab === t.id}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+            {t.id === 'approvals' && pending.length > 0 && <span className="bot-tab-badge">{pending.length}</span>}
+          </button>
+        ))}
+      </nav>
+
+      <section className="bot-panel">
+        {tab === 'chat' && (
+          <div className="quiet-col">
+            <p className="quiet-lead">
+              {online
+                ? `已经就绪。在企微里给${bot.name}发消息，说人话派活就行，比如「去 camera 项目把水平仪 bug 修了」。`
+                : `还差连接：${!executorOnline ? '执行器未在线' : ''}${!executorOnline && !wecomOnline ? '、' : ''}${!wecomOnline ? '企微机器人未连上这个助手' : ''}。连好后就能在企微里派活。`}
+            </p>
+            <div className="quiet-rows">
+              <div className="quiet-row">
+                <span>执行器</span>
+                <span className={executorOnline ? 'quiet-ok' : 'quiet-muted'}>{executorOnline ? '在线' : '离线'}</span>
+              </div>
+              <div className="quiet-row">
+                <span>企微机器人</span>
+                <span className={wecomOnline ? 'quiet-ok' : 'quiet-muted'}>
+                  {botChannels.length === 0 ? '未绑定' : wecomOnline ? '在线' : '未连接'}
+                </span>
+              </div>
+              <div className="quiet-row">
+                <span>理解模型</span>
+                <span className={translatorReady ? 'quiet-ok' : 'quiet-muted'}>{translatorReady ? '已就绪' : '未配置，走规则匹配'}</span>
+              </div>
+            </div>
+
+            {pending.length > 0 && (
+              <div className="approval-row">
+                <ShieldCheck size={18} />
+                <div className="approval-row-main">
+                  <strong>需要你的确认</strong>
+                  <span>{pending[0].title} — {pending[0].reason}</span>
+                </div>
+                <span className="db-kpi-hint">在企微里回复即可确认{pending.length > 1 ? `，共 ${pending.length} 条` : ''}</span>
+              </div>
+            )}
+
+            <div className="chat-hint-input" aria-disabled="true">
+              在企微里发消息和{bot.name}对话，桌面端这里看状态与设置
+            </div>
+            {!online && (
+              <div className="db-row">
+                <button type="button" className="db-btn db-btn-primary" onClick={() => props.onJump('overview')}>
+                  去完成连接
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'schedules' && (
+          <SchedulesView
+            schedules={botSchedules}
+            bots={props.bots}
+            channels={props.channels}
+            dshConnected={executorOnline}
+            onRefresh={props.onRefresh}
+            onToast={props.onToast}
+          />
+        )}
+
+        {tab === 'memory' && (
+          <MemoryView
+            key={bot.id}
+            memories={props.memories}
+            bots={props.bots}
+            onRefresh={props.onRefresh}
+            onToast={props.onToast}
+            initialBotFilter={bot.id}
+          />
+        )}
+
+        {tab === 'skills' && (
+          <div className="quiet-col">
+            <p className="quiet-lead">技能说明书系统还没上线。现在能控制的是{bot.name}被授权的工具组，改动在编辑人设里。</p>
+            <div className="quiet-rows">
+              {TOOL_GROUP_LABELS.map((g) => (
+                <div className="quiet-row" key={g.key}>
+                  <span>{g.label}<span className="quiet-row-hint">{g.hint}</span></span>
+                  <span className={bot.toolGroups[g.key] ? 'quiet-ok' : 'quiet-muted'}>
+                    {bot.toolGroups[g.key] ? '已开启' : '未开启'}
+                  </span>
+                </div>
+              ))}
+              <div className="quiet-row">
+                <span>权限档位</span>
+                <span className="quiet-muted">{bot.permissionPreset}</span>
+              </div>
+            </div>
+            <div>
+              <button type="button" className="db-btn" onClick={props.onEditBot}>编辑人设调整授权</button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'connectors' && (
+          <div className="quiet-col">
+            <p className="quiet-lead">连接器是{bot.name}对外收发和理解消息的通道。</p>
+            <div className="quiet-rows">
+              {botChannels.length === 0 ? (
+                <div className="quiet-row"><span>企微机器人</span><span className="quiet-muted">未绑定</span></div>
+              ) : (
+                botChannels.map((c) => (
+                  <div className="quiet-row" key={c.id}>
+                    <span>企微机器人 · {c.name}</span>
+                    <span className={c.state === 'connected' ? 'quiet-ok' : 'quiet-muted'}>
+                      {c.state === 'connected' ? '在线' : c.healthSummary || '未连接'}
+                    </span>
+                  </div>
+                ))
+              )}
+              <div className="quiet-row">
+                <span>理解模型{props.translator ? ` · ${props.translator.provider} / ${props.translator.model}` : ''}</span>
+                <span className={translatorReady ? 'quiet-ok' : 'quiet-muted'}>{translatorReady ? '已就绪' : '未配置'}</span>
+              </div>
+              <div className="quiet-row">
+                <span>执行器连接</span>
+                <span className={executorOnline ? 'quiet-ok' : 'quiet-muted'}>{executorOnline ? '在线' : '离线'}</span>
+              </div>
+            </div>
+            <div className="db-row">
+              <button type="button" className="db-btn" onClick={() => props.onJump('wecom')}>管理企微机器人</button>
+              <button type="button" className="db-btn" onClick={() => props.onJump('overview')}>配置理解模型</button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'executor' && (
+          <DshConnectionView
+            dshStatus={props.dshStatus}
+            mcpStatus={props.mcpStatus}
+            logs={props.dshLogs}
+            onRefresh={props.onRefresh}
+            onToast={props.onToast}
+          />
+        )}
+
+        {tab === 'approvals' && (
+          <div className="quiet-col">
+            {pending.length === 0 ? (
+              <p className="quiet-lead">现在没有等你确认的操作。危险动作出现时会在这里和企微里同时提醒，你在企微里回复即可批准或拒绝。</p>
+            ) : (
+              <>
+                <p className="quiet-lead">有 {pending.length} 条操作等你确认，在企微里回复即可。</p>
+                <div className="quiet-rows">
+                  {pending.map((a) => (
+                    <div className="quiet-row" key={a.id}>
+                      <span>{a.title}<span className="quiet-row-hint">{a.reason}</span></span>
+                      <span className="quiet-muted">{formatTime(a.createdAt)}</span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+            {props.policy && (
+              <p className="db-kpi-hint">审批超时 {props.policy.approvalTimeoutSecs} 秒，超时自动放弃。策略在高级设置里调整。</p>
+            )}
+          </div>
+        )}
+
+        {tab === 'activity' && (
+          <div className="quiet-col">
+            {props.logs.length === 0 ? (
+              <p className="quiet-lead">还没有活动记录。派活、切换项目和审批结果会记在这里。</p>
+            ) : (
+              <div className="quiet-rows">
+                {props.logs.slice(0, 30).map((l, i) => (
+                  <div className="quiet-row" key={`${l.ts}-${i}`}>
+                    <span>{l.summary}<span className="quiet-row-hint">{l.actor} · {l.category}</span></span>
+                    <span className="quiet-muted">{formatTime(l.ts)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
