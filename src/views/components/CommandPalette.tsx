@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { CornerDownLeft, Search } from 'lucide-react'
+import { Modal } from './Modal'
 
 export interface PaletteItem {
   id: string
@@ -14,65 +16,69 @@ export function CommandPalette(props: {
   onClose: () => void
 }) {
   const [query, setQuery] = useState('')
-
-  useEffect(() => {
-    if (props.open) setQuery('')
-  }, [props.open])
-
+  const [active, setActive] = useState(0)
+  const list = useRef<HTMLDivElement>(null)
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    if (!q) return props.items
-    return props.items.filter(
-      (i) =>
-        i.title.toLowerCase().includes(q) ||
-        i.group.toLowerCase().includes(q) ||
-        (i.subtitle?.toLowerCase().includes(q) ?? false),
+    return props.items.filter((item) =>
+      [item.title, item.group, item.subtitle].some((value) => value?.toLowerCase().includes(q)),
     )
   }, [props.items, query])
+  const index = Math.min(active, filtered.length - 1)
+  useEffect(() => {
+    if (!props.open) {
+      setQuery('')
+      setActive(0)
+    }
+  }, [props.open])
+  useEffect(() => {
+    list.current?.children[index]?.scrollIntoView({ block: 'nearest' })
+  }, [index, query])
 
   if (!props.open) return null
+  const select = (item: PaletteItem) => {
+    props.onClose()
+    item.action()
+  }
 
   return (
-    <div className="db-modal-backdrop" onClick={props.onClose}>
-      <div className="db-modal" style={{ width: 'min(520px, 100%)', padding: 12 }} onClick={(e) => e.stopPropagation()}>
-        <input
-          className="db-input"
-          autoFocus
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索页面、操作、Bot、记忆…"
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') props.onClose()
-            if (e.key === 'Enter' && filtered[0]) {
-              filtered[0].action()
-              props.onClose()
-            }
-          }}
-        />
-        <div className="db-list" style={{ maxHeight: 320 }}>
-          {filtered.length === 0 ? (
-            <div className="db-kpi-hint" style={{ padding: 16, textAlign: 'center' }}>没有匹配项</div>
-          ) : (
-            filtered.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className="db-list-item"
-                onClick={() => {
-                  item.action()
-                  props.onClose()
-                }}
-              >
-                <div className="db-row-between">
-                  <strong>{item.title}</strong>
-                  <span className="db-badge">{item.group}</span>
-                </div>
-                {item.subtitle && <div className="db-kpi-hint">{item.subtitle}</div>}
-              </button>
-            ))
-          )}
+    <Modal label="快速搜索" onClose={props.onClose}>
+      <div className="db-modal command-palette">
+        <div className="palette-field">
+          <Search size={18} />
+          <input data-initial-focus role="combobox" aria-label="快速搜索" aria-controls="palette-list"
+            aria-expanded="true" aria-activedescendant={index >= 0 ? `item-${index}` : undefined}
+            value={query} placeholder="搜索 Bot、页面或操作…"
+            onChange={(e) => { setQuery(e.target.value); setActive(0) }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || !filtered.length) return
+              if (e.key === 'Enter') {
+                // Focus returns to the launcher. Prevent this key from clicking it again.
+                e.preventDefault()
+                select(filtered[index])
+              }
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault()
+                setActive((index + (e.key === 'ArrowDown' ? 1 : -1) + filtered.length) % filtered.length)
+              }
+            }}
+          />
+          <button className="db-kbd" onClick={props.onClose}>Esc</button>
         </div>
+        <div role="listbox" id="palette-list" aria-label="搜索结果" className="db-list" ref={list}>
+          {filtered.map((item, i) => (
+            <button key={item.id} type="button" role="option" id={`item-${i}`} tabIndex={-1}
+              aria-selected={index === i} className={`db-list-item ${index === i ? 'is-active' : ''}`}
+              onMouseDown={(e) => e.preventDefault()} onClick={() => select(item)}>
+              <span className="palette-group">{item.group}</span>
+              <span>{item.title}</span>
+              {index === i && <CornerDownLeft size={15} />}
+            </button>
+          ))}
+        </div>
+        {!filtered.length && <div className="db-empty">没有匹配的页面或操作</div>}
+        <div className="palette-footer">↑ ↓ 选择　 Enter 打开</div>
       </div>
-    </div>
+    </Modal>
   )
 }

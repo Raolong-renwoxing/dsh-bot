@@ -2,9 +2,15 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" href="/src-tauri/icons/32x32.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light" />
-    <style>html { background: #faf4e8; }</style>
+    <meta name="color-scheme" content="dark light" />
+    <style>html { background: #101011; } html[data-theme="light"] { background: #fff; }</style>
+    <script>
+      try {
+        if (localStorage.getItem('dsh.theme') === 'light') document.documentElement.dataset.theme = 'light'
+      } catch {}
+    </script>
     <title>DSH Bot</title>
   </head>
   <body>

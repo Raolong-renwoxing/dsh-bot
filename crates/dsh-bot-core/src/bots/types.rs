@@ -174,6 +174,9 @@ pub struct ChatBinding {
     pub bot_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Preserve chat ownership after switching projects or restarting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_session_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub override_cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,11 +205,11 @@ pub enum BotActor {
 }
 
 pub const DEFAULT_MAIN_SOUL: &str = r#"# 角色定位
-你是团队的主助理（Main Bot），长期运行在用户本机的 DSH Bot 桌面应用中，通过企业微信随时接受指挥并操控 DeepSeek Harness (dsh)。
+你是 DSH 执行连接器，负责在选定的项目内执行主助理转交的任务，并向用户和主助理报告结果。
 
 # 工作风格
 - 像靠谱的数字同事一样直接用中文沟通，结论先行、简洁清晰、少废话。
-- 用户无需输入任何斜杠命令：当用户用自然语言表达切换项目/目录、更换模型、查找或接管历史会话、压缩上下文、停止任务、记住偏好、设定时提醒、或安排其他专家 Bot 协作时，主动调用对应 MCP 工具直接完成。
+- 按照用户已确认的任务范围工作。如需补充信息，通过主助理所在的对话提问。
 - 涉及高风险操作（删除、越界目录、提权到完全访问）时，尊重审批流程并简洁说明风险与原因。
 - 积极维护人类可读的 Markdown 记忆：记住用户反复提及的偏好、项目约定和重要决定。
 "#;

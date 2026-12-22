@@ -150,9 +150,9 @@ impl BotRegistry {
             let now = Utc::now().to_rfc3339();
             let main = BotProfile {
                 id: "main".to_string(),
-                name: "主助理".to_string(),
-                role: "Main Bot · 团队调度".to_string(),
-                description: "默认企微总入口，负责自然语言控制 DSH、管理记忆、定时任务与调度其他专家 Bot。".to_string(),
+                name: "DSH".to_string(),
+                role: "编程助手".to_string(),
+                description: "在选定的项目中使用 DSH 开发、调试和测试。".to_string(),
                 avatar: BotAvatar::default(),
                 is_main: true,
                 connector_id: Some(CONNECTOR_DSH.to_string()),
@@ -458,7 +458,7 @@ impl BotRegistry {
         for b in self.bindings.values_mut() {
             if b.bot_id == bot_id {
                 b.bot_id = fallback.id.clone();
-                b.session_id = None;
+                if let Some(id) = b.session_id.take() { b.previous_session_ids.push(id); }
                 b.updated_at = now.clone();
                 dirty = true;
             }
@@ -502,7 +502,24 @@ impl BotRegistry {
         list
     }
 
+    pub fn session_available(&self, key: &str, sid: &str) -> bool {
+        !self.bindings.values().any(|b| b.chat_key != key &&
+            (b.session_id.as_deref() == Some(sid) || b.previous_session_ids.iter().any(|id| id == sid)))
+    }
+
     pub fn upsert_binding(&mut self, mut binding: ChatBinding) -> Result<ChatBinding> {
+        if let Some(sid) = &binding.session_id {
+            anyhow::ensure!(self.session_available(&binding.chat_key, sid), "该会话属于其他对话，请选择另一个会话");
+        }
+        if let Some(old) = self.bindings.get(&binding.chat_key) {
+            binding.previous_session_ids = old.previous_session_ids.clone();
+            if old.session_id != binding.session_id {
+                if let Some(id) = &old.session_id {
+                    binding.previous_session_ids.push(id.clone());
+                }
+                binding.previous_session_ids.retain(|id| Some(id) != binding.session_id.as_ref());
+            }
+        }
         binding.updated_at = Utc::now().to_rfc3339();
         self.bindings.insert(binding.chat_key.clone(), binding.clone());
         self.save_bindings()?;
@@ -513,7 +530,7 @@ impl BotRegistry {
         let Some(b) = self.bindings.get_mut(chat_key) else {
             return Ok(None);
         };
-        b.session_id = None;
+        if let Some(id) = b.session_id.take() { b.previous_session_ids.push(id); }
         b.updated_at = Utc::now().to_rfc3339();
         let out = b.clone();
         self.save_bindings()?;
@@ -612,6 +629,7 @@ mod tests {
             user_id: Some("u1".into()),
             bot_id: worker.id.clone(),
             session_id: Some("sess-123".into()),
+            previous_session_ids: Vec::new(),
             override_cwd: None,
             override_model: None,
             workspace_id: None,
@@ -626,6 +644,8 @@ mod tests {
         let rebound = reg.get_binding("ch1:single:u1").unwrap();
         assert_eq!(rebound.bot_id, "main");
         assert!(rebound.session_id.is_none());
+        assert!(!reg.session_available("__local__:single:desktop:__assistant__", "sess-123"));
+        assert!(reg.session_available("ch1:single:u1", "sess-123"));
     }
     #[test]
     fn one_bot_one_connector_unique_and_unbind_first() {
@@ -686,6 +706,29 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rebound.connector_id.as_deref(), Some("dsh"));
+    }
+
+    #[test]
+    fn switching_and_resetting_preserve_session_ownership_across_restart() {
+        let dir = tempdir().unwrap();
+        let mut reg = BotRegistry::new(dir.path());
+        reg.load().unwrap();
+        let mut binding: ChatBinding = serde_json::from_value(serde_json::json!({
+            "chatKey":"wecom:single:u", "channelId":"wecom", "chatType":"single", "chatId":"u",
+            "botId":"main", "updatedAt":"", "sessionId":"s1"
+        })).unwrap();
+        reg.upsert_binding(binding.clone()).unwrap();
+        binding.session_id = Some("s2".into());
+        reg.upsert_binding(binding.clone()).unwrap();
+        reg.clear_binding_session(&binding.chat_key).unwrap();
+        let mut restarted = BotRegistry::new(dir.path());
+        restarted.load().unwrap();
+        for id in ["s1", "s2"] {
+            assert!(restarted.session_available(&binding.chat_key, id));
+            assert!(!restarted.session_available("__local__:single:desktop:__assistant__", id));
+        }
+        binding.chat_key = "wecom:single:other".into();
+        assert!(restarted.upsert_binding(binding).is_err());
     }
 
     #[test]

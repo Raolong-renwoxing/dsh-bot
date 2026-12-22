@@ -1,3 +1,5 @@
+import { usePage } from './ChoiceCard'
+import { Modal } from './Modal'
 import { useEffect, useState } from 'react'
 import { Folder, ArrowUp, FolderOpen } from 'lucide-react'
 import { api } from '../../lib/api'
@@ -27,22 +29,30 @@ export function DirectoryBrowserModal(props: {
   }
 
   useEffect(() => {
-    if (props.open) void load(props.initialPath)
+    if (props.open) {
+      setListing(null)
+      void load(props.initialPath)
+    }
   }, [props.open, props.initialPath])
 
+  const page = usePage(listing?.entries ?? [], listing?.path ?? '')
   if (!props.open) return null
 
   const openNative = async () => {
-    const picked = await api.pickNativeFolder()
-    if (picked) {
-      props.onSelect(picked)
-      props.onClose()
+    try {
+      const picked = await api.pickNativeFolder()
+      if (picked) {
+        props.onSelect(picked)
+        props.onClose()
+      }
+    } catch (err) {
+      setError(String(err))
     }
   }
 
   return (
-    <div className="db-modal-backdrop" onClick={props.onClose}>
-      <div className="db-modal" onClick={(e) => e.stopPropagation()}>
+    <Modal label="选择工作目录" onClose={props.onClose}>
+      <div className="db-modal">
         <div className="db-row-between">
           <strong>选择工作目录</strong>
           <div className="db-row">
@@ -62,13 +72,15 @@ export function DirectoryBrowserModal(props: {
             <ArrowUp size={13} /> 上一级
           </button>
           <span className="db-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {listing?.path ?? '加载中…'}
+            {listing?.path ?? (loading ? '加载中…' : '无法读取目录')}
           </span>
         </div>
-        <div className="db-list" style={{ maxHeight: 300 }}>
-          {listing?.entries.map((e) => (
+        <div ref={page.list} className="db-list" style={{ maxHeight: 300 }}>
+          {!loading && listing?.entries.length === 0 && <div className="db-empty">当前目录没有子文件夹</div>}
+          {page.visible.map((e) => (
             <button
               key={e.path}
+              disabled={loading}
               type="button"
               className="db-list-item"
               onClick={() => void load(e.path)}
@@ -80,11 +92,12 @@ export function DirectoryBrowserModal(props: {
             </button>
           ))}
         </div>
+        {page.pager}
         <div className="db-row" style={{ justifyContent: 'flex-end' }}>
           <button className="db-btn" onClick={props.onClose}>取消</button>
           <button
             className="db-btn db-btn-primary"
-            disabled={!listing?.path}
+            disabled={!listing?.path || loading}
             onClick={() => {
               if (listing?.path) {
                 props.onSelect(listing.path)
@@ -96,6 +109,6 @@ export function DirectoryBrowserModal(props: {
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   )
 }

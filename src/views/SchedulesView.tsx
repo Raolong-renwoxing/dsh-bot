@@ -1,9 +1,11 @@
+import { Modal } from './components/Modal'
 import { useState } from 'react'
 import { Plus, Play, Pause, Trash2 } from 'lucide-react'
 import { api, formatTime } from '../lib/api'
 import type { BotProfile, ChannelStatusSnapshot, MergedScheduleEntry } from '../lib/types'
 
 export function SchedulesView(props: {
+  botId: string
   schedules: MergedScheduleEntry[]
   bots: BotProfile[]
   channels: ChannelStatusSnapshot[]
@@ -12,6 +14,7 @@ export function SchedulesView(props: {
   onToast: (msg: string, isError?: boolean) => void
 }) {
   const [creating, setCreating] = useState(false)
+  const channel = props.channels.find((c) => c.defaultBotId === props.botId) ?? props.channels[0]
   const [draft, setDraft] = useState({
     title: '',
     prompt: '',
@@ -19,9 +22,9 @@ export function SchedulesView(props: {
     time: '09:00',
     expression: '0 9 * * *',
     everySeconds: 3600,
-    botId: props.bots[0]?.id ?? 'main',
-    channelId: props.channels[0]?.id ?? '',
-    chatId: props.channels[0]?.lastKnownChatId ?? '',
+    botId: props.botId,
+    channelId: channel?.id ?? '',
+    chatId: channel?.lastKnownChatId ?? '',
     pushMode: 'summary' as 'summary' | 'full' | 'silent',
   })
 
@@ -58,8 +61,8 @@ export function SchedulesView(props: {
     <div className="db-col">
       <div className="db-row-between">
         <div>
-          <strong>定时任务与企微主动推送</strong>
-          <div className="db-kpi-hint">复用 DSH 原生 schedule 服务，任务执行完毕后自动把结果推送到绑定的企微聊天。</div>
+          <strong>定时任务</strong>
+          <div className="db-kpi-hint">按计划执行指令，并将结果推送到指定的企微会话。</div>
         </div>
         <button className="db-btn db-btn-primary" disabled={!props.dshConnected} onClick={() => setCreating(true)}>
           <Plus size={13} /> 新建定时任务
@@ -67,7 +70,7 @@ export function SchedulesView(props: {
       </div>
 
       {!props.dshConnected ? (
-        <div className="db-alert db-alert-warn">请先在「DSH 连接」页连接到 dsh web，以管理定时任务。</div>
+        <div className="db-alert db-alert-warn">请先连接执行器，再管理定时任务。</div>
       ) : props.schedules.length === 0 ? (
         <div className="db-empty">暂无定时任务</div>
       ) : (
@@ -125,8 +128,8 @@ export function SchedulesView(props: {
       )}
 
       {creating && (
-        <div className="db-modal-backdrop" onClick={() => setCreating(false)}>
-          <div className="db-modal" onClick={(e) => e.stopPropagation()}>
+        <Modal label="新建定时任务" onClose={() => setCreating(false)}>
+          <div className="db-modal">
             <strong>新建定时任务</strong>
             <div className="db-form-grid">
               <div className="db-field">
@@ -190,7 +193,7 @@ export function SchedulesView(props: {
               <button className="db-btn db-btn-primary" onClick={() => void handleCreate()}>创建</button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   )

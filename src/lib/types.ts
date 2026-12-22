@@ -60,6 +60,8 @@ export interface ChannelStatusSnapshot {
   reconnectAttempts: number
   autoReconnectPaused: boolean
   lastKnownChatId?: string
+  directChatIds: string[]
+  desktopChatId?: string | null
 }
 
 export interface BotProfile {
@@ -152,7 +154,7 @@ export interface AuditEntry {
   category: string
   actor: string
   summary: string
-  detail?: { botId?: string; sessionId?: string; chatKey?: string }
+  detail?: { botId?: string; sessionId?: string; chatKey?: string; messageId?: string; guideId?: string }
 }
 
 export interface CatalogsView {
@@ -161,7 +163,45 @@ export interface CatalogsView {
   workspaces: Array<{ id?: string; name: string; path: string; source: string }>
 }
 
+export interface DesktopSession {
+  botId: string
+  sessionId: string
+  title: string
+  cwd: string | null
+  permissionPreset: string | null
+  planMode: boolean | null
+  planPending: boolean
+  running: boolean
+  children: string[]
+}
+
+export type SessionAction =
+  | { kind: 'new'; path: string; permission: PermissionPresetId; confirmed: true }
+  | { kind: 'permission'; preset: PermissionPresetId; previous: string | null; confirmed: true }
+  | { kind: 'plan'; enabled: boolean }
+  | { kind: 'rename'; title: string }
+
+export interface DshSkill {
+  name: string
+  description: string
+  whenToUse?: string | null
+}
+
+export interface DesktopGuide {
+  id: string
+  botId: string
+  question: string
+  canBack: boolean
+  multiSelect?: boolean
+  selected?: number[]
+  options: Array<[string, string]>
+}
+
 export interface AppOverview {
+  desktopGuides: DesktopGuide[]
+  desktopChatKeys: Record<string, string>
+  pendingQuestions: Array<Omit<DesktopGuide, 'botId' | 'canBack'> & { chatKey: string }>
+  desktopSessions: DesktopSession[]
   dsh: DshStatusSnapshot
   mcp: McpStatusSnapshot
   channels: ChannelStatusSnapshot[]
@@ -169,7 +209,7 @@ export interface AppOverview {
   schedulesCount: number
   activeSchedulesCount: number
   pendingApprovals: Array<{ id: string; chatKey: string; title: string; reason: string; createdAt: string }>
-  pendingRouteConfirmations: Array<{ confirmId: string; botId: string; heading: string; guardOverride: boolean }>
+  pendingRouteConfirmations: Array<{ confirmId: string; botId: string; heading: string; guardOverride: boolean; reopenQuote?: boolean; canBack?: boolean }>
   pendingQuestionsCount: number
   runningSessions: Array<{ sessionId: string; title: string; cwd?: string | null; state: string; updatedAt?: string | null }>
   recentAudit: AuditEntry[]

@@ -65,6 +65,22 @@ pub struct DshSessionSummary {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub active: bool,
+    #[serde(default)]
+    pub is_subagent: bool,
+    pub parent_session_id: Option<String>,
+    pub permission_preset: Option<String>,
+    pub plan_mode: Option<bool>,
+    #[serde(default)]
+    pub plan_pending: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DshSkill {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub when_to_use: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

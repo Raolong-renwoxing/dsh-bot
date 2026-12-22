@@ -18,6 +18,7 @@ impl CardLimits {
     pub const FIELD_VALUE: usize = 26;
     pub const BUTTON_TEXT: usize = 10;
     pub const BUTTONS: usize = 6;
+    pub const PAGE: usize = 10;
     pub const FIELDS: usize = 6;
     pub const LINKS: usize = 3;
 }
@@ -567,7 +568,24 @@ pub fn to_wecom_template_card(card: &SimpleTemplateCardSpec) -> Value {
         .collect();
 
     let mut obj = serde_json::Map::new();
-    obj.insert("card_type".into(), json!("button_interaction"));
+    // Completed cards are notices. WeCom expects real buttons on interaction cards.
+    if buttons.is_empty() {
+        obj.insert("card_type".into(), json!("text_notice"));
+        // WeCom requires a URL or mini-program action on a text notice.
+        // Never put a local workspace, session or account identifier in the URL.
+        obj.insert("card_action".into(), json!({"type": 1, "url": "https://work.weixin.qq.com/"}));
+    } else {
+        obj.insert("card_type".into(), json!("button_interaction"));
+        obj.insert("button_list".into(), Value::Array(buttons));
+        if !card.selection.is_empty() {
+            let options: Vec<_> = card.selection.iter().map(|option| json!({
+                "id": option.key, "text": clip_text(&option.text, 16)
+            })).collect();
+            obj.insert("button_selection".into(), json!({
+                "title": "选择一项", "question_key": card.task_id, "option_list": options
+            }));
+        }
+    }
     if card.source_desc.is_some() || card.danger {
         obj.insert(
             "source".into(),
@@ -599,7 +617,6 @@ pub fn to_wecom_template_card(card: &SimpleTemplateCardSpec) -> Value {
         obj.insert("jump_list".into(), Value::Array(links));
     }
     obj.insert("task_id".into(), json!(card.task_id));
-    obj.insert("button_list".into(), Value::Array(buttons));
     Value::Object(obj)
 }
 
@@ -625,6 +642,20 @@ pub fn build_card_fallback_markdown(card: &SimpleTemplateCardSpec) -> String {
         }
     }
     lines.push(String::new());
+    if card.actions.first().is_some_and(|a| a.key.starts_with("question:")) {
+        for (i, action) in card.actions.iter().enumerate() {
+            let number = (i + 1).to_string();
+            let label = card.fields.iter().find(|f| f.key == number)
+                .map(|f| &f.value).unwrap_or(&action.text);
+            lines.push(format!("{number}. {label}"));
+        }
+        lines.push("回复编号选择，或回复「取消」。".into());
+        return lines.join("\n");
+    }
+    if card.actions.first().is_some_and(|a| a.key.starts_with("approval:")) {
+        lines.push("回复「批准」或「拒绝」。".into());
+        return lines.join("\n");
+    }
     for (i, a) in card.actions.iter().enumerate() {
         lines.push(format!("{}. 回复「{}」", i + 1, a.text));
     }

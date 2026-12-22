@@ -87,8 +87,13 @@ impl GuideOption {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterOpen { Permissions, Plans, Skills }
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuideState {
+    pub after_open: Option<AfterOpen>,
+    pub view_id: String,
     pub step: GuideStep,
     pub workspace: Option<WorkspaceRef>,
     pub session_mode: Option<SessionMode>,
@@ -96,6 +101,7 @@ pub struct GuideState {
     pub model: ModelChoice,
     pub effort: EffortChoice,
     pub task: Option<String>,
+    pub attachment_paths: Vec<String>,
     pub options: Vec<GuideOption>,
     pub history: Vec<GuideStep>,
     pub expires_at: std::time::Instant,
@@ -104,6 +110,8 @@ pub struct GuideState {
 impl Default for GuideState {
     fn default() -> Self {
         Self {
+            after_open: None,
+            view_id: String::new(),
             step: GuideStep::Project,
             workspace: None,
             session_mode: None,
@@ -111,6 +119,7 @@ impl Default for GuideState {
             model: ModelChoice::Unknown,
             effort: EffortChoice::Unknown,
             task: None,
+            attachment_paths: Vec::new(),
             options: Vec::new(),
             history: Vec::new(),
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(600),
@@ -208,7 +217,10 @@ impl GuideState {
                 self.session_mode = None;
                 self.session = None;
             }
-            GuideStep::SessionPick => self.session = None,
+            GuideStep::SessionPick => {
+                self.session = None;
+                self.session_mode = Some(SessionMode::History);
+            }
             GuideStep::Model => {
                 self.model = ModelChoice::Unknown;
                 self.effort = EffortChoice::Unknown;

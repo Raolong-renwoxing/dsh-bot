@@ -41,6 +41,9 @@ pub struct ChannelStatusSnapshot {
     pub auto_reconnect_paused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_known_chat_id: Option<String>,
+    #[serde(default)]
+    pub direct_chat_ids: Vec<String>,
+    pub desktop_chat_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +148,8 @@ pub struct SimpleTemplateCardSpec {
     pub body: Option<String>,
     pub task_id: String,
     pub actions: Vec<TemplateCardAction>,
+    #[serde(default)]
+    pub selection: Vec<TemplateCardAction>,
     pub source_desc: Option<String>,
     pub source_desc_color: Option<u8>,
     pub danger: bool,

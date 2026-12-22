@@ -1,3 +1,13 @@
+pub(crate) mod cards;
+use cards::{parse_key as parse_route_card_key, Action as CardAction};
+mod desktop;
+mod quotes;
+mod harness;
+use harness::{surface_id, ASSISTANT, LOCAL};
+#[cfg(test)]
+use harness::MAIN_CHAT;
+pub use desktop::{DesktopGuide, DesktopSession, SessionAction};
+
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -29,10 +39,9 @@ use crate::gateway::audit::{build_timeline_summary, AuditEntry, AuditLog};
 use crate::gateway::escape::{parse_escape_command, EscapeCommand};
 use crate::gateway::habits::{extract_habits, habit_summary, render_habits, HABIT_TOPIC};
 use crate::gateway::guide::{
-    parse_guide_reply, EffortChoice, GuideOption, GuideReply, GuideState, GuideStep, ModelChoice,
+    parse_guide_reply, AfterOpen, EffortChoice, GuideOption, GuideReply, GuideState, GuideStep, ModelChoice,
     SessionMode, EFFORT_LEVELS,
 };
-use crate::gateway::merge::{ChatMessageMerger, MergedSubmission};
 use crate::gateway::questions::{QuestionBroker, QuestionOption, QuestionOutcome, QuestionPromptItem};
 use crate::gateway::routing::{
     is_option_reply, looks_like_routing, parse_confirmation_reply, parse_dispatch_confirmation,
@@ -43,7 +52,7 @@ use crate::gateway::source::{
     MessageSource, QuoteResolution, SentMessage, SentRegistry, CONTROL_LABEL,
 };
 use crate::gateway::stream::{PendingDelegationReport, StreamDispatcher};
-use crate::gateway::translator::{PendingCandidateRef, TranslatorClient, TranslatorTestResult};
+use crate::gateway::translator::{TranslatorClient, TranslatorTestResult};
 use crate::gateway::workspace_guard::{
     resolve_effective_cwd, same_directory, WorkspaceCandidate,
 };
@@ -51,7 +60,7 @@ use crate::memory::{MemoryAddress, MemoryScope, MemoryStore};
 use crate::schedule::bridge::format_schedule_push_markdown;
 use crate::schedule::ScheduleBridge;
 use crate::wecom::{
-    format_error_block, ChannelStatusSnapshot, SimpleTemplateCardSpec, TemplateCardAction,
+    ChannelStatusSnapshot, SimpleTemplateCardSpec, TemplateCardAction,
     TemplateCardField, WeComCallbacks, WeComCardEvent, WeComChannel, WeComEnterChatEvent,
     WeComInboundMessage, WeComQrManager,
 };
@@ -79,7 +88,11 @@ pub struct AppOverview {
     pub pending_approvals: Vec<PendingApprovalView>,
     pub pending_route_confirmations: Vec<PendingRouteView>,
     pub running_sessions: Vec<RunningSessionView>,
+    pub desktop_sessions: Vec<DesktopSession>,
+    pub desktop_guides: Vec<DesktopGuide>,
     pub pending_questions_count: usize,
+    pub pending_questions: Vec<crate::gateway::questions::QuestionView>,
+    pub desktop_chat_keys: HashMap<String,String>,
     pub recent_audit: Vec<AuditEntry>,
     pub memory_count: usize,
     pub data_dir: String,
@@ -121,6 +134,7 @@ pub struct WeComChannelUpsertInput {
     pub group_allow_from: Option<Vec<String>>,
     pub allow_all_users: Option<bool>,
     pub allowed_user_ids: Option<Vec<String>>,
+    pub desktop_chat_id: Option<String>,
 }
 
 /// What the settings UI may see: never the full API key.
@@ -187,6 +201,7 @@ impl TranslatorConfigView {
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // legacy pending variants kept for in-flight confirmations
 enum PendingRouteCandidate {
+    Tool(harness::Tool),
     Workspace(WorkspaceRef),
     Session(SessionRef),
     Model(ModelRef),
@@ -194,6 +209,8 @@ enum PendingRouteCandidate {
     NewSession,
     /// Deliver an approved task directly to the currently bound session.
     SendTask,
+    QuotedTask { session: String, path: String },
+    ReopenQuote(WorkspaceRef, Vec<String>),
     Control { ops: ControlOps, model: Option<(String, String, String)> },
     /// Final guided-open-session plan, all four elements collected.
     Guide(GuideState),
@@ -205,20 +222,21 @@ struct PendingRouteConfirmation {
     confirm_id: String,
     candidates: Vec<PendingRouteCandidate>,
     task: Option<String>,
+    attachment_paths: Vec<String>,
     /// Kept for audit/debug context; delivery uses `task` only.
     #[allow(dead_code)]
     original_text: String,
+    original_message_id: String,
     /// True when the user is confirming a workspace outside the
     /// registered/allowed roots; the guard is not re-applied.
     guard_override: bool,
     expires_at: std::time::Instant,
-    /// Confirmation heading shown identically on WeCom card and
-    /// desktop approval card (same pending state, either end wins).
+    /// Confirmation is scoped to the originating conversation.
     heading: String,
     bot_id: String,
-    /// Single-action confirmations get approve/cancel buttons;
-    /// numbered lists are answered by typing the number.
+    /// Only single-action confirmations can be approved from the desktop.
     actionable: bool,
+    session_id: Option<String>,
 }
 
 /// Desktop view of a pending route confirmation.
@@ -229,19 +247,8 @@ pub struct PendingRouteView {
     pub bot_id: String,
     pub heading: String,
     pub guard_override: bool,
-}
-
-fn parse_route_card_key(event_key: &str) -> Option<(&str, bool)> {
-    let rest = event_key.strip_prefix("route:")?;
-    let (confirm_id, action) = rest.rsplit_once(':')?;
-    if confirm_id.is_empty() {
-        return None;
-    }
-    match action {
-        "approve" => Some((confirm_id, true)),
-        "cancel" => Some((confirm_id, false)),
-        _ => None,
-    }
+    pub can_back: bool,
+    pub reopen_quote: bool,
 }
 
 fn strip_md_inline(s: &str) -> String {
@@ -273,16 +280,6 @@ fn build_route_confirm_card(
     if command.is_empty() {
         command = strip_md_inline(heading);
     }
-    let fields = vec![
-        TemplateCardField {
-            key: "来源".to_string(),
-            value: "bot 控制层".to_string(),
-        },
-        TemplateCardField {
-            key: "意图".to_string(),
-            value: intent.clone(),
-        },
-    ];
     SimpleTemplateCardSpec {
         title: if guard_override {
             "确认高风险操作".to_string()
@@ -292,6 +289,7 @@ fn build_route_confirm_card(
         subtitle: Some(intent),
         body: Some(command),
         task_id: confirm_id.to_string(),
+        selection: Vec::new(),
         actions: vec![
             TemplateCardAction {
                 key: format!("route:{confirm_id}:approve"),
@@ -304,12 +302,12 @@ fn build_route_confirm_card(
                 style: "default".to_string(),
             },
         ],
-        source_desc: Some("DSH 控制层".to_string()),
+        source_desc: Some("主助理".to_string()),
         source_desc_color: Some(if guard_override { 2 } else { 0 }),
         danger: guard_override,
-        fields,
+        fields: Vec::new(),
         links: Vec::new(),
-        footer: Some("10分钟内有效".to_string()),
+        footer: Some("10 分钟内有效".to_string()),
     }
 }
 
@@ -351,43 +349,20 @@ fn summarize_task(task: &str) -> String {
     }
 }
 
-/// Render `session/search` results defensively: DSH shapes vary across
-/// versions, so pull title/id/snippet from whichever fields exist.
-fn format_session_search_results(query: &str, val: &Value) -> String {
-    let items = val["results"]
-        .as_array()
-        .or_else(|| val["sessions"].as_array())
-        .or_else(|| val["items"].as_array())
-        .or_else(|| val.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if items.is_empty() {
-        return format!("没有搜到和「{query}」相关的历史会话。");
-    }
-    let mut out = format!("搜到 {} 条和「{query}」相关的会话：\n", items.len().min(15));
-    for (i, item) in items.iter().take(15).enumerate() {
-        let title = item["title"]
-            .as_str()
-            .or_else(|| item["name"].as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("未命名会话");
-        let id = item["sessionId"].as_str().or_else(|| item["id"].as_str()).unwrap_or("");
-        let snippet = item["snippet"]
-            .as_str()
-            .or_else(|| item["preview"].as_str())
-            .or_else(|| item["summary"].as_str())
-            .unwrap_or("");
-        out.push_str(&format!("{}. **{}**", i + 1, title.trim()));
-        if !id.is_empty() {
-            out.push_str(&format!("（`{id}`）"));
-        }
-        if !snippet.trim().is_empty() {
-            out.push_str(&format!("\n   {}", summarize_task(snippet.trim())));
-        }
-        out.push('\n');
-    }
-    out.push_str("想接管哪条，说「接管会话 标题」就行。");
-    out
+fn search_candidates(val: &Value, sessions: &[SessionRef]) -> Vec<PendingRouteCandidate> {
+    let mut seen = HashSet::new();
+    val["results"].as_array().or_else(|| val["sessions"].as_array())
+        .or_else(|| val["items"].as_array()).or_else(|| val.as_array())
+        .into_iter().flatten().filter_map(|item| {
+            let id = item["sessionId"].as_str().or_else(|| item["id"].as_str())?;
+            if id.is_empty() || !seen.insert(id) { return None; }
+            let s = sessions.iter().find(|s| s.id == id).cloned().unwrap_or_else(|| SessionRef {
+                id: id.to_owned(), title: item["title"].as_str().or(item["name"].as_str()).unwrap_or("未命名对话").into(),
+                cwd: item["cwd"].as_str().map(str::to_owned),
+            });
+            s.cwd.as_ref().filter(|p| !p.is_empty())?;
+            Some(PendingRouteCandidate::Session(s))
+        }).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,6 +374,7 @@ pub enum GatewayEvent {
 
 #[derive(Debug, Clone)]
 pub struct SessionRuntimeMeta {
+    pub workspace_path: Option<String>,
     pub chat_key: Option<String>,
     pub channel_id: Option<String>,
     pub chat_id: Option<String>,
@@ -425,7 +401,10 @@ pub struct GatewayService {
     pub questions: Arc<QuestionBroker>,
     pub dispatcher: Arc<StreamDispatcher>,
 
+    local: Arc<WeComChannel>,
     channels: RwLock<HashMap<String, Arc<WeComChannel>>>,
+    channel_edits: tokio::sync::Mutex<()>,
+    shared_peer: Mutex<Option<(String, String)>>,
     session_meta: Mutex<HashMap<String, SessionRuntimeMeta>>,
     last_active_session: Mutex<Option<String>>,
     pending_approval_events: Mutex<HashMap<String, String>>, // dsh event_id -> approval_id
@@ -433,11 +412,18 @@ pub struct GatewayService {
     pending_route_confirmations: Mutex<HashMap<String, PendingRouteConfirmation>>,
     pending_guides: Mutex<HashMap<String, GuideState>>,
     sent_messages: Mutex<SentRegistry>,
+    models_cache: Mutex<Option<(std::time::Instant, Vec<DshModelInfo>)>>,
+    session_change: tokio::sync::Mutex<()>,
+    desktop_send_cancel: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     dsh_state: Mutex<(DshConnectionState, Option<String>, String)>,
     mcp_runtime: Mutex<(bool, u16, bool)>, // (running, bound_port, registered_in_dsh)
     lock: Mutex<Option<InstanceLock>>,
     events_tx: broadcast::Sender<GatewayEvent>,
-    merger: Mutex<Option<Arc<ChatMessageMerger<WeComInboundMessage>>>>,
+}
+
+fn bind_assistant(channel: &mut WeComChannelConfig) {
+    channel.routing_mode = WeComRoutingMode::Portal;
+    channel.default_bot_id = ASSISTANT.into();
 }
 
 impl GatewayService {
@@ -451,6 +437,7 @@ impl GatewayService {
         let cfg = AppConfig::load(&config_path).unwrap_or_default();
         // Ensure MCP token exists
         let mut cfg = cfg;
+        for channel in &mut cfg.channels { bind_assistant(channel); }
         if cfg.mcp.token.trim().is_empty() {
             cfg.mcp.token = crate::config::generate_mcp_token();
             let _ = cfg.save(&config_path);
@@ -473,6 +460,7 @@ impl GatewayService {
         let initial_appr_to = cfg.policy.approval_timeout_secs;
         let initial_q_to = cfg.policy.question_timeout_secs;
 
+        let local = harness::local_adapter(&attachments_dir)?;
         let svc = Arc::new_cyclic(|weak: &std::sync::Weak<GatewayService>| {
             let w_thr = weak.clone();
             let dispatcher = Arc::new(StreamDispatcher::new(move || {
@@ -493,6 +481,8 @@ impl GatewayService {
                 },
                 move |ch_id, chat_id, card| {
                     if let Some(s) = w_acard.upgrade() {
+                        s.notify_state_changed("pending-input");
+                        if ch_id == LOCAL { return; }
                         tokio::spawn(async move {
                             if let Some(ch) = s.get_channel(&ch_id).await {
                                 let _ = ch.send_template_card(&chat_id, &card, None).await;
@@ -514,15 +504,24 @@ impl GatewayService {
                 },
                 move |ch_id, chat_id, card| {
                     if let Some(s) = w_qcard.upgrade() {
+                        s.notify_state_changed("pending-input");
+                        if ch_id == LOCAL { return; }
                         tokio::spawn(async move {
                             if let Some(ch) = s.get_channel(&ch_id).await {
-                                let _ = ch.send_template_card(&chat_id, &card, None).await;
+                                let fallback = card.task_id.starts_with("q-").then(|| {
+                                    let mut text = cards::page_fallback(&card);
+                                    if let Some(body) = &card.body { text = format!("{body}\n{text}"); }
+                                    text
+                                });
+                                let _ = ch.send_card_with_fallback(&chat_id, &card, None, fallback.as_deref()).await;
                             }
                         });
                     }
                 },
                 move |ch_id, chat_id, md| {
                     if let Some(s) = w_qmd.upgrade() {
+                        s.notify_state_changed("pending-input");
+                        if ch_id == LOCAL { return; }
                         tokio::spawn(async move {
                             if let Some(ch) = s.get_channel(&ch_id).await {
                                 let _ = ch.proactive_send_markdown(&chat_id, &md).await;
@@ -549,7 +548,10 @@ impl GatewayService {
                 approvals,
                 questions,
                 dispatcher,
+                local,
                 channels: RwLock::new(HashMap::new()),
+                channel_edits: tokio::sync::Mutex::new(()),
+                shared_peer: Mutex::new(None),
                 session_meta: Mutex::new(HashMap::new()),
                 last_active_session: Mutex::new(None),
                 pending_approval_events: Mutex::new(HashMap::new()),
@@ -557,35 +559,15 @@ impl GatewayService {
                 pending_route_confirmations: Mutex::new(HashMap::new()),
                 pending_guides: Mutex::new(HashMap::new()),
                 sent_messages: Mutex::new(SentRegistry::new(200)),
+                models_cache: Mutex::new(None),
+                session_change: tokio::sync::Mutex::new(()),
+                desktop_send_cancel: Mutex::new(HashMap::new()),
                 dsh_state: Mutex::new((DshConnectionState::Disconnected, None, "未连接".into())),
                 mcp_runtime: Mutex::new((false, init_port, false)),
                 lock: Mutex::new(None),
                 events_tx,
-                merger: Mutex::new(None),
             }
         });
-
-        // Wire message merger
-        let svc_merge = svc.clone();
-        let svc_to = svc.clone();
-        let merger = Arc::new(ChatMessageMerger::new(
-            move || {
-                let secs = svc_to
-                    .config
-                    .try_read()
-                    .map(|c| c.policy.merge_timeout_secs)
-                    .unwrap_or(2.5);
-                Duration::from_millis((secs.max(0.0) * 1000.0) as u64)
-            },
-            move |sub: MergedSubmission<WeComInboundMessage>| {
-                let s = svc_merge.clone();
-                tokio::spawn(async move {
-                    s.dispatch_merged_message(sub.text, sub.last_meta, sub.items)
-                        .await;
-                });
-            },
-        ));
-        *svc.merger.lock().unwrap() = Some(merger);
 
         // Output polish: final text only, current config read per turn so
         // saving a key in the UI takes effect without a restart. Any
@@ -596,12 +578,7 @@ impl GatewayService {
             Box::pin(async move {
                 match weak.upgrade() {
                     Some(s) => {
-                        let persona = {
-                            let reg = s.bots.lock().unwrap();
-                            let bot = reg.get_main_bot();
-                            format!("名字：{}；角色：{}；人设：{}", bot.name, bot.role, bot.description)
-                        };
-                        s.translator_client().await.polish_output(&text, &persona).await
+                        s.translator_client().await.polish_output(&text, "主助理，忠实整理 DSH 的执行结果").await
                     }
                     None => text,
                 }
@@ -686,9 +663,6 @@ impl GatewayService {
     }
 
     pub async fn stop(&self) {
-        if let Some(m) = self.merger.lock().unwrap().as_ref() {
-            m.clear_all();
-        }
         let channels: Vec<_> = self.channels.read().await.values().cloned().collect();
         for ch in channels {
             ch.stop().await;
@@ -878,18 +852,64 @@ impl GatewayService {
 
     // ---- Channels ----
 
+    // Only authorized, previously established direct chats qualify. Neither an
+    // allowlist entry nor a "last seen" callback proves a conversation exists.
+    fn direct_chats(&self, cfg: &WeComChannelConfig, policy: &PolicyConfig) -> Vec<String> {
+        self.bots.lock().unwrap().list_bindings().into_iter()
+            .filter(|b| b.channel_id == cfg.id && b.chat_type == "single"
+                && b.user_id.as_deref() == Some(&b.chat_id)
+                && b.chat_key == BotRegistry::make_chat_key(&cfg.id, "single", &b.chat_id)
+                && cfg.allows_user(policy, &b.chat_id))
+            .map(|b| b.chat_id).collect()
+    }
+
+    async fn refresh_shared_peer(&self) {
+        let channels = self.channels.read().await;
+        let config = self.config.read().await;
+        let mut peer = self.shared_peer.lock().unwrap();
+        *peer = channels.values().next().filter(|_| channels.len() == 1).and_then(|ch| {
+            let cfg = ch.current_config();
+            if !cfg.enabled { return None; }
+            let chats = self.direct_chats(&cfg, &config.policy);
+            let selected = match cfg.desktop_chat_id {
+                Some(id) => chats.contains(&id).then_some(id),
+                None if chats.len() == 1 => chats.into_iter().next(),
+                _ => None,
+            };
+            selected.map(|id| (cfg.id, id))
+        });
+    }
+
     pub async fn list_channel_statuses(&self) -> Vec<ChannelStatusSnapshot> {
         let map = self.channels.read().await;
-        let mut out: Vec<_> = map.values().map(|c| c.status()).collect();
+        let config = self.config.read().await;
+        let peer = self.shared_peer.lock().unwrap().clone();
+        let mut out: Vec<_> = map.values().map(|ch| {
+            let mut status = ch.status();
+            status.direct_chat_ids = self.direct_chats(&ch.current_config(), &config.policy);
+            status.desktop_chat_id = peer.as_ref().filter(|(id, _)| id == &status.id)
+                .map(|(_, chat)| chat.clone());
+            status
+        }).collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
+    pub async fn test_shared_chat(&self, id: &str) -> Result<(bool, Option<String>, String)> {
+        let (channel, user) = self.shared_peer.lock().unwrap().clone()
+            .filter(|(channel, _)| channel == id)
+            .ok_or_else(|| anyhow::anyhow!("请先在手机上给机器人发消息，并确认共享单聊"))?;
+        let ch = self.get_channel(&channel).await.ok_or_else(|| anyhow::anyhow!("机器人已解绑"))?;
+        Ok(ch.send_test_message(&user).await)
+    }
+
     pub async fn get_channel(&self, id: &str) -> Option<Arc<WeComChannel>> {
+        if id == LOCAL { return Some(self.local.clone()); }
         self.channels.read().await.get(id).cloned()
     }
 
     pub async fn sync_channels(self: &Arc<Self>, configs: &[WeComChannelConfig]) -> Result<()> {
+        // Keep ambiguous legacy entries editable, without connecting to any of them.
         let incoming: HashSet<String> = configs.iter().map(|c| c.id.clone()).collect();
         let to_remove: Vec<(String, Arc<WeComChannel>)> = {
             let mut map = self.channels.write().await;
@@ -906,7 +926,10 @@ impl GatewayService {
             ch.stop().await;
         }
 
-        for cfg in configs {
+        for mut cfg in configs.iter().cloned() {
+            anyhow::ensure!(cfg.id != LOCAL, "企微通道不能使用桌面保留标识");
+            bind_assistant(&mut cfg);
+            cfg.enabled &= configs.len() == 1;
             let existing = self.channels.read().await.get(&cfg.id).cloned();
             if let Some(ch) = existing {
                 ch.update_config(cfg.clone()).await?;
@@ -926,18 +949,23 @@ impl GatewayService {
                 }
             }
         }
+        self.refresh_shared_peer().await;
         self.notify_state_changed("channels");
         Ok(())
     }
 
     pub async fn upsert_channel(self: &Arc<Self>, input: WeComChannelUpsertInput) -> Result<Value> {
+        let _edit = self.channel_edits.lock().await;
         let mut cfg = self.config.read().await.clone();
         let id = input
             .id
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("wecom-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        anyhow::ensure!(id != LOCAL, "企微通道不能使用桌面保留标识");
         let pos = cfg.channels.iter().position(|c| c.id == id);
+        anyhow::ensure!(cfg.channels.is_empty() || (cfg.channels.len() == 1 && pos.is_some()),
+            "只能绑定一个企业微信机器人，请先移除多余配置");
         let prev = pos.map(|i| cfg.channels[i].clone());
 
         let next = WeComChannelConfig {
@@ -960,32 +988,24 @@ impl GatewayService {
                 .map(|s| s.trim().to_string())
                 .or_else(|| prev.as_ref().map(|p| p.secret.clone()))
                 .unwrap_or_default(),
-            routing_mode: input
-                .routing_mode
-                .or_else(|| prev.as_ref().map(|p| p.routing_mode))
-                .unwrap_or(WeComRoutingMode::Portal),
-            default_bot_id: input
-                .default_bot_id
-                .or_else(|| prev.as_ref().map(|p| p.default_bot_id.clone()))
-                .unwrap_or_default(),
-            group_policy: input
-                .group_policy
-                .or_else(|| prev.as_ref().map(|p| p.group_policy))
-                .unwrap_or(GroupPolicy::Allowlist),
-            group_allow_from: input
-                .group_allow_from
-                .or_else(|| prev.as_ref().map(|p| p.group_allow_from.clone()))
-                .unwrap_or_default(),
-            allow_all_users: input
-                .allow_all_users
-                .or_else(|| prev.as_ref().map(|p| p.allow_all_users))
-                .unwrap_or(false),
+            routing_mode: WeComRoutingMode::Portal,
+            default_bot_id: ASSISTANT.into(),
+            group_policy: input.group_policy.or_else(|| prev.as_ref().map(|p| p.group_policy)).unwrap_or_default(),
+            group_allow_from: input.group_allow_from.or_else(|| prev.as_ref().map(|p| p.group_allow_from.clone())).unwrap_or_default(),
+            allow_all_users: input.allow_all_users.or_else(|| prev.as_ref().map(|p| p.allow_all_users)).unwrap_or(false),
+            desktop_chat_id: input.desktop_chat_id.clone().or_else(|| prev.as_ref().and_then(|p| p.desktop_chat_id.clone())),
             allowed_user_ids: input
                 .allowed_user_ids
                 .or_else(|| prev.as_ref().map(|p| p.allowed_user_ids.clone()))
                 .unwrap_or_default(),
         };
 
+        if let Some(chat) = input.desktop_chat_id {
+            anyhow::ensure!(prev.is_some() && self.direct_chats(&next, &cfg.policy).contains(&chat),
+                "请选择该机器人已有的授权单聊");
+        }
+        anyhow::ensure!(prev.as_ref().is_none_or(|old| old.bot_id.is_empty() || old.bot_id == next.bot_id),
+            "更换机器人请先删除旧绑定，再重新添加");
         let is_update = pos.is_some();
         if let Some(i) = pos {
             cfg.channels[i] = next.clone();
@@ -1023,6 +1043,7 @@ impl GatewayService {
     }
 
     pub async fn delete_channel(self: &Arc<Self>, id: &str) -> Result<()> {
+        let _edit = self.channel_edits.lock().await;
         let mut cfg = self.config.read().await.clone();
         cfg.channels.retain(|c| c.id != id);
         let list = cfg.channels.clone();
@@ -1035,28 +1056,59 @@ impl GatewayService {
     }
 
     pub async fn import_legacy_channels(self: &Arc<Self>) -> Result<usize> {
+        let _edit = self.channel_edits.lock().await;
         let found = detect_legacy_wecom_channels(&self.dsh_home);
         if found.is_empty() {
             return Ok(0);
         }
         let mut cfg = self.config.read().await.clone();
-        let existing_ids: HashSet<String> = cfg.channels.iter().map(|c| c.id.clone()).collect();
-        let mut imported = 0usize;
-        for ch in found {
-            if !existing_ids.contains(&ch.id) {
-                cfg.channels.push(ch);
-                imported += 1;
-            }
-        }
-        if imported > 0 {
-            let list = cfg.channels.clone();
-            self.save_config(cfg).await?;
-            self.sync_channels(&list).await?;
-        }
-        Ok(imported)
+        anyhow::ensure!(cfg.channels.is_empty() && found.len() == 1,
+            "只支持一个企微机器人，请手动配置要绑定的机器人");
+        let mut channel = found.into_iter().next().unwrap();
+        anyhow::ensure!(channel.id != LOCAL, "企微通道不能使用桌面保留标识");
+        bind_assistant(&mut channel);
+        channel.enabled = false;
+        channel.desktop_chat_id = None;
+        cfg.channels.push(channel);
+        let list = cfg.channels.clone();
+        self.save_config(cfg).await?;
+        self.sync_channels(&list).await?;
+        Ok(1)
     }
 
     // ---- Overview / Catalogs / Policy ----
+
+    async fn cached_models_catalog(&self) -> Vec<DshModelInfo> {
+        let now = std::time::Instant::now();
+        let stale = {
+            let guard = self.models_cache.lock().unwrap();
+            if let Some((at, models)) = guard.as_ref() {
+                if now.duration_since(*at) < Duration::from_secs(60) {
+                    return models.clone();
+                }
+                models.clone()
+            } else {
+                Vec::new()
+            }
+        };
+        if !self.dsh.is_connected() {
+            return stale;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), self.dsh.models_catalog()).await {
+            Ok(Ok(models)) => {
+                *self.models_cache.lock().unwrap() = Some((std::time::Instant::now(), models.clone()));
+                models
+            }
+            Ok(Err(err)) => {
+                tracing::warn!("[gateway] models/catalog failed: {err}");
+                stale
+            }
+            Err(_) => {
+                tracing::warn!("[gateway] models/catalog timed out (>5s); using cached list");
+                stale
+            }
+        }
+    }
 
     pub async fn get_overview(&self) -> AppOverview {
         let dsh = self.dsh_status().await;
@@ -1064,12 +1116,24 @@ impl GatewayService {
         let channels = self.list_channel_statuses().await;
         let bots_count = self.bots.lock().unwrap().list_bots().len();
         let memory_count = self.memory.lock().unwrap().list_visible(&BotActor::Human, None).len();
-        let schedules = if self.dsh.is_connected() {
-            let items = self.dsh.schedule_catalog().await.unwrap_or_default();
-            self.schedules.lock().await.merge_catalog(items, None)
-        } else {
-            Vec::new()
-        };
+        let (schedules, (mut running_sessions, desktop_sessions)) = tokio::join!(
+            async {
+                if self.dsh.is_connected() {
+                    let items = tokio::time::timeout(Duration::from_secs(4), self.dsh.schedule_catalog())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    self.schedules.lock().await.merge_catalog(items, None)
+                } else {
+                    Vec::new()
+                }
+            },
+            self.session_snapshot(),
+        );
+        let chat_key = self.desktop_chat_key();
+        running_sessions.retain(|s| self.session_available(&chat_key, &s.session_id));
+        let questions: Vec<_> = self.questions.list().into_iter().filter(|q| q.chat_key == chat_key).collect();
         let active_schedules_count = schedules.iter().filter(|s| s.status == "active").count();
         AppOverview {
             dsh,
@@ -1078,10 +1142,14 @@ impl GatewayService {
             bots_count,
             schedules_count: schedules.len(),
             active_schedules_count,
-            pending_approvals: self.approvals.list_pending(),
+            pending_approvals: self.approvals.list_pending().into_iter().filter(|p| p.chat_key == chat_key).collect(),
             pending_route_confirmations: self.pending_route_views(),
-            running_sessions: self.running_sessions().await,
-            pending_questions_count: self.questions.pending_count(),
+            running_sessions,
+            desktop_sessions,
+            desktop_guides: self.desktop_guides(),
+            pending_questions_count: questions.len(),
+            pending_questions: questions,
+            desktop_chat_keys: HashMap::from([(ASSISTANT.to_owned(), chat_key)]),
             recent_audit: self.audit.list_recent(15, None),
             memory_count,
             data_dir: self.data_dir.to_string_lossy().to_string(),
@@ -1107,12 +1175,16 @@ impl GatewayService {
             },
         ];
         let (models, permission_presets) = if self.dsh.is_connected() {
-            let m = self.dsh.models_catalog().await.unwrap_or_default();
-            let p = self
-                .dsh
-                .permission_presets_catalog()
-                .await
-                .unwrap_or_else(|_| fallback_presets.clone());
+            let (m, p) = tokio::join!(
+                self.cached_models_catalog(),
+                async {
+                    tokio::time::timeout(Duration::from_secs(4), self.dsh.permission_presets_catalog())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_else(|| fallback_presets.clone())
+                },
+            );
             (m, if p.is_empty() { fallback_presets } else { p })
         } else {
             (Vec::new(), fallback_presets)
@@ -1237,6 +1309,7 @@ impl GatewayService {
         let mut cfg = self.config.read().await.clone();
         cfg.policy = next.clone();
         self.save_config(cfg).await?;
+        self.refresh_shared_peer().await;
         self.audit
             .record("info", "permission", "desktop-ui", "更新安全与运行时策略", None)
             .await;
@@ -1274,7 +1347,7 @@ impl GatewayService {
             timeout_ms: if input.timeout_ms == 0 {
                 saved.clamped_timeout_ms()
             } else {
-                input.timeout_ms.clamp(500, 30_000)
+                input.timeout_ms.clamp(500, 120_000)
             },
             polish_output: input.polish_output,
             min_confidence: if input.min_confidence > 0.0 {
@@ -1320,6 +1393,7 @@ impl GatewayService {
         }
         let binding = self.bots.lock().unwrap().find_binding_by_session_id(sid)?;
         let info = SessionRuntimeMeta {
+            workspace_path: binding.workspace_path.clone().or(binding.override_cwd.clone()),
             chat_key: Some(binding.chat_key),
             channel_id: Some(binding.channel_id),
             chat_id: Some(binding.chat_id),
@@ -1372,24 +1446,28 @@ impl GatewayService {
                     && crate::gateway::workspace_guard::same_directory(&c.path, cwd)
             })
             .and_then(|c| c.id);
+        anyhow::ensure!(matched_workspace_id.is_some() || target_cwd.is_some(), "所选目录已不可用，请重新选择");
         let session_id = if let Some(wid) = matched_workspace_id.as_deref() {
             match self.dsh.session_create(Some(wid), None).await {
                 Ok(id) => id,
-                Err(_) => self.dsh.session_create(None, target_cwd).await?,
+                Err(_) if target_cwd.is_some() => self.dsh.session_create(None, target_cwd).await?,
+                Err(err) => return Err(err),
             }
         } else {
             self.dsh.session_create(None, target_cwd).await?
         };
 
+        // Apply the intended scope before publishing the chat binding. A failed
+        // preset must never leave a new chat running with broader defaults.
+        self.dsh.permission_presets_set(&session_id, bot.permission_preset.as_str())
+            .await.map_err(|e| anyhow::anyhow!("无法设置新对话的权限，原对话未切换：{e}"))?;
         binding.bot_id = bot.id.clone();
         binding.session_id = Some(session_id.clone());
         if let Some(c) = target_cwd {
             binding.override_cwd = Some(c.to_string());
             binding.workspace_path = Some(c.to_string());
         }
-        if matched_workspace_id.is_some() {
-            binding.workspace_id = matched_workspace_id.clone();
-        }
+        binding.workspace_id = matched_workspace_id;
         if binding.harness_id.trim().is_empty() {
             binding.harness_id = "dsh".to_string();
         }
@@ -1397,6 +1475,7 @@ impl GatewayService {
         self.set_session_meta(
             &session_id,
             SessionRuntimeMeta {
+                workspace_path: Some(cwd.to_string()),
                 chat_key: Some(binding.chat_key.clone()),
                 channel_id: Some(binding.channel_id.clone()),
                 chat_id: Some(binding.chat_id.clone()),
@@ -1417,15 +1496,7 @@ impl GatewayService {
                 )
                 .await;
         }
-        let _ = self
-            .dsh
-            .permission_presets_set(&session_id, bot.permission_preset.as_str())
-            .await;
-        let _ = self
-            .dsh
-            .session_rename(&session_id, &format!("[{}] 企微对话", bot.name))
-            .await;
-
+        // Calling session/rename pins a user title and disables DSH's first-prompt naming.
         Ok(session_id)
     }
 
@@ -1435,6 +1506,7 @@ impl GatewayService {
             self.set_session_meta(
                 sid,
                 SessionRuntimeMeta {
+                    workspace_path: binding.workspace_path.clone().or(binding.override_cwd.clone()),
                     chat_key: Some(binding.chat_key.clone()),
                     channel_id: Some(binding.channel_id.clone()),
                     chat_id: Some(binding.chat_id.clone()),
@@ -1490,6 +1562,7 @@ impl GatewayService {
         self.set_session_meta(
             &session_id,
             SessionRuntimeMeta {
+                workspace_path: cwd.map(str::to_owned),
                 chat_key: None,
                 channel_id: source_channel_id.clone(),
                 chat_id: source_chat_id.clone(),
@@ -1550,33 +1623,18 @@ impl GatewayService {
 
     // ---- Inbound WeCom handling ----
 
-    async fn is_authorized(&self, msg: &WeComInboundMessage, ch_cfg: &WeComChannelConfig) -> bool {
-        if msg.chat_type == "group" {
-            match ch_cfg.group_policy {
-                GroupPolicy::Disabled => return false,
-                GroupPolicy::Allowlist => {
-                    if !ch_cfg.group_allow_from.contains(&msg.chat_id) {
-                        return false;
-                    }
-                }
-                GroupPolicy::Open => {}
-            }
-        }
-        let policy = self.config.read().await.policy.clone();
-        if ch_cfg.allow_all_users || policy.allow_all_users {
-            return true;
-        }
-        let mut allowed = ch_cfg.allowed_user_ids.clone();
-        if let Some(wild) = policy.allowed_user_ids.get("*") {
-            allowed.extend(wild.clone());
-        }
-        if let Some(ch_list) = policy.allowed_user_ids.get(&ch_cfg.id) {
-            allowed.extend(ch_list.clone());
-        }
-        if allowed.is_empty() {
-            return false; // fail closed
-        }
-        allowed.contains(&msg.user_id)
+    async fn is_authorized(&self, msg: &WeComInboundMessage, cfg: &WeComChannelConfig) -> bool {
+        if !cfg.enabled || cfg.id != msg.channel_id || msg.chat_id.is_empty() { return false; }
+        let allowed_chat = match msg.chat_type.as_str() {
+            "single" => msg.chat_id == msg.user_id,
+            "group" => match cfg.group_policy {
+                GroupPolicy::Disabled => false,
+                GroupPolicy::Allowlist => cfg.group_allow_from.contains(&msg.chat_id),
+                GroupPolicy::Open => true,
+            },
+            _ => false,
+        };
+        allowed_chat && cfg.allows_user(&self.config.read().await.policy, &msg.user_id)
     }
 
     /// Refresh the bot's habit memory from real audit records.
@@ -1621,47 +1679,125 @@ impl GatewayService {
             .unwrap_or_default()
     }
 
-    /// Desktop IM input: synthesize an inbound message on the bot's
-    /// existing WeCom conversation (or a desktop-only chat when no
-    /// binding exists yet) and run the exact same control pipeline —
-    /// guide, numbered picks, confirmation, source labels, timeline.
-    /// Replies appear on the desktop timeline; when a real WeCom
-    /// chat is bound they also sync there via proactive push.
+    /// Signal any in-flight desktop message send to cancel immediately.
+    pub fn cancel_desktop_message(&self, bot_id: &str) -> bool {
+        if let Some(tx) = self.desktop_send_cancel.lock().unwrap().remove(bot_id) {
+            let _ = tx.send(());
+            self.notify_state_changed("desktop-cancel");
+            true
+        } else {
+            false
+        }
+    }
+
     pub async fn send_desktop_message(self: &Arc<Self>, bot_id: &str, text: &str) -> Result<()> {
+        self.desktop_input(bot_id, text, None).await
+    }
+
+    pub async fn desktop_input(self: &Arc<Self>, bot_id: &str, text: &str, guide_id: Option<&str>) -> Result<()> {
+        self.desktop_input_for(bot_id, text, guide_id, &self.desktop_chat_key(), &Uuid::new_v4().to_string()).await
+    }
+
+    pub async fn desktop_input_for(
+        self: &Arc<Self>, bot_id: &str, text: &str, guide_id: Option<&str>, expected_key: &str, message_id: &str,
+    ) -> Result<()> {
         let text = text.trim();
         if text.is_empty() {
             anyhow::bail!("消息不能为空");
         }
-        let binding = self
-            .bots
-            .lock()
-            .unwrap()
-            .list_bindings()
-            .into_iter()
-            .filter(|b| b.bot_id == bot_id)
-            .max_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        anyhow::ensure!(bot_id == ASSISTANT, "请通过主助理对话，不能直接向连接器发送消息");
+        let (ch, msg) = self.desktop_message(text, message_id, expected_key).await?;
         let cfg = self.config.read().await.clone();
-        let channel = binding
-            .as_ref()
-            .and_then(|b| cfg.channels.iter().find(|c| c.id == b.channel_id))
-            .or_else(|| cfg.channels.iter().find(|c| c.default_bot_id == bot_id))
-            .or_else(|| cfg.channels.first())
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("还没有配置企微机器人，先在设置里绑定一个"))?;
-        let (chat_type, chat_id, user_id) = match &binding {
-            Some(b) => (
-                b.chat_type.clone(),
-                b.chat_id.clone(),
-                b.user_id.clone().unwrap_or_else(|| "desktop".into()),
-            ),
-            None => ("single".into(), format!("desktop:{bot_id}"), "desktop".into()),
+        // A clicked guide choice must never become a free-form reply to a
+        // concurrent approval, question, or different chat.
+        if let Some(id) = guide_id {
+            let binding = self.desktop_binding(bot_id).filter(|b| b.chat_key == expected_key)
+                .ok_or_else(|| anyhow::anyhow!("当前对话已变化，请重新选择"))?;
+            if id.starts_with("q-") || id.starts_with("appr-") {
+                let key = &binding.chat_key;
+                let summary = if id.starts_with("q-") {
+                    self.questions.answer(key,id,text,false).map_err(anyhow::Error::msg)?
+                } else {
+                    let verb = match text { "批准" => "allow", "拒绝" => "deny", _ => anyhow::bail!("无效审批") };
+                    self.approvals.try_handle_card_key(key,&format!("approval:{verb}:{id}")).1
+                        .ok_or_else(|| anyhow::anyhow!("审批已过期"))?
+                };
+                self.reply_control(&msg,key,&ch,&summary).await;
+                return Ok(());
+            }
+            if id.starts_with("rt-") {
+                let action = match text {
+                    "上一步" => CardAction::Back,
+                    "取消" => CardAction::Cancel,
+                    _ => CardAction::Pick(text.parse::<usize>()?.checked_sub(1).ok_or_else(|| anyhow::anyhow!("选项无效"))?),
+                };
+                let key = &binding.chat_key;
+                let p = self.take_route_action(key,id,action).ok_or_else(|| anyhow::anyhow!("选项已过期，请重新选择"))?;
+                match action {
+                    CardAction::Pick(i) => {
+                        let (ws,sessions,_) = self.route_candidates(key).await;
+                        self.execute_pending_candidate(&p,i,&msg,key,&ch,&ws,&sessions).await;
+                    }
+                    CardAction::Back => {
+                        if let Some(PendingRouteCandidate::Guide(mut state)) = p.candidates.into_iter().next() {
+                            state.back();
+                            self.finish_guide_choice(state,"上一步".into(),false,key,&msg,&ch).await;
+                        }
+                    }
+                    _ => self.reply_control(&msg,key,&ch,"已取消操作。").await,
+                }
+                self.notify_state_changed("desktop-choice");
+                return Ok(());
+            }
+            return self.desktop_guide_choice(id, &binding, &msg, &ch).await;
+        }
+        let total_timeout = Duration::from_millis(
+            cfg.translator
+                .clamped_timeout_ms()
+                .saturating_add(12_000)
+                .max(20_000),
+        );
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut sends = self.desktop_send_cancel.lock().unwrap();
+            anyhow::ensure!(!sends.contains_key(bot_id), "当前对话正在发送，请稍等");
+            sends.insert(bot_id.to_owned(), cancel_tx);
+        }
+        let result = tokio::select! {
+            _ = self.handle_inbound_message(msg) => Ok(()),
+            _ = cancel_rx => Err(anyhow::anyhow!("已取消发送")),
+            _ = tokio::time::sleep(total_timeout) => {
+                let secs = total_timeout.as_secs();
+                self.audit
+                    .record(
+                        "warn",
+                        "routing",
+                        "desktop-ui",
+                        format!("桌面端发送超时（>{secs}s），可能是理解模型或执行器响应过慢"),
+                        None,
+                    )
+                    .await;
+                Err(anyhow::anyhow!("发送超时（超过 {secs} 秒未完成，可能是理解模型或执行器响应过慢）"))
+            }
         };
+        self.desktop_send_cancel.lock().unwrap().remove(bot_id);
+        self.notify_state_changed(if result.is_ok() { "desktop-message" } else { "desktop-send-abort" });
+        result
+    }
+
+    async fn desktop_message(&self, text: &str, message_id: &str, expected_key: &str)
+        -> Result<(Arc<WeComChannel>, WeComInboundMessage)> {
+        let (channel_id, chat_id, user_id) = self.desktop_target();
+        anyhow::ensure!(BotRegistry::make_chat_key(&channel_id, "single", &chat_id) == expected_key,
+            "企微绑定已变化，请刷新后再发送");
+        let ch = self.get_channel(&channel_id).await.ok_or_else(|| anyhow::anyhow!("原通道不可用"))?;
+        let channel = ch.current_config();
         let msg = WeComInboundMessage {
             channel_id: channel.id.clone(),
             channel_name: channel.name.clone(),
-            msg_id: format!("desktop-{}", Utc::now().timestamp_millis()),
+            msg_id: message_id.to_string(),
             ai_bot_id: channel.bot_id.clone(),
-            chat_type,
+            chat_type: "single".into(),
             chat_id,
             user_id,
             text: text.to_string(),
@@ -1675,112 +1811,54 @@ impl GatewayService {
                 headers: crate::wecom::FrameHeaders { req_id: String::new() },
             },
         };
-        self.handle_inbound_message(msg).await;
-        self.notify_state_changed("desktop-message");
-        Ok(())
+        anyhow::ensure!(channel_id == LOCAL || (self.is_authorized(&msg, &channel).await && self.desktop_chat_key() == expected_key), "企微绑定已变化");
+        Ok((ch, msg))
     }
 
-    /// Pending single-action confirmations for the desktop approval
-    /// card. Same state as the WeCom card: whichever end resolves
-    /// first removes it, so it can never execute twice.
+    /// Both surfaces operate on the same single-use confirmation.
     pub fn pending_route_views(&self) -> Vec<PendingRouteView> {
         let now = std::time::Instant::now();
         self.pending_route_confirmations
             .lock()
             .unwrap()
-            .values()
+            .get(&self.desktop_chat_key())
+            .into_iter()
             .filter(|p| p.actionable && p.expires_at > now)
             .map(|p| PendingRouteView {
                 confirm_id: p.confirm_id.clone(),
                 bot_id: p.bot_id.clone(),
                 heading: p.heading.clone(),
+                reopen_quote: matches!(p.candidates.first(), Some(PendingRouteCandidate::ReopenQuote(..))),
                 guard_override: p.guard_override,
+                can_back: matches!(p.candidates.as_slice(), [PendingRouteCandidate::Guide(g)] if !g.history.is_empty()),
             })
             .collect()
     }
 
     /// Resolve a pending confirmation from the desktop card.
-    /// Atomically removes it first (WeCom card then reports expired).
+    /// Consume once, even if another click arrives during execution.
     pub async fn resolve_route_confirmation(
         self: &Arc<Self>,
         confirm_id: &str,
         approve: bool,
     ) -> Result<String> {
-        let taken = {
-            let mut map = self.pending_route_confirmations.lock().unwrap();
-            let key = map
-                .iter()
-                .find(|(_, p)| {
-                    p.confirm_id == confirm_id && p.expires_at > std::time::Instant::now()
-                })
-                .map(|(k, _)| k.clone());
-            key.and_then(|k| map.remove(&k).map(|p| (k, p)))
-        };
-        let Some((chat_key, pending)) = taken else {
-            anyhow::bail!("这张确认卡已处理或已过期，没有执行任何操作");
-        };
-        let binding = self.bots.lock().unwrap().get_binding(&chat_key);
-        let (channel_id, chat_type, chat_id, user_id) = match &binding {
-            Some(b) => (
-                b.channel_id.clone(),
-                b.chat_type.clone(),
-                b.chat_id.clone(),
-                b.user_id.clone().unwrap_or_else(|| "desktop".into()),
-            ),
-            None => {
-                // chat_key = {channel}:{type}:{chat}; chat may contain ':'
-                let mut it = chat_key.splitn(3, ':');
-                (
-                    it.next().unwrap_or_default().to_string(),
-                    it.next().unwrap_or("single").to_string(),
-                    it.next().unwrap_or_default().to_string(),
-                    "desktop".to_string(),
-                )
-            }
-        };
-        let ch = self
-            .get_channel(&channel_id)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("企微通道不存在，确认未执行"))?;
-        let mut msg = WeComInboundMessage {
-            channel_id: channel_id.clone(),
-            channel_name: ch.current_config().name,
-            msg_id: format!("desktop-card-{}", Utc::now().timestamp_millis()),
-            ai_bot_id: ch.current_config().bot_id,
-            chat_type,
-            chat_id,
-            user_id,
-            text: pending.original_text.clone(),
-            raw_msg_type: "desktop".into(),
-            quote_text: None,
-            quote_msg_id: None,
-            attachments: Vec::new(),
-            response_url: None,
-            timestamp_ms: Utc::now().timestamp_millis(),
-            frame: crate::wecom::ReplyFrameRef {
-                headers: crate::wecom::FrameHeaders { req_id: String::new() },
-            },
-        };
+        let chat_key = self.desktop_chat_key();
+        let (ch, mut msg) = self.desktop_message("", &Uuid::new_v4().to_string(), &chat_key).await?;
+        let action = if approve { CardAction::Approve } else { CardAction::Cancel };
+        let pending = self.take_route_action(&chat_key, confirm_id, action)
+            .ok_or_else(|| anyhow::anyhow!("这张确认卡已处理或已过期，没有执行任何操作"))?;
+        msg.text = pending.original_text.clone();
         if !approve {
             self.reply_control_result(&msg, &chat_key, &ch, "好的，已取消，DSH 未收到任何操作。", true)
                 .await;
             self.notify_state_changed("desktop-card");
             return Ok("已取消".into());
         }
-        msg.text = pending.original_text.clone();
-        self.reply_control_result(
-            &msg,
-            &chat_key,
-            &ch,
-            "已批准，正在执行，结果马上同步。",
-            true,
-        )
-        .await;
-        let (workspaces, sessions, _models) = self.route_candidates().await;
+        let (workspaces, sessions, _models) = self.route_candidates(&chat_key).await;
         self.execute_pending_candidate(&pending, 0, &msg, &chat_key, &ch, &workspaces, &sessions)
             .await;
         self.notify_state_changed("desktop-card");
-        Ok("已批准并执行".into())
+        Ok("已确认".into())
     }
 
     async fn handle_inbound_message(self: &Arc<Self>, msg: WeComInboundMessage) {
@@ -1792,7 +1870,7 @@ impl GatewayService {
             return;
         };
         let ch_cfg = ch.current_config();
-        if msg.raw_msg_type != "desktop" && !self.is_authorized(&msg, &ch_cfg).await {
+        if msg.channel_id != LOCAL && !self.is_authorized(&msg, &ch_cfg).await {
             self.audit
                 .record(
                     "warn",
@@ -1802,44 +1880,50 @@ impl GatewayService {
                     Some(json!({ "chatType": msg.chat_type, "chatId": msg.chat_id })),
                 )
                 .await;
-            let _ = ch
-                .reply_markdown(
-                    &msg.frame,
-                    &msg.chat_id,
-                    &format_error_block(
-                        "当前账号未获授权",
-                        &format!("账号 `{}` 不在机器人白名单中", msg.user_id),
-                        Some("请在 DSH Bot 桌面端 → 企业微信 / 安全策略中添加授权。"),
-                    ),
-                )
-                .await;
             return;
         }
 
         let chat_key = BotRegistry::make_chat_key(&msg.channel_id, &msg.chat_type, &msg.chat_id);
 
+        if let Err(err) = self.prepare_assistant_chat(&msg, &chat_key) {
+            self.reply_control_result(&msg, &chat_key, &ch, &err.to_string(), false).await;
+            return;
+        }
+        if msg.channel_id != LOCAL && msg.chat_type == "single" && msg.raw_msg_type != "desktop" {
+            self.refresh_shared_peer().await;
+        }
         // Conversation timeline: the user's own instruction, mirrored
         // for the desktop control surface. Real message only.
         {
-            let binding = self.bots.lock().unwrap().get_binding(&chat_key);
-            let bot = self.resolve_bot_for_channel(binding.as_ref(), &ch_cfg);
             self.audit
                 .record(
                     "info",
                     "timeline-user",
                     &msg.user_id,
                     msg.text.chars().take(2000).collect::<String>(),
-                    Some(json!({ "botId": bot.id, "chatKey": chat_key })),
+                    Some(json!({ "botId": surface_id(&chat_key), "chatKey": chat_key, "messageId": msg.msg_id })),
                 )
                 .await;
-            self.update_habits(&bot.id);
+            self.notify_state_changed("timeline-user");
+            self.update_habits(&surface_id(&chat_key));
+            if msg.raw_msg_type == "desktop" && msg.channel_id != LOCAL {
+                let echo = format!("【桌面端】\n{}", msg.text);
+                if ch.proactive_send_markdown(&msg.chat_id, &echo).await.is_err() {
+                    self.record_control_result(&msg, &chat_key,
+                        "这条消息未能同步到企微，主助理会在桌面继续处理。", false).await;
+                }
+            }
         }
+
+        // Resolve quotes before numbered answers, escape commands and attachments:
+        // an old message must never authorize or run work in an unrelated chat.
+        if self.handle_quote(&msg, &chat_key, &ch).await { return; }
 
         if self.approvals.has_pending_for_chat(&chat_key) {
             let (handled, summary) = self.approvals.try_handle_text(&chat_key, &msg.text);
             if handled {
                 if let Some(s) = summary {
-                    let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &s).await;
+                    self.reply_control(&msg,&chat_key,&ch,&s).await;
                 }
                 return;
             }
@@ -1849,7 +1933,7 @@ impl GatewayService {
             let (handled, summary) = self.questions.try_handle_text(&chat_key, &msg.text);
             if handled {
                 if let Some(s) = summary {
-                    let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &s).await;
+                    self.reply_control(&msg,&chat_key,&ch,&s).await;
                 }
                 return;
             }
@@ -1863,17 +1947,8 @@ impl GatewayService {
             }
         }
 
-        // Bridge routing before the merger: switch/query/confirm are
-        // settled here so a task sentence is never merged into the
-        // session being switched away from.
-        if self.try_handle_route(&msg, &chat_key, &ch).await {
-            return;
-        }
-
-        let immediate = !msg.attachments.is_empty();
-        if let Some(merger) = self.merger.lock().unwrap().clone() {
-            merger.push(chat_key, msg.text.clone(), msg, immediate);
-        }
+        // No fall-through to session/prompt. Only a consumed confirmation can dispatch.
+        self.try_handle_route(&msg, &chat_key, &ch).await;
     }
 
     // ---- Bridge routing (small-model translator + rule referee) ----
@@ -1895,6 +1970,7 @@ impl GatewayService {
             user_id: Some(msg.user_id.clone()),
             bot_id: bot.id.clone(),
             session_id: None,
+            previous_session_ids: Vec::new(),
             override_cwd: None,
             override_model: None,
             workspace_id: None,
@@ -1910,46 +1986,14 @@ impl GatewayService {
     }
 
 
-    /// DSH sessions executing right now: session/list `active` flags
-    /// are the source of truth; bridge-dispatched turns still awaiting
-    /// a final reply are merged in as "awaiting" so a just-approved
-    /// task is visible even before DSH flips its flag.
-    async fn running_sessions(&self) -> Vec<RunningSessionView> {
-        let awaiting: std::collections::HashSet<String> =
-            self.dispatcher.active_session_ids().into_iter().collect();
-        let mut out: Vec<RunningSessionView> = Vec::new();
-        if self.dsh.is_connected() {
-            for s in self.dsh.session_list(50).await.unwrap_or_default() {
-                if s.active || awaiting.contains(&s.id) {
-                    out.push(RunningSessionView {
-                        session_id: s.id.clone(),
-                        title: s.title,
-                        cwd: s.cwd,
-                        state: if s.active { "running" } else { "awaiting" }.to_string(),
-                        updated_at: s.updated_at,
-                    });
-                }
-            }
-        }
-        for id in &awaiting {
-            if !out.iter().any(|r| &r.session_id == id) {
-                out.push(RunningSessionView {
-                    session_id: id.clone(),
-                    title: "（已投递，等待 DSH 回复）".to_string(),
-                    cwd: None,
-                    state: "awaiting".to_string(),
-                    updated_at: None,
-                });
-            }
-        }
-        out
-    }
-
     /// Record a control-layer execution step/result on the desktop
     /// timeline (category timeline-control) — success and failure
     /// alike, never silent.
     async fn record_control_result(&self, msg: &WeComInboundMessage, chat_key: &str, text: &str, ok: bool) {
         let binding = self.bots.lock().unwrap().get_binding(chat_key);
+        let guide_id = if text.ends_with("10 分钟内有效。") {
+            self.pending_guides.lock().unwrap().get(chat_key).map(|g| g.view_id.clone())
+        } else { None };
         self.audit
             .record(
                 if ok { "info" } else { "warn" },
@@ -1957,13 +2001,15 @@ impl GatewayService {
                 &msg.user_id,
                 text.to_string(),
                 Some(json!({
-                    "botId": binding.as_ref().map(|b| b.bot_id.clone()),
+                    "botId": surface_id(chat_key),
                     "sessionId": binding.as_ref().and_then(|b| b.session_id.clone()),
                     "chatKey": chat_key,
+                    "guideId": guide_id,
                     "ok": ok,
                 })),
             )
             .await;
+        self.notify_state_changed("timeline-control");
     }
 
     /// Control result: timeline audit + labeled WeCom message. Card-
@@ -1977,8 +2023,9 @@ impl GatewayService {
         text: &str,
         ok: bool,
     ) {
-        if msg.raw_msg_type == "card_event" {
+        if msg.raw_msg_type == "card_event" || msg.channel_id == LOCAL {
             self.record_control_result(msg, chat_key, text, ok).await;
+            if msg.channel_id == LOCAL { return; }
             let labeled = format!("{CONTROL_LABEL}\n{text}");
             self.record_sent(chat_key, &labeled, MessageSource::Control);
             if let Err(err) = ch.proactive_send_markdown(&msg.chat_id, &labeled).await {
@@ -1989,7 +2036,13 @@ impl GatewayService {
         }
     }
 
-    async fn route_candidates(&self) -> (Vec<WorkspaceRef>, Vec<SessionRef>, Vec<ModelRef>) {
+    fn session_available(&self, key: &str, sid: &str) -> bool {
+        let in_use_elsewhere = self.session_meta.lock().unwrap().get(sid)
+            .and_then(|m| m.chat_key.as_deref()).is_some_and(|k| k != key);
+        !in_use_elsewhere && self.bots.lock().unwrap().session_available(key, sid)
+    }
+
+    async fn route_candidates(&self, chat_key: &str) -> (Vec<WorkspaceRef>, Vec<SessionRef>, Vec<ModelRef>) {
         let workspaces = self
             .collect_workspace_candidates()
             .await
@@ -1997,22 +2050,26 @@ impl GatewayService {
             .map(|c| WorkspaceRef::new(c.id, c.name, c.path))
             .collect();
         let (sessions, models) = if self.dsh.is_connected() {
-            let sessions = self
-                .dsh
-                .session_list(50)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| SessionRef { id: s.id, title: s.title, cwd: s.cwd })
-                .collect();
-            let models = self
-                .dsh
-                .models_catalog()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| ModelRef::new(m.provider, m.model, m.name))
-                .collect();
+            let (sessions, models) = tokio::join!(
+                async {
+                    tokio::time::timeout(Duration::from_secs(5), self.dsh.session_list(usize::MAX))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| !s.is_subagent && self.session_available(chat_key, &s.id))
+                        .map(|s| SessionRef { id: s.id, title: s.title, cwd: s.cwd })
+                        .collect()
+                },
+                async {
+                    self.cached_models_catalog()
+                        .await
+                        .into_iter()
+                        .map(|m| ModelRef::new(m.provider, m.model, m.name))
+                        .collect()
+                },
+            );
             (sessions, models)
         } else {
             (Vec::new(), Vec::new())
@@ -2020,111 +2077,13 @@ impl GatewayService {
         (workspaces, sessions, models)
     }
 
-    /// Cheap pre-check so ordinary tasks never pay for candidate loading
-    /// or a model call.
-    fn might_route_message(text: &str) -> bool {
-        if crate::gateway::routing::is_running_query(text) {
-            return true;
-        }
-        if (text.contains("模型") && (text.contains("切换") || text.contains("换")))
-            || text.contains("强度")
-            || text.to_lowercase().contains("effort")
-        {
-            return true;
-        }
-        if looks_like_routing(text, &[]) {
-            return true;
-        }
-        if (text.contains("模型") && (text.contains("切换") || text.contains("换")))
-            || text.contains("强度")
-            || text.to_lowercase().contains("effort")
-        {
-            return true;
-        }
-        let body = text.trim();
-        let body = ["麻烦你", "麻烦", "请帮我", "帮我", "帮忙", "请", "我想", "我要"]
-            .iter()
-            .find_map(|p| body.strip_prefix(p))
-            .unwrap_or(body)
-            .trim_start();
-        [
-            "切换到", "切到", "换到", "转到", "打开", "进入", "去", "在", "当前", "现在",
-            "有哪些", "新开", "新建", "接管", "恢复会话", "switch", "open", "list", "new session",
-            // Enumeration queries are bridge business, never DSH work.
-            "列出", "列一下", "列举", "查看", "所有", "全部", "项目", "会话",
-        ]
-        .iter()
-        .any(|t| body.to_lowercase().starts_with(t))
-    }
-
-    fn build_pending_candidate_refs(candidates: &[PendingRouteCandidate]) -> Vec<PendingCandidateRef> {
-        candidates
-            .iter()
-            .enumerate()
-            .map(|(i, c)| match c {
-                PendingRouteCandidate::Workspace(w) => PendingCandidateRef {
-                    index: i + 1,
-                    kind: "workspace".to_string(),
-                    label: w.name.clone(),
-                    detail: Some(w.path.clone()),
-                },
-                PendingRouteCandidate::Session(s) => PendingCandidateRef {
-                    index: i + 1,
-                    kind: "session".to_string(),
-                    label: if s.title.trim().is_empty() {
-                        "未命名会话".to_string()
-                    } else {
-                        s.title.trim().to_string()
-                    },
-                    detail: s.cwd.clone(),
-                },
-                PendingRouteCandidate::Model(m) => PendingCandidateRef {
-                    index: i + 1,
-                    kind: "model".to_string(),
-                    label: m.name.clone(),
-                    detail: Some(m.key.clone()),
-                },
-                PendingRouteCandidate::NewSession => PendingCandidateRef {
-                    index: i + 1,
-                    kind: "new_session".to_string(),
-                    label: "新建会话".to_string(),
-                    detail: None,
-                },
-                PendingRouteCandidate::Control { .. } => PendingCandidateRef {
-                    index: i + 1,
-                    kind: "control".to_string(),
-                    label: "执行控制操作".to_string(),
-                    detail: None,
-                },
-                PendingRouteCandidate::ModelChoice { provider, model, name, .. } => PendingCandidateRef {
-                    index: i + 1,
-                    kind: "model".to_string(),
-                    label: name.clone(),
-                    detail: Some(format!("{provider}/{model}")),
-                },
-                PendingRouteCandidate::Guide(_) => PendingCandidateRef {
-                    index: i + 1,
-                    kind: "guide".to_string(),
-                    label: "开启会话".to_string(),
-                    detail: None,
-                },
-                PendingRouteCandidate::SendTask => PendingCandidateRef {
-                    index: i + 1,
-                    kind: "send_task".to_string(),
-                    label: "投递任务到当前会话".to_string(),
-                    detail: None,
-                },
-            })
-            .collect()
-    }
+        // Removed unused helpers (might_route_message, build_pending_candidate_refs).
 
     fn format_current_route_summary(
-        &self,
-        chat_key: &str,
+        binding: Option<&ChatBinding>,
         workspaces: &[WorkspaceRef],
         sessions: &[SessionRef],
     ) -> String {
-        let binding = self.bots.lock().unwrap().get_binding(chat_key);
         match binding {
             Some(b) => {
                 let ws = b.workspace_path.as_deref().map(|path| {
@@ -2179,188 +2138,20 @@ impl GatewayService {
         // Every control reply lands on the desktop IM timeline too,
         // so desktop-originated commands see their replies there.
         self.record_control_result(msg, chat_key, text, true).await;
+        if msg.channel_id == LOCAL { return; }
         let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &labeled).await;
     }
 
     fn dsh_source_for_session(&self, chat_key: &str, session_id: &str) -> MessageSource {
-        let binding = self.bots.lock().unwrap().get_binding(chat_key);
+        let binding = self.bots.lock().unwrap().get_binding(chat_key)
+            .filter(|b| b.session_id.as_deref() == Some(session_id));
         let sel = binding.as_ref().and_then(|b| b.override_model.clone());
         MessageSource::Dsh {
-            workspace_path: binding.as_ref().and_then(|b| b.workspace_path.clone()),
+            workspace_path: self.get_session_meta(Some(session_id)).and_then(|m| m.workspace_path),
             session_id: session_id.to_string(),
             session_title: None,
             model: sel.as_ref().map(|m| format!("{}/{}", m.provider, m.model)),
             effort: sel.and_then(|m| m.reasoning_effort),
-        }
-    }
-
-    /// Resolve a quoted message to its source conversation. Registry
-    /// first (control replies + recorded DSH replies), then the
-    /// timeline audit for DSH bodies sent before this version.
-    fn resolve_quote(
-        &self,
-        msg: &WeComInboundMessage,
-        chat_key: &str,
-    ) -> QuoteResolution {
-        let resolution = self.sent_messages.lock().unwrap().resolve(
-            chat_key,
-            msg.quote_msg_id.as_deref(),
-            msg.quote_text.as_deref(),
-        );
-        if resolution != QuoteResolution::NotFound {
-            return resolution;
-        }
-        let Some(quote) = msg.quote_text.as_deref().filter(|s| !s.trim().is_empty()) else {
-            return QuoteResolution::NotFound;
-        };
-        let needle = crate::gateway::source::normalize_quote(quote);
-        if needle.chars().count() < 4 {
-            return QuoteResolution::NotFound;
-        }
-        let mut sources: Vec<MessageSource> = Vec::new();
-        for entry in self.audit.list_recent(300, Some("timeline-dsh")) {
-            let hay = crate::gateway::source::normalize_quote(&entry.summary);
-            if hay.contains(&needle) || (needle.contains(&hay) && hay.chars().count() >= 4) {
-                if let Some(sid) = entry
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d["sessionId"].as_str())
-                {
-                    let source = self.dsh_source_for_session(chat_key, sid);
-                    if !sources.contains(&source) {
-                        sources.push(source);
-                    }
-                }
-            }
-        }
-        match sources.len() {
-            0 => QuoteResolution::NotFound,
-            1 => QuoteResolution::Found(sources.remove(0)),
-            _ => QuoteResolution::Ambiguous(sources),
-        }
-    }
-
-    /// Handle a quoted reply. Returns Some(handled) when the quote
-    /// decides routing; None to continue normal processing.
-    async fn handle_quote(
-        &self,
-        msg: &WeComInboundMessage,
-        chat_key: &str,
-        ch: &Arc<WeComChannel>,
-    ) -> Option<bool> {
-        if msg.quote_text.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
-            && msg.quote_msg_id.is_none()
-        {
-            return None;
-        }
-        let (workspaces, sessions, _models) = self.route_candidates().await;
-        match self.resolve_quote(msg, chat_key) {
-            QuoteResolution::Found(MessageSource::Control) => {
-                // Continue the control-layer flow as-is.
-                None
-            }
-            QuoteResolution::Found(source @ MessageSource::Dsh { .. }) => {
-                let target = source.session_id().unwrap_or_default().to_string();
-                let current = self
-                    .bots
-                    .lock()
-                    .unwrap()
-                    .get_binding(chat_key)
-                    .and_then(|b| b.session_id)
-                    .unwrap_or_default();
-                let decision = parse_route(&msg.text, &workspaces, &sessions);
-                if !matches!(decision, RouteDecision::Passthrough) {
-                    return None;
-                }
-                if current == target {
-                    // Same session follow-up: no repeated confirmation.
-                    self.deliver_routed_task(&msg.text, msg).await;
-                    Some(true)
-                } else {
-                    // Cross-session quote: confirm takeover via guide.
-                    let session = sessions.iter().find(|s| s.id == target).cloned();
-                    let mut state = GuideState::default();
-                    self.prefill_guide_from_binding(
-                        &mut state,
-                        chat_key,
-                        ch,
-                        &workspaces,
-                        &sessions,
-                    );
-                    if let MessageSource::Dsh { workspace_path, .. } = &source {
-                        if let Some(path) = workspace_path {
-                            state.workspace = workspaces
-                                .iter()
-                                .find(|w| same_directory(&w.path, path))
-                                .cloned()
-                                .or_else(|| {
-                                    let name = path
-                                        .rsplit(['/', '\\'])
-                                        .find(|s| !s.is_empty())
-                                        .unwrap_or(path)
-                                        .to_string();
-                                    Some(WorkspaceRef::new(None, name, path.clone()))
-                                });
-                        }
-                    }
-                    state.session_mode = Some(SessionMode::History);
-                    state.session = session.or_else(|| {
-                        Some(SessionRef {
-                            id: target.clone(),
-                            title: String::new(),
-                            cwd: state.workspace.as_ref().map(|w| w.path.clone()),
-                        })
-                    });
-                    if state.model == ModelChoice::Unknown {
-                        state.model = ModelChoice::Default { known: None };
-                        state.effort = EffortChoice::Default;
-                    } else if state.effort == EffortChoice::Unknown {
-                        state.effort = EffortChoice::Default;
-                    }
-                    state.task = sanitize_task(Some(msg.text.clone()));
-                    self.start_guide(
-                        state,
-                        msg,
-                        chat_key,
-                        ch,
-                        &workspaces,
-                        &sessions,
-                        Some(&format!(
-                            "你引用的是 {} 的回复。切过去接管那个会话再继续，需要你确认：",
-                            source.label()
-                        )),
-                    )
-                    .await;
-                    Some(true)
-                }
-            }
-            QuoteResolution::Ambiguous(sources) => {
-                let labels: Vec<String> = sources.iter().map(|s| s.label()).collect();
-                self.reply_control(
-                    msg,
-                    chat_key,
-                    ch,
-                    &format!(
-                        "你引用的那条我匹配到多个来源，不确定是哪条：{}。你直接说要去哪个项目/会话，或者重新发任务，我按当前会话处理。",
-                        labels.join("、")
-                    ),
-                )
-                .await;
-                Some(true)
-            }
-            QuoteResolution::NotFound => {
-                // Say so plainly, then process normally.
-                self.audit
-                    .record(
-                        "info",
-                        "routing",
-                        &msg.user_id,
-                        "引用消息未匹配到来源，按普通消息处理".to_string(),
-                        None,
-                    )
-                    .await;
-                None
-            }
         }
     }
 
@@ -2370,13 +2161,11 @@ impl GatewayService {
         &self,
         state: &mut GuideState,
         chat_key: &str,
-        ch: &Arc<WeComChannel>,
         workspaces: &[WorkspaceRef],
         sessions: &[SessionRef],
     ) {
         let binding = self.bots.lock().unwrap().get_binding(chat_key);
-        let ch_cfg = ch.current_config();
-        let bot = self.resolve_bot_for_channel(binding.as_ref(), &ch_cfg);
+        let bot = self.execution_profile();
         if state.workspace.is_none() {
             if let Some(path) = binding.as_ref().and_then(|b| b.workspace_path.clone()) {
                 state.workspace = workspaces
@@ -2490,11 +2279,24 @@ impl GatewayService {
         sessions: &[SessionRef],
         heading: Option<&str>,
     ) {
+        // Delegated tasks use the connector defaults unless the request
+        // specifically asks to configure a model or reasoning level.
+        if state.task.is_some() && state.model == ModelChoice::Unknown
+            && state.effort == EffortChoice::Unknown && preset.is_none() {
+            state.model = ModelChoice::Default { known: None };
+            state.effort = EffortChoice::Default;
+        }
         state.step = state.next_missing().unwrap_or(GuideStep::Confirm);
+        // Preset choices can precede the project question (e.g. an
+        // ambiguous model name provided with a new task).
+        if let Some(GuideOption::Model(_)) = preset.as_ref().and_then(|opts|opts.first()) {
+            state.step = GuideStep::Model;
+        }
         if state.step == GuideStep::Confirm {
             self.pending_guides.lock().unwrap().remove(chat_key);
             let heading = format!(
-                "信息收集齐了，确认一下再开启会话：\n{}\n是否开启会话？批准前 DSH 那边不会收到任何操作；回复「上一步」可改选。",
+                "**{}**\n{}",
+                if state.task.is_some() { "确认交给 DSH？" } else { "确认对话设置？" },
                 state.summary_lines().join("\n")
             );
             let task = state.task.clone();
@@ -2517,20 +2319,19 @@ impl GatewayService {
             GuideStep::Project => {
                 if workspaces.is_empty() {
                     self.pending_guides.lock().unwrap().remove(chat_key);
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "还没有可用的项目。先在执行器里打开一个项目，或在桌面端高级设置里添加允许的目录，再说「开会话」。",
-                        )
-                        .await;
+                    self.reply_control(
+                        msg,
+                        chat_key,
+                        ch,
+                        "还没有可用的项目。先在执行器里打开一个项目，或在桌面端高级设置里添加允许的目录，再说「开会话」。",
+                    )
+                    .await;
                     return;
                 }
                 (
                     "先定一下：在哪个项目（工作目录）干活？回复编号选：".to_string(),
                     workspaces
                         .iter()
-                        .take(20)
                         .cloned()
                         .map(GuideOption::Workspace)
                         .collect(),
@@ -2557,11 +2358,7 @@ impl GatewayService {
                     })
                     .cloned()
                     .collect();
-                let listed = if in_project.is_empty() {
-                    sessions.to_vec()
-                } else {
-                    in_project
-                };
+                let listed = if cwd.is_none() { sessions.to_vec() } else { in_project };
                 if listed.is_empty() {
                     (
                         "这个项目还没有历史会话。回复 1 新建一个：".to_string(),
@@ -2572,7 +2369,6 @@ impl GatewayService {
                         "选一个历史会话接管，回复编号：".to_string(),
                         listed
                             .into_iter()
-                            .take(15)
                             .map(GuideOption::Session)
                             .collect(),
                     )
@@ -2580,18 +2376,18 @@ impl GatewayService {
             }
             GuideStep::Model => {
                 let models: Vec<ModelRef> = if self.dsh.is_connected() {
-                    self.dsh
-                        .models_catalog()
+                    self.cached_models_catalog()
                         .await
-                        .unwrap_or_default()
                         .into_iter()
                         .map(|m| ModelRef::new(m.provider, m.model, m.name))
                         .collect()
                 } else {
                     Vec::new()
                 };
-                let mut opts = vec![GuideOption::DefaultModel];
-                opts.extend(models.into_iter().take(19).map(GuideOption::Model));
+                let mut opts = if matches!(state.effort,EffortChoice::Chosen(_)) {
+                    Vec::new()
+                } else { vec![GuideOption::DefaultModel] };
+                opts.extend(models.into_iter().map(GuideOption::Model));
                 (
                     "模型用默认还是自己选？回复编号（回复「默认」也行）：".to_string(),
                     opts,
@@ -2612,29 +2408,30 @@ impl GatewayService {
             GuideStep::Confirm => unreachable!(),
             }
         };
+        if options.is_empty() {
+            self.reply_control_result(msg,chat_key,ch,"暂时没有可用选项，请检查 DSH 连接。",false).await;
+            return;
+        }
         state.options = options;
+        state.view_id = Uuid::new_v4().simple().to_string();
         state.touch();
-        let mut lines: Vec<String> = Vec::new();
-        if let Some(h) = heading {
-            lines.push(h.to_string());
+        if msg.raw_msg_type == "desktop" {
+            let bot = self.execution_profile();
+            self.get_or_create_binding(msg, chat_key, &bot);
         }
-        let collected = state.summary_lines();
-        if !collected.is_empty() {
-            lines.push(format!("已定：\n{}", collected.join("\n")));
-        }
-        lines.push(question);
-        for (i, option) in state.options.iter().enumerate() {
-            lines.push(format!("{}. {}", i + 1, option.label()));
-        }
-        lines.push(
-            "回复编号选；「默认/跳过」用默认；「上一步」改选；「取消」放弃。10 分钟内有效。"
-                .to_string(),
-        );
+        let text = heading.unwrap_or(&question).to_owned();
+        let card = cards::guide(&state, 0);
         self.pending_guides
             .lock()
             .unwrap()
             .insert(chat_key.to_string(), state);
-        self.reply_control(msg, chat_key, ch, &lines.join("\n")).await;
+        if let Some(card) = card {
+            let fallback = cards::page_fallback(&card);
+            self.record_control_result(msg, chat_key, &format!("{} · 10 分钟内有效。", card.title), true).await;
+            self.send_choice_card(msg, chat_key, ch, card, fallback).await;
+        } else {
+            self.reply_control(msg, chat_key, ch, &text).await;
+        }
     }
 
     /// Returns true when the guide consumed the reply. Numbered replies
@@ -2660,17 +2457,24 @@ impl GatewayService {
             return false;
         };
         let text = msg.text.trim();
-        let (workspaces, sessions, _models) = self.route_candidates().await;
+        let (workspaces, sessions, _models) = self.route_candidates(&chat_key).await;
+        // Atomically claim the same view that desktop and WeCom buttons use.
+        {
+            let mut guides = self.pending_guides.lock().unwrap();
+            if !guides.get(chat_key).is_some_and(|g| g.view_id == state.view_id && g.expires_at > std::time::Instant::now()) {
+                return true;
+            }
+            guides.remove(chat_key);
+        }
         match parse_guide_reply(text, state.options.len()) {
             GuideReply::Cancel => {
-                self.pending_guides.lock().unwrap().remove(chat_key);
-                let _ = ch
-                    .reply_markdown(
-                        &msg.frame,
-                        &msg.chat_id,
-                        "好的，已取消开会话，DSH 那边什么都没收到。",
-                    )
-                    .await;
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    "好的，已取消开会话，DSH 那边什么都没收到。",
+                )
+                .await;
                 true
             }
             GuideReply::Back => {
@@ -2678,9 +2482,14 @@ impl GatewayService {
                     self.render_guide(state, msg, chat_key, ch, &workspaces, &sessions, None)
                         .await;
                 } else {
-                    let _ = ch
-                        .reply_markdown(&msg.frame, &msg.chat_id, "已经是第一步了，回复编号选，或「取消」放弃。")
-                        .await;
+                    self.pending_guides.lock().unwrap().insert(chat_key.to_owned(), state);
+                    self.reply_control(
+                        msg,
+                        chat_key,
+                        ch,
+                        "已经是第一步了，回复编号选，或「取消」放弃。",
+                    )
+                    .await;
                 }
                 true
             }
@@ -2746,7 +2555,6 @@ impl GatewayService {
                 // normally. Anything else just re-asks the question.
                 let decision = parse_route(text, &workspaces, &sessions);
                 if decision.is_bridge_handled() {
-                    self.pending_guides.lock().unwrap().remove(chat_key);
                     return false;
                 }
                 {
@@ -2785,7 +2593,7 @@ impl GatewayService {
         sessions: &[SessionRef],
     ) {
         let mut state = GuideState::default();
-        self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+        self.prefill_guide_from_binding(&mut state, chat_key, workspaces, sessions);
         if ops.new_session {
             state.session_mode = Some(SessionMode::New);
             state.session = None;
@@ -2799,13 +2607,13 @@ impl GatewayService {
             if matches!(effort.as_str(), "low" | "medium" | "high" | "max" | "minimal" | "xhigh") {
                 state.effort = EffortChoice::Chosen(effort.clone());
             } else {
-                let _ = ch
-                    .reply_markdown(
-                        &msg.frame,
-                        &msg.chat_id,
-                        &format!("强度「{effort}」不是我认识的档位。回复「模型强度」我列出来让你选，没有发进会话。"),
-                    )
-                    .await;
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    &format!("强度「{effort}」不是我认识的档位。回复「模型强度」我列出来让你选，没有发进会话。"),
+                )
+                .await;
                 return;
             }
         }
@@ -2817,13 +2625,13 @@ impl GatewayService {
                 Vec::new()
             };
             if catalog.is_empty() {
-                let _ = ch
-                    .reply_markdown(
-                        &msg.frame,
-                        &msg.chat_id,
-                        "拿不到 DSH 的模型列表，模型这一项现在选不了，我不会把设置指令当任务发进会话。执行器连通后再发一次。",
-                    )
-                    .await;
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    "拿不到 DSH 的模型列表，模型这一项现在选不了，我不会把设置指令当任务发进会话。执行器连通后再发一次。",
+                )
+                .await;
                 return;
             }
             let q = query.trim().to_lowercase();
@@ -2864,7 +2672,6 @@ impl GatewayService {
                 state.step = GuideStep::Model;
                 let options: Vec<GuideOption> = pool
                     .into_iter()
-                    .take(20)
                     .map(|m| {
                         GuideOption::Model(ModelRef::new(
                             m.provider.clone(),
@@ -2903,7 +2710,7 @@ impl GatewayService {
         if !self.dsh.is_connected() {
             self.reply_control_result(
                 msg, chat_key, ch,
-                "执行器还没连接，会话没有开启。先在桌面端「连接执行器」里连上，再说「开会话」。",
+                "执行器还没连接，会话没有开启。先在桌面端「DSH 连接器」里连上，再说「开会话」。",
                 false,
             )
             .await;
@@ -2918,10 +2725,22 @@ impl GatewayService {
             .await;
             return;
         };
-        let ch_cfg = ch.current_config();
-        let existing = self.bots.lock().unwrap().get_binding(chat_key);
-        let bot = self.resolve_bot_for_channel(existing.as_ref(), &ch_cfg);
+        let bot = self.execution_profile();
+        if !bot.tool_groups.control {
+            self.reply_control_result(msg,chat_key,ch,"此连接器未启用会话控制，请在设置中检查权限。",false).await;
+            return;
+        }
         let mut binding = self.get_or_create_binding(msg, chat_key, &bot);
+        if let Some(s) = &state.session {
+            if !self.session_available(chat_key, &s.id) {
+                self.reply_control_result(msg, chat_key, ch, "此会话属于其他对话，请新建会话。", false).await;
+                return;
+            }
+            if !s.cwd.as_deref().is_some_and(|cwd| same_directory(cwd, &workspace.path)) {
+                self.reply_control_result(msg, chat_key, ch, "历史对话与所选目录不匹配，请重新选择。", false).await;
+                return;
+            }
+        }
         let session_id = match (state.session_mode, &state.session) {
             (Some(SessionMode::History), Some(s)) => s.id.clone(),
             _ => match self
@@ -2946,6 +2765,9 @@ impl GatewayService {
             .unwrap()
             .get_binding(chat_key)
             .unwrap_or(binding);
+        if binding.session_id.as_ref() != Some(&session_id) {
+            binding.override_model = None;
+        }
         binding.bot_id = bot.id.clone();
         binding.session_id = Some(session_id.clone());
         binding.workspace_id = workspace.id.clone().or_else(|| {
@@ -2994,10 +2816,15 @@ impl GatewayService {
                 });
             }
         }
-        let _ = self.bots.lock().unwrap().upsert_binding(binding);
+        let saved = self.bots.lock().unwrap().upsert_binding(binding);
+        if let Err(error) = saved {
+            self.reply_control_result(msg, chat_key, ch, &format!("未能切换会话，任务没有发送。{error}"), false).await;
+            return;
+        }
         self.set_session_meta(
             &session_id,
             SessionRuntimeMeta {
+                workspace_path: Some(workspace.path.clone()),
                 chat_key: Some(chat_key.to_string()),
                 channel_id: Some(msg.channel_id.clone()),
                 chat_id: Some(msg.chat_id.clone()),
@@ -3015,24 +2842,19 @@ impl GatewayService {
                 Some(json!({ "botId": bot.id, "sessionId": session_id })),
             )
             .await;
-        self.reply_control_result(
-            msg,
-            chat_key,
-            ch,
-            &format!(
-                "会话已开启：\n{}\n{}",
-                state.summary_lines().join("\n"),
-                if state.task.is_some() {
-                    "正在投递你确认过的任务，投递结果马上同步。"
-                } else {
-                    "需要输入什么命令、执行什么任务吗？我等你下一条明确任务，不会自行解读。"
-                }
-            ),
-            true,
-        )
-        .await;
-        if let Some(task) = state.task.clone() {
-            self.deliver_routed_task(&task, msg).await;
+        if let Some(task) = state.task.as_deref() {
+            self.deliver_with_files(task, &state.attachment_paths, msg).await;
+        } else if let Some(next) = state.after_open {
+            let tool = match next {
+                AfterOpen::Permissions => harness::Tool::Permissions,
+                AfterOpen::Plans => harness::Tool::Plans,
+                AfterOpen::Skills => harness::Tool::Skills,
+            };
+            let mut follow = msg.clone();
+            follow.frame.headers.req_id.clear();
+            self.show_settings(tool,&follow,chat_key,ch).await;
+        } else if msg.raw_msg_type != "card_event" {
+            self.reply_control(msg, chat_key, ch, &format!("已选择项目「{}」，可以告诉我任务了。", workspace.name)).await;
         }
     }
 
@@ -3046,7 +2868,47 @@ impl GatewayService {
         workspaces: &[WorkspaceRef],
         sessions: &[SessionRef],
     ) {
+        let binding = self.bots.lock().unwrap().get_binding(chat_key);
+        if binding.as_ref().and_then(|b| b.session_id.as_ref()) != pending.session_id.as_ref() {
+            self.reply_control_result(msg,chat_key,ch,"对话已经切换，请重新选择。",false).await;
+            return;
+        }
+        let owner = self.execution_profile();
+        if owner.connector_id.as_deref() != Some("dsh") || binding.as_ref().is_some_and(|b| b.bot_id != owner.id) {
+            self.reply_control_result(msg,chat_key,ch,"DSH 尚未绑定，请先配置连接器。",false).await;
+            return;
+        }
+        let mut original = msg.clone();
+        original.msg_id = pending.original_message_id.clone();
+        original.text = pending.original_text.clone();
+        let msg = &original;
         match &pending.candidates[index] {
+            PendingRouteCandidate::QuotedTask { session, path } => {
+                if self.validate_quoted_task(msg, chat_key, ch, session, path, pending).await {
+                    if let Some(task) = &pending.task {
+                        self.deliver_with_files(task, &pending.attachment_paths, msg).await;
+                    }
+                }
+                return;
+            }
+            PendingRouteCandidate::ReopenQuote(ws, files) => {
+                if !self.quote_directory_available(&ws.path).await {
+                    self.reply_control_result(msg, chat_key, ch, "原目录已不可用，请重新选择项目。任务未发送。", false).await;
+                    return;
+                }
+                let state = GuideState {
+                    workspace: Some(ws.clone()), session_mode: Some(SessionMode::New),
+                    model: ModelChoice::Default { known: None }, effort: EffortChoice::Default,
+                    task: pending.task.clone(), attachment_paths: files.clone(),
+                    ..Default::default()
+                };
+                self.execute_guide(state, msg, chat_key, ch, workspaces, sessions).await;
+                return;
+            }
+            PendingRouteCandidate::Tool(tool) => {
+                self.run_tool(tool, pending, msg, chat_key, ch, workspaces, sessions).await;
+                return;
+            }
             PendingRouteCandidate::Control { ops, model } => {
                 self.execute_control_ops(ops.clone(), model.clone(), pending.task.clone(), msg, chat_key, ch, true).await;
                 return;
@@ -3062,8 +2924,8 @@ impl GatewayService {
             _ => {}
         }
         if matches!(&pending.candidates[index], PendingRouteCandidate::SendTask) {
-            if let Some(task) = pending.task.clone() {
-                self.deliver_routed_task(&task, msg).await;
+            if let Some(task) = pending.task.as_deref() {
+                self.deliver_with_files(task, &pending.attachment_paths, msg).await;
             }
             return;
         }
@@ -3083,6 +2945,9 @@ impl GatewayService {
                 task: pending.task.clone(),
             },
             PendingRouteCandidate::SendTask
+            | PendingRouteCandidate::ReopenQuote(..)
+            | PendingRouteCandidate::QuotedTask { .. }
+            | PendingRouteCandidate::Tool(_)
             | PendingRouteCandidate::Control { .. }
             | PendingRouteCandidate::Guide(_)
             | PendingRouteCandidate::ModelChoice { .. } => unreachable!(),
@@ -3100,29 +2965,7 @@ impl GatewayService {
         .await;
     }
 
-    fn is_chat_unbound(&self, chat_key: &str) -> bool {
-        self.bots
-            .lock()
-            .unwrap()
-            .get_binding(chat_key)
-            .and_then(|b| b.session_id)
-            .map(|sid| sid.trim().is_empty())
-            .unwrap_or(true)
-    }
-
-    /// Returns true when the bridge handled the message (query, list,
-    /// switch, confirmation). Ordinary tasks return false and continue
-    /// into the merger exactly as before. Messages with attachments keep
-    /// the existing immediate-merge path so files are never dropped by a
-    /// routing decision.
-    ///
-    /// Strategy:
-    /// 1. Deterministic fast paths for exact pending replies & short exact queries (0ms).
-    /// 2. When the small-model translator is ready, use it as the PRIMARY semantic
-    ///    router (including pending list resolution and disambiguating rule misses/ties),
-    ///    skipping only obvious long code/log dumps inside an already-bound session.
-    /// 3. Fall back to the deterministic rule router when unconfigured or on API errors.
-    /// 4. Rust always validates targets, allowlist guards, and confirmation gates.
+    /// Every user task, including attachments and quotes, passes through this gate.
     async fn try_handle_route(
         self: &Arc<Self>,
         msg: &WeComInboundMessage,
@@ -3130,15 +2973,29 @@ impl GatewayService {
         ch: &Arc<WeComChannel>,
     ) -> bool {
         if !msg.attachments.is_empty() {
-            return false;
+            if msg.attachments.iter().any(|a| a.local_path.is_none()) {
+                self.reply_control_result(msg, chat_key, ch, "附件未下载成功，请重新发送。任务尚未提交。", false).await;
+                return true;
+            }
+            self.pending_guides.lock().unwrap().remove(chat_key);
+            self.pending_route_confirmations.lock().unwrap().remove(chat_key);
+            let mut request = msg.clone();
+            if request.text.trim().is_empty() {
+                request.text = "查看附件并概括内容".into();
+            }
+            for attachment in &msg.attachments {
+                request.text.push_str(&format!("\n附件：{}", attachment.filename.as_deref().unwrap_or("企微附件")));
+            }
+            let (ws, sessions, _) = self.route_candidates(chat_key).await;
+            return self.gate_dsh_dispatch(&request, chat_key, ch, &ws, &sessions).await;
         }
 
-        // Quoted replies continue their source conversation.
-        if let Some(handled) = self.handle_quote(msg, chat_key, ch).await {
-            return handled;
-        }
         // Guided open-session replies (numbers/default/back/cancel)
         // have priority over ordinary routing and the translator.
+        if self.handle_page_request(msg, chat_key, ch).await { return true; }
+        if matches!(msg.text.trim(), "菜单"|"选项"|"操作"|"/help") {
+            self.pending_guides.lock().unwrap().remove(chat_key);
+        }
         if self.handle_guide_reply(msg, chat_key, ch).await {
             return true;
         }
@@ -3163,25 +3020,33 @@ impl GatewayService {
             if matches!(text, "上一步" | "返回" | "改选" | "重选")
                 && matches!(pending.candidates.first(), Some(PendingRouteCandidate::Guide(_)))
             {
-                self.pending_route_confirmations.lock().unwrap().remove(chat_key);
+                if self.take_route_action(chat_key, &pending.confirm_id, CardAction::Back).is_none() {
+                    return true;
+                }
                 if let Some(PendingRouteCandidate::Guide(mut state)) =
                     pending.candidates.first().cloned()
                 {
                     state.back();
-                    let (workspaces, sessions, _models) = self.route_candidates().await;
+                    let (workspaces, sessions, _models) = self.route_candidates(&chat_key).await;
                     self.render_guide(state, msg, chat_key, ch, &workspaces, &sessions, None)
                         .await;
                 }
                 return true;
             }
             if matches!(text, "取消" | "算了" | "不用了" | "cancel") {
-                self.pending_route_confirmations.lock().unwrap().remove(chat_key);
-                let _ = ch
-                    .reply_markdown(&msg.frame, &msg.chat_id, "好的，已取消切换，任务没有发出去。")
-                    .await;
+                if self.take_route_action(chat_key, &pending.confirm_id, CardAction::Cancel).is_none() {
+                    return true;
+                }
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    "好的，已取消切换，任务没有发出去。",
+                )
+                .await;
                 return true;
             }
-            let confirmed_index = parse_confirmation_reply(text, pending.candidates.len()).or_else(
+            let confirmed_index = (!pending.guard_override).then(|| parse_confirmation_reply(text, pending.candidates.len())).flatten().or_else(
                 || {
                     if pending.candidates.len() == 1 {
                         let ok = if pending.guard_override {
@@ -3196,8 +3061,11 @@ impl GatewayService {
                 },
             );
             if let Some(index) = confirmed_index {
-                self.pending_route_confirmations.lock().unwrap().remove(chat_key);
-                let (workspaces, sessions, _models) = self.route_candidates().await;
+                let action = if pending.actionable { CardAction::Approve } else { CardAction::Pick(index) };
+                if self.take_route_action(chat_key, &pending.confirm_id, action).is_none() {
+                    return true;
+                }
+                let (workspaces, sessions, _models) = self.route_candidates(&chat_key).await;
                 self.execute_pending_candidate(&pending, index, msg, chat_key, ch, &workspaces, &sessions)
                     .await;
                 return true;
@@ -3218,30 +3086,61 @@ impl GatewayService {
                 .await;
                 return true;
             }
-            self.pending_route_confirmations.lock().unwrap().remove(chat_key);
+            self.take_route_action(chat_key, &pending.confirm_id, CardAction::Cancel);
         }
+
+        if self.handle_harness(msg, chat_key, ch).await { return true; }
 
         // Simplified control plane: deterministic rules first. The
         // small model only classifies a message the rules could not
         // settle but that still smells like a control instruction;
         // it never reinterprets numbered replies (consumed above)
         // and never splits tasks out of control sentences.
-        let (workspaces, sessions, models) = self.route_candidates().await;
+        let (workspaces, sessions, models) = self.route_candidates(&chat_key).await;
+        // Explicit skill references must reach the normal approval gate verbatim;
+        // words in their arguments are not requests to switch folders or models.
+        if msg.text.trim_start().starts_with('/') {
+            let sid = self.bots.lock().unwrap().get_binding(chat_key).and_then(|b| b.session_id);
+            if let (Some(sid), Some(token)) = (sid, msg.text.split_whitespace().next()) {
+                let skills = self.dsh.session_skills(&sid).await.unwrap_or_default();
+                if skills.iter().any(|s| s.name == &token[1..]) {
+                    return self.gate_dsh_dispatch(msg, chat_key, ch, &workspaces, &sessions).await;
+                }
+            }
+        }
         let rule_decision = parse_route(&msg.text, &workspaces, &sessions);
+        if matches!(rule_decision, RouteDecision::Passthrough)
+            && !crate::gateway::routing::is_obvious_task_for_model_skip(&msg.text) {
+            let binding = self.bots.lock().unwrap().get_binding(chat_key);
+            let named: Vec<_> = workspaces.iter().filter(|w| w.name.chars().count() >= 2
+                && msg.text.to_lowercase().contains(&w.name.to_lowercase())).cloned().collect();
+            let current = binding.as_ref().and_then(|b| b.workspace_path.as_deref());
+            // A named project must not silently fall through to another active directory.
+            if !named.is_empty() && !(named.len() == 1 && current.is_some_and(|path| same_directory(path,&named[0].path))) {
+                let state = GuideState {
+                    workspace: (named.len() == 1).then(|| named[0].clone()),
+                    task: sanitize_task(Some(msg.text.clone())),
+                    model: ModelChoice::Default { known: None },
+                    effort: EffortChoice::Default,
+                    ..Default::default()
+                };
+                self.start_guide(state,msg,chat_key,ch,&named,&sessions,None).await;
+                return true;
+            }
+        }
         let decision = if !matches!(rule_decision, RouteDecision::Passthrough) {
             rule_decision
         } else if model_ready && looks_like_routing(&msg.text, &workspaces) {
-            let current = self.format_current_route_summary(chat_key, &workspaces, &sessions);
-            let habit_bot = self.resolve_bot_for_channel(
-                self.bots.lock().unwrap().get_binding(chat_key).as_ref(),
-                &ch.current_config(),
-            );
-            let habits = self.habit_summary_for_bot(&habit_bot.id);
+            let binding = self.bots.lock().unwrap().get_binding(chat_key);
+            let current =
+                Self::format_current_route_summary(binding.as_ref(), &workspaces, &sessions);
+            let habits = self.habit_summary_for_bot(&surface_id(chat_key));
             match client
                 .translate_input(&msg.text, &workspaces, &sessions, &models, &[], &current, &habits)
                 .await
             {
-                Ok(RouteDecision::SelectCandidate { .. } | RouteDecision::CancelPending) => {
+                Ok(RouteDecision::SelectCandidate { .. } | RouteDecision::CancelPending |
+                    RouteDecision::StopCurrent | RouteDecision::CompactCurrent) => {
                     rule_decision
                 }
                 Ok(model_decision) => model_decision,
@@ -3249,6 +3148,7 @@ impl GatewayService {
                     self.audit
                         .record("warn", "routing", &msg.user_id, err, None)
                         .await;
+                    self.notify_state_changed("routing-warn");
                     rule_decision
                 }
             }
@@ -3285,13 +3185,13 @@ impl GatewayService {
             return true;
         }
         if !self.dsh.is_connected() {
-            let _ = ch
-                .reply_markdown(
-                    &msg.frame,
-                    &msg.chat_id,
-                    "执行器还没连接，先在桌面端「连接执行器」里连上。任务没有发出去。",
-                )
-                .await;
+            self.reply_control(
+                msg,
+                chat_key,
+                ch,
+                "DSH 还没连接。请在桌面端左上角展开侧栏，打开「DSH 连接器」完成连接。任务尚未发送。",
+            )
+            .await;
             return true;
         }
         let binding = self.bots.lock().unwrap().get_binding(chat_key);
@@ -3301,8 +3201,7 @@ impl GatewayService {
             .filter(|sid| !sid.trim().is_empty());
         let summary = summarize_task(&msg.text);
         if let Some(sid) = session_id {
-            let ch_cfg = ch.current_config();
-            let bot = self.resolve_bot_for_channel(binding.as_ref(), &ch_cfg);
+            let bot = self.execution_profile();
             let cwd = binding
                 .as_ref()
                 .and_then(|b| b.workspace_path.clone())
@@ -3319,8 +3218,8 @@ impl GatewayService {
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| sid.to_string());
             let heading = format_confirm_heading(
-                "向当前会话投递任务",
-                &format!("`session/prompt` → `{ws_name}` / **{sess_title}**：「{summary}」"),
+                "交给 DSH 执行",
+                &format!("项目「{ws_name}」 · {sess_title} · 任务：{summary}"),
             );
             self.store_pending_confirmation(
                 msg,
@@ -3333,10 +3232,11 @@ impl GatewayService {
             )
             .await;
         } else {
-            // No session yet: collect project/session/model/effort
-            // step by step instead of popping a create-session card.
             let mut state = GuideState::default();
             state.task = sanitize_task(Some(msg.text.clone()));
+            state.attachment_paths = msg.attachments.iter().filter_map(|a| a.local_path.clone()).collect();
+            state.model = ModelChoice::Default { known: None };
+            state.effort = EffortChoice::Default;
             self.start_guide(
                 state,
                 msg,
@@ -3349,22 +3249,6 @@ impl GatewayService {
             .await;
         }
         true
-    }
-
-    #[allow(dead_code)]
-    async fn notify_switch_result(
-        &self,
-        ch: &Arc<WeComChannel>,
-        msg: &WeComInboundMessage,
-        text: &str,
-        has_task: bool,
-    ) {
-        if has_task {
-            // Keep msg.frame's inbound req_id free for the streaming task reply.
-            let _ = ch.proactive_send_markdown(&msg.chat_id, text).await;
-        } else {
-            let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, text).await;
-        }
     }
 
     async fn store_pending_confirmation(
@@ -3401,127 +3285,48 @@ impl GatewayService {
         task: Option<String>,
         guard_override: bool,
         heading: &str,
-        current_session_id: Option<&str>,
+        _current_session_id: Option<&str>,
         is_list_query: bool,
     ) {
-        let mut lines = vec![heading.to_string()];
-        // Single-action confirmation cards already spell out intent + exact
-        // command in `heading`; only render numbered rows for lists/choices.
-        if is_list_query || candidates.len() > 1 {
-            for (i, candidate) in candidates.iter().enumerate() {
-                match candidate {
-                    PendingRouteCandidate::Workspace(w) => {
-                        // Protect names containing `_` in inline code so WeCom markdown
-                        // doesn't pair underscores across name + path into italics.
-                        if w.name.contains('_') {
-                            lines.push(format!("{}. `{}`（`{}`）", i + 1, w.name, w.path));
-                        } else {
-                            lines.push(format!("{}. **{}**（`{}`）", i + 1, w.name, w.path));
-                        }
-                    }
-                    PendingRouteCandidate::Session(s) => {
-                        let mark = if current_session_id == Some(s.id.as_str()) {
-                            " ← 当前"
-                        } else {
-                            ""
-                        };
-                        lines.push(format!(
-                            "{}. **{}**{}{}",
-                            i + 1,
-                            if s.title.trim().is_empty() { "未命名会话" } else { s.title.trim() },
-                            s.cwd.as_deref().map(|c| format!("（`{c}`）")).unwrap_or_default(),
-                            mark
-                        ));
-                    }
-                    PendingRouteCandidate::Model(m) => {
-                        let mark = if current_session_id == Some(m.key.as_str()) {
-                            " ← 当前"
-                        } else {
-                            ""
-                        };
-                        lines.push(format!("{}. `{}`（`{}`）{}", i + 1, m.name, m.key, mark));
-                    }
-                    PendingRouteCandidate::NewSession => {
-                        lines.push(format!("{}. **新建会话**（当前项目）", i + 1));
-                    }
-                    PendingRouteCandidate::SendTask => {
-                        lines.push(format!("{}. **投递任务到当前会话**", i + 1));
-                    }
-                    PendingRouteCandidate::Guide(_) => {
-                        lines.push(format!("{}. **开启会话**", i + 1));
-                    }
-                    PendingRouteCandidate::Control { .. } => {
-                        lines.push(format!("{}. **执行上面的控制操作**", i + 1));
-                    }
-                    PendingRouteCandidate::ModelChoice { provider, model, name, .. } => {
-                        lines.push(format!("{}. **{}**（{}/{}）", i + 1, if name.trim().is_empty() { model.as_str() } else { name.trim() }, provider, model));
-                    }
-                }
-            }
-        }
-        lines.push(if is_list_query {
-            if candidates.len() == 1 {
-                "回复「1」（或确认）切换过去接管；不需要切换可直接忽略或发新指令。10 分钟内有效。"
-                    .to_string()
-            } else {
-                "回复编号确认切换，回复「取消」放弃。".to_string()
-            }
-        } else if candidates.len() == 1 {
-            if guard_override {
-                "这是未注册/白名单外目录，回复「确认」或「是」才执行，回复「取消」放弃。10 分钟内有效。"
-                    .to_string()
-            } else {
-                "回复「确认」（或好/是）我就执行，回复「取消」放弃。10 分钟内有效。".to_string()
-            }
+        let text = if guard_override {
+            format!("{heading}\n这是高风险操作。回复「确认」才执行，或回复「取消」。")
         } else {
-            match &task {
-                Some(task) => {
-                    format!("回复编号我就切过去并把这件事发过去：「{task}」；回复「取消」放弃。")
-                }
-                None => "回复编号确认切换，回复「取消」放弃。".to_string(),
-            }
-        });
+            format!("{heading}\n回复「确认」执行，或回复「取消」。")
+        };
         let confirm_id = format!("rt-{}", Uuid::new_v4().simple());
         let use_card = !is_list_query && candidates.len() == 1;
-        let bot_id = {
-            let binding = self.bots.lock().unwrap().get_binding(chat_key);
-            self.resolve_bot_for_channel(binding.as_ref(), &ch.current_config()).id
+        let binding = self.bots.lock().unwrap().get_binding(chat_key);
+        let pending = PendingRouteConfirmation {
+            confirm_id,
+            candidates,
+            task,
+            original_text: msg.text.clone(),
+            original_message_id: msg.msg_id.clone(),
+            attachment_paths: msg.attachments.iter().filter_map(|a| a.local_path.clone()).collect(),
+            guard_override,
+            expires_at: std::time::Instant::now() + Duration::from_secs(600),
+            heading: heading.to_string(),
+            bot_id: ASSISTANT.into(),
+            actionable: use_card,
+            session_id: binding.and_then(|b| b.session_id),
         };
-        self.pending_route_confirmations.lock().unwrap().insert(
-            chat_key.to_string(),
-            PendingRouteConfirmation {
-                confirm_id: confirm_id.clone(),
-                candidates,
-                task,
-                original_text: msg.text.clone(),
-                guard_override,
-                expires_at: std::time::Instant::now() + Duration::from_secs(600),
-                heading: heading.to_string(),
-                bot_id,
-                actionable: use_card,
-            },
-        );
-        if use_card {
-            // Interactive WeCom card with approve/cancel buttons; automatically
-            // falls back to markdown if the client rejects template_card.
-            let card = build_route_confirm_card(&confirm_id, heading, guard_override);
-            self.record_sent(chat_key, heading, MessageSource::Control);
-            if let Err(err) = ch.send_template_card(&msg.chat_id, &card, Some(&msg.frame)).await {
-                // Card delivery failed: never leave the user staring at
-                // nothing — fall back to a text confirmation.
-                tracing::warn!("[gateway] confirm card send failed: {err}");
-                self.reply_control_result(
-                    msg,
-                    chat_key,
-                    ch,
-                    &format!("确认卡没发出去（{err}），改用文字确认：\n{}", lines.join("\n")),
-                    false,
-                )
-                .await;
-            }
+        let card = cards::route(&pending, 0);
+        self.pending_route_confirmations.lock().unwrap().insert(chat_key.to_string(), pending);
+        self.notify_state_changed("pending-route");
+        if let Some(card) = card {
+            let text = if use_card {text} else {cards::page_fallback(&card)};
+            self.send_choice_card(msg, chat_key, ch, card, text).await;
         } else {
-            self.reply_control(msg, chat_key, ch, &lines.join("\n")).await;
+            self.reply_control(msg, chat_key, ch, &text).await;
         }
+    }
+
+    async fn deliver_with_files(&self, task: &str, files: &[String], msg: &WeComInboundMessage) {
+        let mut prompt = task.to_owned();
+        for path in files {
+            prompt.push_str(&format!("\n[企微附件本地路径：{path}]"));
+        }
+        self.deliver_routed_task(&prompt, msg).await;
     }
 
     async fn deliver_routed_task(&self, task: &str, msg: &WeComInboundMessage) {
@@ -3531,163 +3336,7 @@ impl GatewayService {
             tracing::warn!("[gateway] refused to deliver non-task text to DSH: {task:?}");
             return;
         };
-        let task = task.as_str();
-        let mut routed = msg.clone();
-        routed.text = task.to_string();
-        routed.quote_text = None;
-        routed.quote_msg_id = None;
-        routed.attachments = Vec::new();
-        self.dispatch_merged_message(task.to_string(), routed.clone(), vec![routed])
-            .await;
-    }
-
-    #[allow(dead_code)]
-    async fn switch_to_workspace(
-        &self,
-        workspace: &WorkspaceRef,
-        task: Option<String>,
-        msg: &WeComInboundMessage,
-        chat_key: &str,
-        ch: &Arc<WeComChannel>,
-    ) {
-        if !self.dsh.is_connected() {
-            let _ = ch
-                .reply_markdown(
-                    &msg.frame,
-                    &msg.chat_id,
-                    "执行器还没连接，先在桌面端「连接执行器」里连上，再发一次切换。任务没有发出去。",
-                )
-                .await;
-            return;
-        }
-        let ch_cfg = ch.current_config();
-        let existing = self.bots.lock().unwrap().get_binding(chat_key);
-        let bot = self.resolve_bot_for_channel(existing.as_ref(), &ch_cfg);
-        let mut binding = self.get_or_create_binding(msg, chat_key, &bot);
-
-        // Take over the most recent session in that workspace; only
-        // create one when the workspace has none.
-        let mut summaries = self.dsh.session_list(50).await.unwrap_or_default();
-        summaries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        let recent = summaries
-            .into_iter()
-            .find(|s| s.cwd.as_deref().map(|c| same_directory(c, &workspace.path)).unwrap_or(false));
-        let (session_id, took_over) = match recent {
-            Some(s) => (s.id, true),
-            None => match self.create_session_in(&workspace.path, binding.clone(), &bot).await {
-                Ok(id) => (id, false),
-                Err(err) => {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            &format!("切到 **{}** 时新建会话失败：{err}。任务没有发出去。", workspace.name),
-                        )
-                        .await;
-                    return;
-                }
-            },
-        };
-
-        // Move the pointer first, then deliver the task — this ordering
-        // is the fix for switch+task sentences losing their task half.
-        binding.bot_id = bot.id.clone();
-        binding.session_id = Some(session_id.clone());
-        binding.workspace_id = workspace.id.clone();
-        binding.workspace_path = Some(workspace.path.clone());
-        binding.override_cwd = Some(workspace.path.clone());
-        binding.harness_id = "dsh".to_string();
-        binding.last_route_at = Some(Utc::now().to_rfc3339());
-        let _ = self.bots.lock().unwrap().upsert_binding(binding);
-        self.set_session_meta(
-            &session_id,
-            SessionRuntimeMeta {
-                chat_key: Some(chat_key.to_string()),
-                channel_id: Some(msg.channel_id.clone()),
-                chat_id: Some(msg.chat_id.clone()),
-                chat_type: Some(msg.chat_type.clone()),
-                bot_id: bot.id.clone(),
-                hop_count: 0,
-            },
-        );
-        self.audit
-            .record(
-                "info",
-                "routing",
-                &msg.user_id,
-                format!("切换到工作区 {}", workspace.name),
-                None,
-            )
-            .await;
-        let notice = format!(
-            "已切到 **{}**（{}）。{}",
-            workspace.name,
-            if took_over { "接管最近会话" } else { "新建会话" },
-            if task.is_some() { "正在把任务发过去…" } else { "直接发任务就行。" }
-        );
-        self.notify_switch_result(ch, msg, &notice, task.is_some()).await;
-        if let Some(task) = task {
-            self.deliver_routed_task(&task, msg).await;
-        }
-    }
-
-    #[allow(dead_code)]
-    async fn switch_to_session(
-        &self,
-        session: &SessionRef,
-        task: Option<String>,
-        msg: &WeComInboundMessage,
-        chat_key: &str,
-        ch: &Arc<WeComChannel>,
-        workspaces: &[WorkspaceRef],
-    ) {
-        if !self.dsh.is_connected() {
-            let _ = ch
-                .reply_markdown(
-                    &msg.frame,
-                    &msg.chat_id,
-                    "执行器还没连接，先在桌面端「连接执行器」里连上，再发一次切换。任务没有发出去。",
-                )
-                .await;
-            return;
-        }
-        let ch_cfg = ch.current_config();
-        let existing = self.bots.lock().unwrap().get_binding(chat_key);
-        let bot = self.resolve_bot_for_channel(existing.as_ref(), &ch_cfg);
-        let mut binding = self.get_or_create_binding(msg, chat_key, &bot);
-        binding.bot_id = bot.id.clone();
-        binding.session_id = Some(session.id.clone());
-        if let Some(cwd) = &session.cwd {
-            binding.workspace_path = Some(cwd.clone());
-            binding.override_cwd = Some(cwd.clone());
-            binding.workspace_id = workspaces
-                .iter()
-                .find(|w| same_directory(&w.path, cwd))
-                .and_then(|w| w.id.clone());
-        }
-        binding.harness_id = "dsh".to_string();
-        binding.last_route_at = Some(Utc::now().to_rfc3339());
-        let _ = self.bots.lock().unwrap().upsert_binding(binding);
-        self.set_session_meta(
-            &session.id,
-            SessionRuntimeMeta {
-                chat_key: Some(chat_key.to_string()),
-                channel_id: Some(msg.channel_id.clone()),
-                chat_id: Some(msg.chat_id.clone()),
-                chat_type: Some(msg.chat_type.clone()),
-                bot_id: bot.id.clone(),
-                hop_count: 0,
-            },
-        );
-        let title = if session.title.trim().is_empty() { "未命名会话" } else { session.title.trim() };
-        let notice = format!(
-            "已切到会话 **{title}**。{}",
-            if task.is_some() { "正在把任务发过去…" } else { "直接发任务就行。" }
-        );
-        self.notify_switch_result(ch, msg, &notice, task.is_some()).await;
-        if let Some(task) = task {
-            self.deliver_routed_task(&task, msg).await;
-        }
+        self.dispatch_confirmed_task(task, msg).await;
     }
 
     /// Execute compound control ops (new session / model switch / effort
@@ -3706,7 +3355,7 @@ impl GatewayService {
         dispatch_confirmed: bool,
     ) {
         if !self.dsh.is_connected() {
-            self.reply_control_result(msg, chat_key, ch, "执行器还没连接，控制操作没有执行。先在桌面端「连接执行器」里连上再发一次。", false).await;
+            self.reply_control_result(msg, chat_key, ch, "执行器还没连接，控制操作没有执行。先在桌面端「DSH 连接器」里连上再发一次。", false).await;
             return;
         }
         // Resolve the model target against the real catalog.
@@ -3750,7 +3399,6 @@ impl GatewayService {
                     };
                     let candidates: Vec<PendingRouteCandidate> = pool
                         .into_iter()
-                        .take(20)
                         .map(|m| PendingRouteCandidate::ModelChoice {
                             ops: ops.clone(),
                             provider: m.provider.clone(),
@@ -3776,9 +3424,8 @@ impl GatewayService {
         }
         // Effort-only switch needs a known current model: the DSH API
         // (session/selectModel) takes provider+model+reasoningEffort.
-        let ch_cfg = ch.current_config();
         let existing = self.bots.lock().unwrap().get_binding(chat_key);
-        let bot = self.resolve_bot_for_channel(existing.as_ref(), &ch_cfg);
+        let bot = self.execution_profile();
         if model.is_none() && ops.effort.is_some() {
             let current = existing
                 .as_ref()
@@ -3805,7 +3452,7 @@ impl GatewayService {
         let cwd = resolve_effective_cwd(Some(&binding), &bot);
 
         if !dispatch_confirmed {
-            let mut items: Vec<String> = Vec::new();
+            let mut items = vec![format!("- 项目：{cwd}")];
             if ops.new_session {
                 items.push(format!("- 新建会话：当前项目/目录（`{cwd}`）"));
             }
@@ -3911,13 +3558,10 @@ impl GatewayService {
                 Some(json!({ "botId": bot.id, "sessionId": session_id })),
             )
             .await;
-        self.reply_control_result(msg, chat_key, ch, &format!(
-                    "{}。{}",
-                    done.join("；"),
-                    if task.is_some() { "正在投递任务，投递结果马上同步。" } else { "直接发任务就行。" }
-                ), true).await;
         if let Some(task) = task {
             self.deliver_routed_task(&task, msg).await;
+        } else if msg.raw_msg_type != "card_event" {
+            self.reply_control(msg, chat_key, ch, &done.join("；")).await;
         }
     }
 
@@ -3935,26 +3579,27 @@ impl GatewayService {
         match decision {
             RouteDecision::Passthrough => {}
             RouteDecision::ListCapabilities => {
-                self.reply_control(
-                    msg,
-                    chat_key,
-                    ch,
-                    &crate::gateway::capabilities::render_capabilities_help(),
-                )
-                .await;
+                self.show_tools(msg,chat_key,ch).await;
             }
             RouteDecision::SearchSessions { query } => {
                 if !self.dsh.is_connected() {
-                    let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "执行器还没连接，连上之后才能搜索历史会话。").await;
+                    self.reply_control(msg, chat_key, ch, "执行器还没连接，连上之后才能搜索历史会话。").await;
                     return;
                 }
                 match self.dsh.session_search(&query).await {
                     Ok(val) => {
-                        let text = format_session_search_results(&query, &val);
-                        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &text).await;
+                        let found: Vec<_> = search_candidates(&val, sessions).into_iter().filter(|item| {
+                            matches!(item, PendingRouteCandidate::Session(s) if self.session_available(chat_key, &s.id))
+                        }).collect();
+                        if found.is_empty() {
+                            self.reply_control(msg,chat_key,ch,"没有找到带工作目录的可接续对话，请换个关键词。").await;
+                        } else {
+                            self.store_pending_confirmation_with_opts(msg, chat_key, ch, found, None, false,
+                                "继续哪个历史对话？", None, true).await;
+                        }
                     }
                     Err(err) => {
-                        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &format!("搜索会话失败：{err}")).await;
+                        self.reply_control(msg, chat_key, ch, &format!("搜索会话失败：{err}")).await;
                     }
                 }
             }
@@ -3965,15 +3610,15 @@ impl GatewayService {
                         self.dispatcher.abort_stream(&sid);
                         match self.dsh.session_cancel(&sid).await {
                             Ok(_) => {
-                                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "已停止当前任务。").await;
+                                self.reply_control(msg, chat_key, ch, "已停止当前任务。").await;
                             }
                             Err(err) => {
-                                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &format!("停止失败：{err}")).await;
+                                self.reply_control(msg, chat_key, ch, &format!("停止失败：{err}")).await;
                             }
                         }
                     }
                     None => {
-                        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "当前没有正在运行的会话。").await;
+                        self.reply_control(msg, chat_key, ch, "当前没有正在运行的会话。").await;
                     }
                 }
             }
@@ -3982,23 +3627,24 @@ impl GatewayService {
                 match sid.filter(|s| !s.trim().is_empty()) {
                     Some(sid) => match self.dsh.commands_execute(&sid, "/compact").await {
                         Ok(_) => {
-                            let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "已压缩当前会话上下文。").await;
+                            self.reply_control(msg, chat_key, ch, "已压缩当前会话上下文。").await;
                         }
                         Err(err) => {
-                            let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &format!("压缩失败：{err}")).await;
+                            self.reply_control(msg, chat_key, ch, &format!("压缩失败：{err}")).await;
                         }
                     },
                     None => {
-                        let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, "当前没有会话可压缩。").await;
+                        self.reply_control(msg, chat_key, ch, "当前没有会话可压缩。").await;
                     }
                 }
             }
             RouteDecision::QueryCurrent => {
                 let binding = self.bots.lock().unwrap().get_binding(chat_key);
                 let text = match &binding {
+                    Some(b) if b.session_id.is_none() && b.workspace_path.is_none() && b.override_cwd.is_none() =>
+                        "还没有打开项目。直接说任务，或发「菜单」选择项目和历史对话。".into(),
                     Some(b) => {
-                        let ch_cfg = ch.current_config();
-                        let bot = self.resolve_bot_for_channel(Some(b), &ch_cfg);
+                        let bot = self.execution_profile();
                         let cwd = b
                             .workspace_path
                             .clone()
@@ -4022,7 +3668,7 @@ impl GatewayService {
                             .map(|m| format!("{}/{}", m.provider, m.model))
                             .unwrap_or_else(|| "跟随 DSH 默认".to_string());
                         format!(
-                            "当前在 **{name}**（`{cwd}`），会话：{session_title}，模型：`{model_label}`。\n要开始干活回复「开会话」，我一步步带你选项目、会话、模型和强度；也可以直接问「有哪些项目/模型/强度」。"
+                            "当前项目 **{name}**（`{cwd}`）\n\n对话 · {session_title}\n\n模型 · `{model_label}`\n\n发「菜单」可以调整设置。"
                         )
                     }
                     None => "还没绑定项目。回复「开会话」我一步步带你选项目、会话、模型和强度；也可以先问「有哪些项目」。".to_string(),
@@ -4031,7 +3677,8 @@ impl GatewayService {
             }
 
             RouteDecision::ListRunning => {
-                let running = self.running_sessions().await;
+                let (mut running, _) = self.session_snapshot().await;
+                running.retain(|s| self.session_available(chat_key, &s.session_id));
                 let text = render_running_sessions(&running, self.dsh.is_connected());
                 self.reply_control(msg, chat_key, ch, &text).await;
             }
@@ -4053,7 +3700,7 @@ impl GatewayService {
             }
             RouteDecision::ListSessions => {
                 let mut state = GuideState::default();
-                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                self.prefill_guide_from_binding(&mut state, chat_key, workspaces, sessions);
                 state.session = None;
                 state.session_mode = Some(SessionMode::History);
                 state.step = GuideStep::SessionPick;
@@ -4070,17 +3717,17 @@ impl GatewayService {
             }
             RouteDecision::ListModels => {
                 if !self.dsh.is_connected() {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "执行器还没连接，连上之后才能读取可选模型列表。",
-                        )
-                        .await;
+                    self.reply_control(
+                        msg,
+                        chat_key,
+                        ch,
+                        "执行器还没连接，连上之后才能读取可选模型列表。",
+                    )
+                    .await;
                     return;
                 }
                 let mut state = GuideState::default();
-                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                self.prefill_guide_from_binding(&mut state, chat_key, workspaces, sessions);
                 state.model = ModelChoice::Unknown;
                 state.effort = EffortChoice::Unknown;
                 state.step = GuideStep::Model;
@@ -4097,7 +3744,7 @@ impl GatewayService {
             }
             RouteDecision::ListEfforts => {
                 let mut state = GuideState::default();
-                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                self.prefill_guide_from_binding(&mut state, chat_key, workspaces, sessions);
                 state.effort = EffortChoice::Unknown;
                 state.step = GuideStep::Effort;
                 self.start_guide(
@@ -4113,7 +3760,7 @@ impl GatewayService {
             }
             RouteDecision::SwitchModel { model } => {
                 let mut state = GuideState::default();
-                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
+                self.prefill_guide_from_binding(&mut state, chat_key, workspaces, sessions);
                 state.model = ModelChoice::Chosen(model);
                 state.effort = EffortChoice::Unknown;
                 self.start_guide(state, msg, chat_key, ch, workspaces, sessions, None)
@@ -4190,27 +3837,11 @@ impl GatewayService {
                 .await;
             }
             RouteDecision::AmbiguousSession { candidates, task } => {
-                let mut state = GuideState::default();
-                self.prefill_guide_from_binding(&mut state, chat_key, ch, workspaces, sessions);
-                state.session = None;
-                state.session_mode = Some(SessionMode::History);
-                state.task = task;
-                state.step = GuideStep::SessionPick;
-                let options: Vec<GuideOption> = candidates
-                    .into_iter()
-                    .map(|c| GuideOption::Session(c.session))
-                    .collect();
-                self.render_guide_with_options(
-                    state,
-                    options,
-                    "有几个相近的会话，你指的是哪个？",
-                    msg,
-                    chat_key,
-                    ch,
-                    workspaces,
-                    sessions,
-                )
-                .await;
+                // Resolve a cross-project history by its own cwd, never
+                // transplant the selected session into the previous project.
+                let candidates = candidates.into_iter().map(|c| PendingRouteCandidate::Session(c.session)).collect();
+                self.store_pending_confirmation_with_opts(msg,chat_key,ch,candidates,task,false,
+                    "继续哪个历史对话？",None,true).await;
             }
             RouteDecision::ConfirmWorkspace { workspace, task } => {
                 let mut state = GuideState::default();
@@ -4261,7 +3892,21 @@ impl GatewayService {
         }
     }
 
+    async fn update_receipt(&self, ch: &WeComChannel, evt: &WeComCardEvent, receipt: &SimpleTemplateCardSpec) {
+        let recipient = (evt.chat_type == "group").then_some(evt.user_id.as_str());
+        if let Err(err) = ch.update_template_card(&evt.frame, receipt, recipient).await {
+            self.audit.record("warn", "wecom", &evt.user_id,
+                format!("企微卡片更新失败：{err}"), Some(json!({"taskId": receipt.task_id}))).await;
+            // An absent ACK isn't a rejection. Don't duplicate successful clicks.
+            if !err.is::<crate::wecom::client::MissingAck>() {
+                let status = format!("{} · {}", receipt.title, receipt.subtitle.as_deref().unwrap_or_default());
+                let _ = ch.proactive_send_markdown(&evt.chat_id, &status).await;
+            }
+        }
+    }
+
     async fn handle_card_event(&self, evt: WeComCardEvent) {
+        if evt.channel_id == LOCAL { return; }
         let Some(ch) = self.get_channel(&evt.channel_id).await else {
             tracing::warn!("[gateway] card event for unknown channel {}", evt.channel_id);
             return;
@@ -4281,8 +3926,9 @@ impl GatewayService {
                 .clone()
                 .or_else(|| parse_route_card_key(&evt.event_key).map(|(id, _)| id.to_string()))
                 .unwrap_or_else(|| "card-ack".to_string()),
+            selection: Vec::new(),
             actions: Vec::new(),
-            source_desc: Some("DSH 控制层".to_string()),
+            source_desc: Some("主助理".to_string()),
             source_desc_color: Some(0),
             danger: false,
             fields: Vec::new(),
@@ -4307,6 +3953,10 @@ impl GatewayService {
             frame: evt.frame.clone(),
         };
 
+        if evt.user_id.is_empty() || !self.is_authorized(&synthetic_msg, &ch.current_config()).await {
+            tracing::warn!("[gateway] rejected unauthorized card click");
+            return;
+        }
         if evt.event_key.trim().is_empty() {
             tracing::warn!(
                 "[gateway] card event without usable event_key (task_id={:?}); replying instead of dropping",
@@ -4315,124 +3965,145 @@ impl GatewayService {
             let _ = ch
                 .update_template_card(&evt.frame, &ack_card("没识别出这次点击", "请重新发送指令"), Some(&evt.user_id))
                 .await;
-            self.reply_control_result(
-                &synthetic_msg,
-                &chat_key,
-                &ch,
-                "收到卡片点击，但没识别出按钮（企微回调没带可用的按钮标识）。没有执行任何操作，请重新发送指令，或直接回复「确认」/「取消」。",
-                false,
-            )
-            .await;
             return;
         }
 
-        let (handled, summary) = self.approvals.try_handle_card_key(&evt.event_key);
+        let (title, (handled, summary)) = if evt.event_key.starts_with("approval:") {
+            if evt.task_id.as_deref().is_some_and(|t| evt.event_key.rsplit(':').next() != Some(t)) { return; }
+            ("审批结果", self.approvals.try_handle_card_key(&chat_key,&evt.event_key))
+        } else if let Some(rest) = evt.event_key.strip_prefix("question:") {
+            let Some((id, action)) = rest.split_once(':') else { return };
+            if evt.task_id.as_deref().is_some_and(|t|t!=id) { return; }
+            let Some(view) = self.questions.list().into_iter().find(|v|v.chat_key == chat_key && v.id == id) else {
+                let _ = ch.update_template_card(&evt.frame,&ack_card("已处理","请使用最新卡片"),Some(&evt.user_id)).await;
+                return;
+            };
+            if let Some(page) = action.strip_prefix("page:").and_then(|n|n.parse().ok()) {
+                if let Some(card) = view.card(page) {
+                    if ch.update_template_card(&evt.frame,&card,Some(&evt.user_id)).await.is_err() {
+                        let _ = ch.send_card_with_fallback(&evt.chat_id,&card,None,Some(&cards::page_fallback(&card))).await;
+                    }
+                }
+                return;
+            }
+            let choice = match action {
+                "done" => "done".to_owned(),
+                "cancel" => "取消".to_owned(),
+                _ => match action.strip_prefix("pick:").and_then(|s|s.parse::<usize>().ok()).and_then(|n|n.checked_add(1)) {
+                    Some(n) => n.to_string(),
+                    None => {
+                        if let Some(mut card) = view.card(0) {
+                            card.subtitle = Some("请先选择一项，再提交".into());
+                            let _ = ch.update_template_card(&evt.frame, &card, Some(&evt.user_id)).await;
+                        }
+                        return;
+                    }
+                }
+            };
+            match self.questions.answer(&chat_key,id,&choice,false) {
+                Ok(text) => ("选择结果",(true,Some(text))),
+                Err(err) => { let _ = ch.proactive_send_markdown(&evt.chat_id,&err).await; return; }
+            }
+        } else { ("",(false,None)) };
         if handled {
-            let text = summary.unwrap_or_else(|| "已处理审批。".to_string());
-            let _ = ch
-                .update_template_card(&evt.frame, &ack_card("审批已处理", &strip_md_inline(&text)), Some(&evt.user_id))
-                .await;
-            self.reply_control_result(&synthetic_msg, &chat_key, &ch, &text, true).await;
+            let text = summary.unwrap_or_else(|| "已处理".to_string());
+            let receipt = ack_card(title, &strip_md_inline(&text));
+            self.update_receipt(&ch, &evt, &receipt).await;
+            self.record_control_result(&synthetic_msg, &chat_key, &text, true).await;
             return;
         }
-        let (q_handled, q_summary) = self.questions.try_handle_card_key(&evt.event_key);
-        if q_handled {
-            let text = q_summary.unwrap_or_else(|| "已记录你的选择。".to_string());
-            let _ = ch
-                .update_template_card(&evt.frame, &ack_card("已选择", &strip_md_inline(&text)), Some(&evt.user_id))
-                .await;
-            self.reply_control_result(&synthetic_msg, &chat_key, &ch, &text, true).await;
+        if let Some(id) = evt.event_key.strip_prefix("route:").and_then(|k| k.strip_suffix(":submit")) {
+            if evt.task_id.as_deref().is_some_and(|task| task != id) { return; }
+            if let Some(mut card) = self.choice_page(&chat_key,id,0) {
+                card.subtitle = Some("请先选择一项，再提交".into());
+                let _ = ch.update_template_card(&evt.frame, &card, Some(&evt.user_id)).await;
+            }
             return;
         }
-        let Some((confirm_id, approve)) = parse_route_card_key(&evt.event_key) else {
+        let Some((confirm_id, action)) = parse_route_card_key(&evt.event_key) else {
             tracing::warn!("[gateway] unrecognized card event_key: {}", evt.event_key);
             let _ = ch
                 .update_template_card(&evt.frame, &ack_card("没识别出这次点击", "请重新发送指令"), Some(&evt.user_id))
                 .await;
-            self.reply_control_result(
-                &synthetic_msg,
-                &chat_key,
-                &ch,
-                "收到卡片点击，但这个按钮我不认识。没有执行任何操作，请重新发送指令。",
-                false,
-            )
-            .await;
             return;
         };
-        let matched = {
-            let mut map = self.pending_route_confirmations.lock().unwrap();
-            match map.get(&chat_key) {
-                Some(p)
-                    if p.confirm_id == confirm_id
-                        && p.expires_at > std::time::Instant::now() =>
-                {
-                    map.remove(&chat_key)
-                }
-                _ => None,
-            }
-        };
-        let Some(pending) = matched else {
-            let _ = ch
-                .update_template_card(&evt.frame, &ack_card("确认卡已过期", "请重新发送指令"), Some(&evt.user_id))
-                .await;
-            self.reply_control_result(
-                &synthetic_msg,
-                &chat_key,
-                &ch,
-                "这张确认卡片已处理或已过期，没有执行任何操作。请重新发送指令。",
-                false,
-            )
-            .await;
+        if evt.task_id.as_deref().is_some_and(|id| id != confirm_id) {
+            tracing::warn!("[gateway] ignoring mismatched card task id");
             return;
-        };
-        if !approve {
-            let _ = ch
-                .update_template_card(&evt.frame, &ack_card("已取消", "DSH 未收到任何操作"), Some(&evt.user_id))
-                .await;
-            self.reply_control_result(
-                &synthetic_msg,
-                &chat_key,
-                &ch,
-                "好的，已取消，DSH 未收到任何操作。",
-                true,
-            )
-            .await;
-            return;
-        }
-        // Approved: ack on the card within the 5s window first, then
-        // execute; each step's result is pushed proactively and
-        // recorded on the desktop timeline.
-        if let Err(err) = ch
-            .update_template_card(
-                &evt.frame,
-                &ack_card("已批准，正在执行…", "结果会紧接着发到这个会话"),
-                Some(&evt.user_id),
-            )
-            .await
-        {
-            tracing::warn!("[gateway] card ack update failed: {err}");
         }
         let mut msg = synthetic_msg;
+        // The event frame can only update the clicked card. Subsequent steps
+        // and results must be sent proactively with a fresh request id.
+        msg.frame.headers.req_id.clear();
+        if let CardAction::Page(page) = action {
+            let card = self.choice_page(&chat_key, confirm_id, page)
+                .unwrap_or_else(|| ack_card("选项已失效", "请使用最新的卡片"));
+            if let Err(err) = ch.update_template_card(&evt.frame, &card, Some(&evt.user_id)).await {
+                tracing::warn!("[gateway] card pagination failed: {err}");
+                if !card.actions.is_empty() {
+                    let fallback = cards::page_fallback(&card);
+                    let _ = ch.send_card_with_fallback(&evt.chat_id, &card, None, Some(&fallback)).await;
+                }
+            }
+            return;
+        }
+        if !confirm_id.starts_with("rt-") {
+            let selection = match action {
+                CardAction::Pick(i) if i < usize::MAX => (i + 1).to_string(),
+                CardAction::Back => "上一步".into(),
+                CardAction::Cancel => "取消".into(),
+                _ => return,
+            };
+            let Ok((state, label, cancel)) = self.take_guide_choice(confirm_id, &chat_key, &selection) else {
+                let _ = ch.update_template_card(&evt.frame, &ack_card("选项已失效", "请使用最新的卡片"), Some(&evt.user_id)).await;
+                return;
+            };
+            let receipt = if cancel { ack_card("已取消", "未开启新对话") }
+                else if action == CardAction::Back { ack_card("已返回上一步", "") }
+                else { ack_card("已选择", &label) };
+            self.update_receipt(&ch, &evt, &receipt).await;
+            self.finish_guide_choice(state, label, cancel, &chat_key, &msg, &ch).await;
+            return;
+        }
+        let matched = self.take_route_action(&chat_key, confirm_id, action);
+        let Some(pending) = matched else {
+            let _ = ch.update_template_card(&evt.frame, &ack_card("确认卡已过期", "请使用最新的卡片"), Some(&evt.user_id)).await;
+            return;
+        };
+        self.notify_state_changed("card-event");
+        let index = match action {
+            CardAction::Cancel => {
+                let receipt = ack_card("已取消", "未执行任何操作");
+                self.update_receipt(&ch, &evt, &receipt).await;
+                self.record_control_result(&msg, &chat_key, "已取消，未执行任何操作。", true).await;
+                return;
+            }
+            CardAction::Back => {
+                let _ = ch.update_template_card(&evt.frame, &ack_card("已返回上一步", ""), Some(&evt.user_id)).await;
+                if let Some(PendingRouteCandidate::Guide(mut state)) = pending.candidates.into_iter().next() {
+                    state.back();
+                    self.finish_guide_choice(state, "上一步".into(), false, &chat_key, &msg, &ch).await;
+                }
+                return;
+            }
+            CardAction::Pick(i) => i,
+            CardAction::Approve => 0,
+            CardAction::Page(_) => unreachable!(),
+        };
+        let dispatch = pending.actionable && (pending.task.is_some() || matches!(
+            pending.candidates.first(), Some(PendingRouteCandidate::Tool(harness::Tool::Skill(..)))
+        ));
+        let title = if dispatch { "已确认 · 主助理 @DSH 请执行" }
+            else if pending.actionable { "已确认" } else { "已选择" };
+        let detail = pending.task.as_deref().map(summarize_task).unwrap_or_default();
+        self.update_receipt(&ch, &evt, &ack_card(title, &detail)).await;
         msg.text = pending.original_text.clone();
-        self.reply_control_result(
-            &msg,
-            &chat_key,
-            &ch,
-            "已批准，正在执行，结果马上同步。",
-            true,
-        )
-        .await;
-        let (workspaces, sessions, _models) = self.route_candidates().await;
+        if !dispatch { self.record_control_result(&msg, &chat_key, title, true).await; }
+        let (workspaces, sessions, _models) = self.route_candidates(&chat_key).await;
         self.execute_pending_candidate(
-            &pending,
-            0,
-            &msg,
-            &chat_key,
-            &ch,
-            &workspaces,
-            &sessions,
-        )
-        .await;
+            &pending, index, &msg, &chat_key, &ch, &workspaces, &sessions,
+        ).await;
+        self.notify_state_changed("card-event");
     }
 
     async fn handle_escape_command(
@@ -4443,8 +4114,7 @@ impl GatewayService {
         ch: &Arc<WeComChannel>,
     ) {
         let binding = self.bots.lock().unwrap().get_binding(chat_key);
-        let ch_cfg = ch.current_config();
-        let bot = self.resolve_bot_for_channel(binding.as_ref(), &ch_cfg);
+        let bot = self.execution_profile();
 
         match cmd {
             EscapeCommand::Stop => {
@@ -4454,21 +4124,21 @@ impl GatewayService {
                     self.audit
                         .record("info", "escape", &msg.user_id, format!("执行 /stop 中止会话 {sid}"), None)
                         .await;
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "🛑 **已中止当前任务**\n原因：收到 `/stop` 指令\n👉 直接发新消息即可开始下一轮。",
-                        )
-                        .await;
+                    self.reply_control(
+                        msg,
+                        chat_key,
+                        ch,
+                        "🛑 **已中止当前任务**\n原因：收到 `/stop` 指令\n👉 直接发新消息即可开始下一轮。",
+                    )
+                    .await;
                 } else {
-                    let _ = ch
-                        .reply_markdown(
-                            &msg.frame,
-                            &msg.chat_id,
-                            "ℹ️ **当前没有正在执行的任务**\n👉 直接发消息就能开始新一轮。",
-                        )
-                        .await;
+                    self.reply_control(
+                        msg,
+                        chat_key,
+                        ch,
+                        "ℹ️ **当前没有正在执行的任务**\n👉 直接发消息就能开始新一轮。",
+                    )
+                    .await;
                 }
             }
             EscapeCommand::Reset => {
@@ -4479,16 +4149,13 @@ impl GatewayService {
                 self.audit
                     .record("info", "escape", &msg.user_id, format!("执行 /reset 重置会话 ({})", bot.name), None)
                     .await;
-                let _ = ch
-                    .reply_markdown(
-                        &msg.frame,
-                        &msg.chat_id,
-                        &format!(
-                            "♻️ **已开启干净上下文**\n- 保留：长期记忆 `MEMORY.md` / 人设 `SOUL.md`\n- 清空：本会话的对话历史\n\n👉 直接发消息继续和 **{}** 对话。",
-                            bot.name
-                        ),
-                    )
-                    .await;
+                self.reply_control(
+                    msg,
+                    chat_key,
+                    ch,
+                    "已清空当前会话上下文。告诉我接下来想完成什么。",
+                )
+                .await;
             }
             EscapeCommand::Status => {
                 let st = ch.status();
@@ -4505,7 +4172,7 @@ impl GatewayService {
                     .and_then(|b| b.session_id.as_deref())
                     .unwrap_or("尚未创建");
                 let text = format!(
-                    "### 📊 DSH Bot 状态快照\n\n- DSH 引擎：{}\n- 企微通道：{}（{}）\n- 当前 Bot：**{}**（`{}` / {}）\n- 绑定会话：`{sid}`\n- 工作目录：`{cwd}`\n- 模型：`{model}`\n- 权限预设：`{}`\n- 待处理：审批 {} 条 · 提问 {} 条\n\n> 💡 平时无需输入任何斜杠命令，直接用自然语言告诉我需求即可。",
+                    "### 📊 DSH Bot 状态快照\n\n- DSH 引擎：{}\n- 企微通道：{}（{}）\n- 执行配置：**{}**（`{}` / {}）\n- 绑定会话：`{sid}`\n- 工作目录：`{cwd}`\n- 模型：`{model}`\n- 权限预设：`{}`\n- 待处理：审批 {} 条 · 提问 {} 条\n\n> 💡 平时无需输入任何斜杠命令，直接用自然语言告诉我需求即可。",
                     if dsh_st.state == DshConnectionState::Connected { "🟢 已连接" } else { "🔴 未连接" },
                     st.name,
                     if st.state == crate::wecom::ChannelConnectionState::Connected { "🟢 已连接" } else { "🔴 未连接" },
@@ -4513,20 +4180,15 @@ impl GatewayService {
                     bot.id,
                     bot.role,
                     bot.permission_preset.as_str(),
-                    self.approvals.pending_count(),
-                    self.questions.pending_count(),
+                    self.approvals.list_pending().iter().filter(|p| p.chat_key == chat_key).count(),
+                    self.questions.list().iter().filter(|q| q.chat_key == chat_key).count(),
                 );
-                let _ = ch.reply_markdown(&msg.frame, &msg.chat_id, &text).await;
+                self.reply_control(msg, chat_key, ch, &text).await;
             }
         }
     }
 
-    async fn dispatch_merged_message(
-        &self,
-        merged_text: String,
-        msg: WeComInboundMessage,
-        items: Vec<WeComInboundMessage>,
-    ) {
+    async fn dispatch_confirmed_task(&self, outgoing: String, msg: &WeComInboundMessage) {
         let Some(ch) = self.get_channel(&msg.channel_id).await else {
             return;
         };
@@ -4536,64 +4198,25 @@ impl GatewayService {
                 &msg,
                 &chat_key,
                 &ch,
-                "任务没有发出去：DSH 引擎未连接。请在桌面端「DSH 连接」页启动托管 dsh web 或粘贴外部链接接入。",
+                "任务没有发出去：DSH 引擎未连接。请在桌面端「DSH 连接器」页启动托管 dsh web 或粘贴外部链接接入。",
                 false,
             )
             .await;
             return;
         }
 
-        let ch_cfg = ch.current_config();
         let existing_binding = self.bots.lock().unwrap().get_binding(&chat_key);
-        let bot = self.resolve_bot_for_channel(existing_binding.as_ref(), &ch_cfg);
-        let binding = match existing_binding {
-            Some(b) => b,
-            None => {
-                let created = ChatBinding {
-                    chat_key: chat_key.clone(),
-                    channel_id: msg.channel_id.clone(),
-                    chat_type: msg.chat_type.clone(),
-                    chat_id: msg.chat_id.clone(),
-                    user_id: Some(msg.user_id.clone()),
-                    bot_id: bot.id.clone(),
-                    session_id: None,
-                    override_cwd: None,
-                    override_model: None,
-                    workspace_id: None,
-                    workspace_path: None,
-                    harness_id: "dsh".to_string(),
-                    last_route_at: None,
-                    updated_at: Utc::now().to_rfc3339(),
-                };
-                match self.bots.lock().unwrap().upsert_binding(created.clone()) {
-                    Ok(b) => b,
-                    Err(_) => created,
-                }
-            }
+        let bot = self.execution_profile();
+        if bot.connector_id.as_deref() != Some("dsh") {
+            self.reply_control_result(&msg,&chat_key,&ch,"当前助手未绑定 DSH，任务没有发送。",false).await;
+            return;
+        }
+        let Some(binding) = existing_binding.filter(|b| b.bot_id == bot.id && b.session_id.as_deref().is_some_and(|id| !id.trim().is_empty())) else {
+            self.reply_control_result(msg, &chat_key, &ch, "对话已变化，请重新确认任务。", false).await;
+            return;
         };
-
-        let mut parts = Vec::new();
-        if let Some(q) = msg.quote_text.as_deref().filter(|s| !s.is_empty()) {
-            parts.push(format!("> 引用消息：{q}"));
-        }
-        if !merged_text.trim().is_empty() {
-            parts.push(merged_text.trim().to_string());
-        }
-        for item in &items {
-            for att in &item.attachments {
-                if let Some(lp) = &att.local_path {
-                    parts.push(format!(
-                        "[收到企微{:?}附件：{}，本地路径：{lp}]",
-                        att.kind,
-                        att.filename.as_deref().unwrap_or("attachment")
-                    ));
-                } else if let Some(err) = &att.error {
-                    parts.push(format!("[企微{:?}附件下载失败：{err}]", att.kind));
-                }
-            }
-        }
-        let final_text = parts.join("\n\n").trim().to_string();
-        if final_text.is_empty() {
+        if !binding.session_id.as_deref().is_some_and(|sid| self.session_available(&chat_key, sid)) {
+            self.reply_control_result(msg, &chat_key, &ch, "此会话属于其他对话，请新建会话。", false).await;
             return;
         }
 
@@ -4612,44 +4235,34 @@ impl GatewayService {
             }
         };
 
-        // Bridge only: task text is delivered verbatim. No system
-        // prompt, persona block, memory index or habit summary is
-        // injected into the DSH session (habits only feed the small
-        // model's classification on the bridge side).
-        let outgoing = final_text;
-
-        let _ = self.dsh.ensure_follow_session(&session_id).await;
-        let source = self.dsh_source_for_session(&chat_key, &session_id);
+        if let Err(err) = self.dsh.ensure_follow_session(&session_id).await {
+            tracing::warn!("[gateway] ensure_follow_session failed for {session_id}: {err}");
+        }
+        let mention = if msg.chat_type == "group" { format!("@{}", msg.user_id) } else { "@用户".into() };
         self.dispatcher.register_turn_target(
             &session_id,
             &ch,
             &msg.chat_id,
-            msg.frame.clone(),
-            source.label(),
+            crate::wecom::ReplyFrameRef { headers: crate::wecom::FrameHeaders { req_id: String::new() } },
+            format!("【DSH】 {mention} @主助理"),
         );
         *self.last_active_session.lock().unwrap() = Some(session_id.clone());
 
+        // The clicked card already carries the handoff on WeCom.
+        let summary = summarize_task(outgoing.split("\n[企微附件本地路径：").next().unwrap_or(&outgoing));
+        let handoff = format!("@DSH 请执行「{summary}」");
+        if msg.raw_msg_type == "card_event" {
+            self.record_control_result(msg, &chat_key, &handoff, true).await;
+        } else {
+            self.reply_control(msg, &chat_key, &ch, &handoff).await;
+        }
         match self.dsh.session_prompt(&session_id, &outgoing, None).await {
             Ok(_) => {
-                // Delivery is confirmed, not assumed: timeline audit
-                // always; card-originated work also gets a proactive
-                // WeCom note because its frame was spent on the card
-                // ack. Normal messages keep the streaming reply as
-                // the visible signal (no extra noise).
-                self.record_control_result(
-                    &msg,
-                    &chat_key,
-                    &"任务已投递到 DSH，等待回复。",
-                    true,
-                )
-                .await;
-                if msg.raw_msg_type == "card_event" {
-                    let labeled = format!(
-                        "{CONTROL_LABEL}\n任务已投递到 DSH，正在执行。回复会发到这个会话；问「哪些任务在跑」可查进度。"
-                    );
-                    self.record_sent(&chat_key, &labeled, MessageSource::Control);
-                    let _ = ch.proactive_send_markdown(&msg.chat_id, &labeled).await;
-                }
+                let text = outgoing.split("\n[企微附件本地路径：").next().unwrap_or(&outgoing);
+                self.audit.record("info", "session-task", &msg.user_id, text,
+                    Some(json!({"chatKey": chat_key, "sessionId": session_id, "messageId": msg.msg_id,
+                        "workspacePath": binding.workspace_path.as_ref().or(binding.override_cwd.as_ref())}))).await;
+                self.notify_state_changed("dispatch");
             }
             Err(err) => {
                 self.dispatcher.abort_stream(&session_id);
@@ -4663,21 +4276,6 @@ impl GatewayService {
                 .await;
             }
         }
-    }
-
-    fn resolve_bot_for_channel(&self, binding: Option<&ChatBinding>, cfg: &WeComChannelConfig) -> BotProfile {
-        let reg = self.bots.lock().unwrap();
-        if let Some(bid) = binding.map(|b| b.bot_id.as_str()) {
-            if let Some(b) = reg.get_bot(Some(bid)) {
-                return b;
-            }
-        }
-        if !cfg.default_bot_id.is_empty() {
-            if let Some(b) = reg.get_bot(Some(&cfg.default_bot_id)) {
-                return b;
-            }
-        }
-        reg.get_main_bot()
     }
 
     // ---- DSH `$events` & `session/follow` pump ----
@@ -4803,7 +4401,7 @@ impl GatewayService {
                             continue;
                         };
                         let channels_snapshot = me.channels.read().await.clone();
-                        if let Some((sid, body)) = me
+                        if let Some((sid, body, message_ids)) = me
                             .dispatcher
                             .handle_follow_item(&session_id, &value, |cid| {
                                 channels_snapshot.get(cid).cloned()
@@ -4813,7 +4411,7 @@ impl GatewayService {
                             if !body.trim().is_empty() {
                                 let bot_id = me
                                     .get_session_meta(Some(&sid))
-                                    .map(|m| m.bot_id)
+                                    .map(|m| surface_id(m.chat_key.as_deref().unwrap_or_default()))
                                     .unwrap_or_default();
                                 me.audit
                                     .record(
@@ -4821,7 +4419,9 @@ impl GatewayService {
                                         "timeline-dsh",
                                         "dsh",
                                         body.chars().take(4000).collect::<String>(),
-                                        Some(json!({ "botId": bot_id, "sessionId": sid })),
+                                        Some(json!({ "botId": bot_id, "sessionId": sid, "messageIds": message_ids,
+                                            "workspacePath": me.get_session_meta(Some(&sid)).and_then(|m| m.workspace_path),
+                                            "chatKey": me.get_session_meta(Some(&sid)).and_then(|m| m.chat_key) })),
                                     )
                                     .await;
                                 {
@@ -4837,6 +4437,7 @@ impl GatewayService {
                                 }
                                 me.maybe_compress_timeline(&bot_id, &sid).await;
                             }
+                            me.notify_state_changed("timeline-dsh");
                             // Check if this turn belonged to a scheduled reminder push
                             let pending = me.schedules.lock().await.pop_pending_for_push(&sid);
                             if let Some(b) = pending {
@@ -4930,6 +4531,7 @@ impl GatewayService {
                 .lock()
                 .unwrap()
                 .insert(event_id.clone(), appr_id.clone());
+            self.notify_state_changed("waterfall");
             let (appr_id, decision) = self
                 .approvals
                 .request(ApprovalRequest {
@@ -4957,6 +4559,7 @@ impl GatewayService {
                 })
                 .await;
             self.pending_approval_events.lock().unwrap().remove(&event_id);
+            self.notify_state_changed("waterfall");
             let _ = appr_id;
             let outcome = match decision {
                 ApprovalDecision::AllowedOnce => RemoteEventOutcome::Result {
@@ -5028,27 +4631,20 @@ impl GatewayService {
                     .unwrap()
                     .insert(event_id.clone(), cid.clone());
             }
+            self.notify_state_changed("waterfall");
             let res = self
                 .questions
                 .ask(chat_key, channel_id, chat_id, items.clone(), call_id)
                 .await;
             self.pending_question_events.lock().unwrap().remove(&event_id);
+            self.notify_state_changed("waterfall");
 
             let outcome = match res {
                 QuestionOutcome::Answered(map) => {
                     let answers: Vec<Value> = items
                         .iter()
                         .map(|it| {
-                            let selected: Vec<String> = map
-                                .get(&it.id)
-                                .map(|s| {
-                                    s.split(',')
-                                        .map(str::trim)
-                                        .filter(|x| !x.is_empty())
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
+                            let selected = map.get(&it.id).cloned().unwrap_or_default();
                             json!({ "id": it.id, "selected": selected })
                         })
                         .collect();
@@ -5088,12 +4684,9 @@ impl WeComCallbacks for GatewayWeComCallbacks {
             return;
         };
         let cfg = ch.current_config();
-        let bot = self.gw.resolve_bot_for_channel(None, &cfg);
-        let welcome = format!(
-            "👋 你好！我是 **{}**（{}）。\n\n直接说你想让我做什么就行，**不用记斜杠命令**：\n- 切项目 / 换模型 → 「切到 demo 项目」「换成 deepseek」\n- 接管网页端对话 → 「把刚才那个会话接过来」\n- 记住偏好 → 「以后都用 pnpm」\n- 定时巡检 → 「每天 9 点报一次磁盘占用」\n- 找人协作 → 「让审查 Bot 看下这段代码」\n\n---\n> 极端情况保留硬中断逃生命令：`/stop`、`/reset`、`/status`",
-            bot.name, bot.role
-        );
-        let _ = ch.reply_markdown(&evt.frame, &evt.user_id, &welcome).await;
+        if !cfg.enabled || !cfg.allows_user(&self.gw.config.read().await.policy, &evt.user_id) { return; }
+        let welcome = "你好，我是主助理。告诉我想完成的事，我会先和你确认项目和任务，再交给 DSH。发送「菜单」可以选择操作。";
+        let _ = ch.reply_welcome(&evt.frame, welcome).await;
     }
 
     fn on_status_change(&self, _status: ChannelStatusSnapshot) {
@@ -5166,6 +4759,75 @@ pub fn load_local_dsh_workspaces(dsh_home: &Path) -> Vec<crate::dsh::DshWorkspac
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn desktop_semantic_routing_reaches_translator_and_replies() {
+        use axum::{routing::post, Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                let user = body["messages"][1]["content"].as_str().unwrap();
+                let input: Value = serde_json::from_str(user).unwrap();
+                requests.send(input).unwrap();
+                // A fixed read-only intent makes the reply independent of a live DSH executor.
+                Json(json!({"choices": [{"message": {"content": r#"{"intent":"query_current"}"#}}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let gw = GatewayService::new(Some(dir.path().to_path_buf())).unwrap();
+        let channel: WeComChannelConfig = serde_json::from_value(json!({
+            "id": "local", "name": "local", "enabled": false
+        }))
+        .unwrap();
+        gw.sync_channels(std::slice::from_ref(&channel))
+            .await
+            .unwrap();
+        {
+            let mut cfg = gw.config.write().await;
+            cfg.channels = vec![channel];
+            cfg.translator = TranslatorConfig {
+                enabled: true,
+                base_url: format!("http://{addr}/v1"),
+                model: "mock".into(),
+                ..Default::default()
+            };
+        }
+        let binding = serde_json::from_value(json!({
+            "chatKey": MAIN_CHAT, "channelId": LOCAL,
+            "chatType": "single", "chatId": "desktop:__assistant__", "botId": "main",
+            "sessionId": "session-test", "workspacePath": "/work/demo", "updatedAt": ""
+        }))
+        .unwrap();
+        gw.bots.lock().unwrap().upsert_binding(binding).unwrap();
+
+        for text in ["现在模型排行榜前十是谁", "当前有哪些目录", "你在那个目录下工作"] {
+            // A synchronous mutex deadlock also blocks the send's own Tokio timer.
+            // Run it off the test runtime thread so the watchdog stays responsive.
+            let sender = gw.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(runtime.block_on(sender.send_desktop_message(ASSISTANT, text)));
+            });
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .unwrap_or_else(|_| panic!("desktop routing stalled for {text}"))
+                .unwrap()
+                .unwrap();
+            let input = received.try_recv().expect("translator was not called");
+            assert_eq!(input["originalText"], text);
+            assert!(input["current"].as_str().unwrap().contains("session-test"));
+            let latest = gw.audit.list_recent(1, None);
+            assert_eq!(latest[0].category, "timeline-control");
+            assert!(latest[0].summary.contains("/work/demo"));
+        }
+        server.abort();
+    }
+
     #[test]
     fn loads_local_dsh_workspaces_in_global_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -5211,8 +4873,8 @@ mod tests {
 
     #[test]
     fn route_card_key_and_spec_round_trip() {
-        assert_eq!(parse_route_card_key("route:rt-abc:approve"), Some(("rt-abc", true)));
-        assert_eq!(parse_route_card_key("route:rt-abc:cancel"), Some(("rt-abc", false)));
+        assert_eq!(parse_route_card_key("route:rt-abc:approve"), Some(("rt-abc", CardAction::Approve)));
+        assert_eq!(parse_route_card_key("route:rt-abc:cancel"), Some(("rt-abc", CardAction::Cancel)));
         assert_eq!(parse_route_card_key("route:rt-abc:other"), None);
         assert_eq!(parse_route_card_key("approval:123:approve"), None);
 

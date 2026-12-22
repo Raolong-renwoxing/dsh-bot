@@ -221,7 +221,7 @@ export function DshConnectionView(props: {
             ) : cfg.mode === 'desktop-bridge' ? (
               <div className="db-col">
                 <div className="db-alert">
-                  通过极薄的 Cordis 桥接插件直接操控正在运行的 <strong>DeepSeek Harness Desktop</strong>，所有企微配置、多 Bot 人设与记忆仍保留在本桌面端。
+                  通过 Cordis 桥接插件连接正在运行的 <strong>DeepSeek Harness Desktop</strong>，企微配置、Bot 人设和记忆保存在本机。
                 </div>
                 <div className="db-form-grid">
                   <div className="db-field" style={{ gridColumn: '1 / -1' }}>
@@ -323,13 +323,15 @@ export function DshConnectionView(props: {
         )}
       </div>
 
-      {/* Built-in MCP server status */}
+      <details className="fold-panel">
+        <summary>高级设置与运行日志</summary>
+        <div className="db-col">
       <div className="db-card">
         <div className="db-row-between">
           <div className="db-row">
             <span className={`db-dot ${mcp?.running ? 'db-dot-connected' : 'db-dot-disconnected'}`} />
             <div>
-              <strong>内置零侵入 MCP Server（Streamable HTTP）</strong>
+              <strong>内置 MCP 服务（Streamable HTTP）</strong>
               <div className="db-kpi-hint">无需给 DSH 安装插件：自动向模型暴露 28 个控制、记忆、定时任务与协作工具</div>
             </div>
           </div>
@@ -360,7 +362,7 @@ export function DshConnectionView(props: {
             <div className="db-field">
               <label className="db-label">Bearer Token</label>
               <div className="db-row">
-                <input className="db-input db-mono" readOnly value={mcp.token} />
+                <input className="db-input db-mono" type="password" readOnly value={mcp.token} />
                 <button className="db-btn db-btn-sm" onClick={() => copyText(mcp.token, 'MCP Token')}>
                   <Copy size={13} />
                 </button>
@@ -382,6 +384,8 @@ export function DshConnectionView(props: {
           {props.logs.length > 0 ? props.logs.join('\n') : '（暂无日志输出。点击「启动并自动连接」启动托管 dsh web 后日志将实时显示在这里）'}
         </div>
       </div>
+        </div>
+      </details>
     </div>
   )
 }

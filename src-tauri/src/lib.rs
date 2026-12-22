@@ -115,8 +115,13 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::start_window_drag,
             commands::get_overview,
             commands::send_desktop_message,
+            commands::desktop_sessions,
+            commands::desktop_skills,
+            commands::desktop_session_action,
+            commands::cancel_desktop_message,
             commands::resolve_route_confirmation,
             commands::get_dsh_status,
             commands::get_dsh_config,

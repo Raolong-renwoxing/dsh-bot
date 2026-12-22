@@ -20,7 +20,7 @@ use crate::dsh::protocol::{
 };
 use crate::dsh::types::{
     DirectoryEntryView, DirectoryListingView, DshInboundEvent, DshModelInfo,
-    DshPermissionPresetInfo, DshSessionSummary, DshWorkspaceInfo,
+    DshPermissionPresetInfo, DshSessionSummary, DshSkill, DshWorkspaceInfo,
 };
 
 struct ActiveSession {
@@ -52,6 +52,7 @@ enum ActiveTransport {
 /// or a reverse WebSocket bridge hosted by the thin DSH Desktop Cordis plugin.
 pub struct DshWebClient {
     http: reqwest::Client,
+    http_local: reqwest::Client,
     session: Arc<RwLock<Option<ActiveTransport>>>,
     connected: Arc<AtomicBool>,
     events_tx: broadcast::Sender<DshInboundEvent>,
@@ -76,9 +77,16 @@ impl DshWebClient {
             .timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_default();
+        let http_local = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_default();
         let (events_tx, _) = broadcast::channel(512);
         Self {
             http,
+            http_local,
             session: Arc::new(RwLock::new(None)),
             connected: Arc::new(AtomicBool::new(false)),
             events_tx,
@@ -88,6 +96,14 @@ impl DshWebClient {
             workspaces_cache: Arc::new(RwLock::new(Vec::new())),
             desired_target: Arc::new(RwLock::new(None)),
             reconnect_stop: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn http_for(&self, url: &str) -> &reqwest::Client {
+        if crate::config::is_loopback_url(url) {
+            &self.http_local
+        } else {
+            &self.http
         }
     }
 
@@ -409,7 +425,7 @@ impl DshWebClient {
         );
 
         let res = self
-            .http
+            .http_for(&connect_url)
             .get(&connect_url)
             .header(HOST, &authority)
             .send()
@@ -725,7 +741,7 @@ impl DshWebClient {
         };
 
         let res = self
-            .http
+            .http_for(&url)
             .post(&url)
             .header(HOST, &authority)
             .header(COOKIE, &cookie)
@@ -910,12 +926,10 @@ impl DshWebClient {
     }
 
     pub async fn session_rename(&self, session_id: &str, title: &str) -> Result<()> {
-        let _ = self
-            .call_unary(
-                "session/rename",
-                json!({ "request": { "sessionId": session_id, "title": title } }),
-            )
-            .await;
+        self.call_unary(
+            "session/rename",
+            json!({ "request": { "sessionId": session_id, "title": title } }),
+        ).await?;
         Ok(())
     }
 
@@ -938,9 +952,24 @@ impl DshWebClient {
         Ok(())
     }
 
+    // Child sessions cannot be resumed as ordinary chats.
     pub async fn session_list(&self, limit: usize) -> Result<Vec<DshSessionSummary>> {
+        Ok(self.session_activity().await?.into_iter()
+            .filter(|s| !s.is_subagent).take(limit).collect())
+    }
+
+    pub async fn session_activity(&self) -> Result<Vec<DshSessionSummary>> {
         let val = self.call_unary("session/list", json!({ "_request": {} })).await?;
-        Ok(parse_session_list(&val, limit))
+        anyhow::ensure!(val.is_array() || val["sessions"].is_array() || val["items"].is_array(),
+            "DSH 未返回有效的会话列表");
+        Ok(parse_session_list(&val, usize::MAX))
+    }
+
+    pub async fn session_skills(&self, session_id: &str) -> Result<Vec<DshSkill>> {
+        let val = self.call_unary("skills/list", json!({ "request": { "sessionId": session_id } })).await?;
+        let items = val["skills"].as_array().ok_or_else(|| anyhow::anyhow!("无法读取这个对话的技能列表"))?;
+        Ok(items.iter().filter_map(|s| serde_json::from_value::<DshSkill>(s.clone()).ok())
+            .filter(|s| !s.name.is_empty() && !s.name.contains(char::is_whitespace)).collect())
     }
 
     pub async fn session_search(&self, query: &str) -> Result<Value> {
@@ -997,9 +1026,14 @@ impl DshWebClient {
     pub async fn commands_execute(&self, session_id: &str, line: &str) -> Result<Value> {
         self.call_unary(
             "commands/execute",
-            json!({ "agent": session_id, "line": line }),
+            json!({ "agent": session_id, "line": line, "submittedAttachments": [] }),
         )
         .await
+        .and_then(|value| match value["result"]["kind"].as_str() {
+            Some("success") => Ok(value),
+            Some("error") => bail!("{}", value["result"]["text"].as_str().unwrap_or("DSH 未执行此操作")),
+            _ => bail!("当前 DSH 不支持这个命令，请检查会话状态和插件"),
+        })
     }
 
     pub async fn directory_picker_list(&self, path: Option<&str>) -> Result<DirectoryListingView> {
@@ -1237,53 +1271,62 @@ pub fn apply_workspace_follow_frame(list: &mut Vec<DshWorkspaceInfo>, frame: &Va
     }
 }
 
-/// Parse `session/list` responses from DSH 0.3.x (`items[].projections.values.title` + ms `updatedAt`).
+fn session_id(value: &Value) -> Option<&str> {
+    value["sessionId"].as_str().or_else(|| value["id"].as_str()).filter(|id| !id.is_empty())
+}
+
+/// DSH stores child task names separately from ordinary conversation titles.
 pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
-    let arr = val["sessions"]
-        .as_array()
-        .or_else(|| val["items"].as_array())
-        .or_else(|| val.as_array())
-        .cloned()
-        .unwrap_or_default();
-    arr.into_iter()
-        .take(limit)
-        .map(|s| {
-            let title = s["projections"]["values"]["title"]
-                .as_str()
-                .or_else(|| s["title"].as_str())
-                .filter(|x| !x.trim().is_empty())
-                .unwrap_or("（无标题）")
-                .to_string();
-            let updated_at = s["updatedAt"]
-                .as_str()
-                .or_else(|| s["lastActivityAt"].as_str())
-                .map(str::to_string)
-                .or_else(|| {
-                    s["updatedAt"]
-                        .as_i64()
-                        .and_then(chrono::DateTime::from_timestamp_millis)
-                        .map(|dt| dt.to_rfc3339())
-                });
-            DshSessionSummary {
-                id: s["sessionId"]
-                    .as_str()
-                    .or_else(|| s["id"].as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                title,
-                cwd: s["cwd"]
-                    .as_str()
-                    .or_else(|| s["projectPath"].as_str())
-                    .map(str::to_string),
-                updated_at,
-                active: s["active"]
-                    .as_bool()
-                    .or_else(|| s["running"].as_bool())
-                    .unwrap_or(false),
+    let arr = val["sessions"].as_array().or_else(|| val["items"].as_array())
+        .or_else(|| val.as_array()).map(Vec::as_slice).unwrap_or_default();
+    let mut catalog = HashMap::new();
+    for parent in arr {
+        let Some(parent_id) = session_id(parent) else { continue };
+        if let Some(items) = parent["projections"]["values"]["subagentCatalog"].as_array() {
+            for child in items {
+                if let Some(id) = session_id(child) {
+                    catalog.insert(id, (parent_id, child["label"].as_str()));
+                }
             }
+        }
+    }
+    arr.iter().filter_map(|s| {
+        let id = session_id(s)?;
+        let values = &s["projections"]["values"];
+        let parent = catalog.get(id);
+        // Forked sessions may inherit a descriptor. Explicit origin wins.
+        let is_subagent = match s["origin"].as_str() {
+            Some(origin) => origin == "subagent",
+            None => parent.is_some() || values["subagent"].is_object(),
+        };
+        let parent_session_id = if is_subagent {
+            s["parentSessionId"].as_str().or_else(|| parent.map(|p| p.0)).map(str::to_owned)
+        } else { None };
+        let label = if is_subagent {
+            [parent.and_then(|p| p.1), values["subagent"]["label"].as_str()]
+                .into_iter().flatten().find(|v| !v.trim().is_empty())
+        } else { None };
+        let title = [label, values["title"].as_str(), s["title"].as_str()]
+            .into_iter().flatten().map(str::trim)
+            .find(|v| !matches!(*v, "" | "（无标题）" | "无标题"))
+            .unwrap_or(if is_subagent { "协作任务" } else { "新对话" }).to_string();
+        let updated_at = s["updatedAt"].as_str().or_else(|| s["lastActivityAt"].as_str())
+            .map(str::to_owned).or_else(|| s["updatedAt"].as_i64()
+                .and_then(chrono::DateTime::from_timestamp_millis).map(|dt| dt.to_rfc3339()));
+        Some(DshSessionSummary {
+            id: id.to_string(),
+            title,
+            is_subagent,
+            parent_session_id,
+            permission_preset: values["permissions"]["currentValue"].as_str().map(str::to_string),
+            plan_mode: values["plan"]["active"].as_bool(),
+            plan_pending: values["plan"]["pending"].as_bool().unwrap_or(false),
+            cwd: values["workingDirectory"].as_str().filter(|v| !v.is_empty())
+                .or_else(|| s["cwd"].as_str()).or_else(|| s["projectPath"].as_str()).map(str::to_string),
+            updated_at,
+            active: s["running"].as_bool().or_else(|| s["active"].as_bool()).unwrap_or(false),
         })
-        .filter(|s| !s.id.is_empty())
-        .collect()
+    }).take(limit).collect()
 }
 
 #[cfg(test)]
@@ -1323,6 +1366,31 @@ mod tests {
         assert!(list[0].active);
         assert!(list[0].updated_at.as_deref().unwrap_or("").starts_with("2026-"));
         assert_eq!(list[1].title, "旧版标题");
+    }
+
+    #[test]
+    fn child_names_and_session_controls_come_from_dsh_projections() {
+        let sample = json!({"items": [
+            {"sessionId":"a","origin":"subagent","parentSessionId":"root","running":true},
+            {"sessionId":"b","origin":"subagent","parentSessionId":"root",
+                "projections":{"values":{"subagent":{"label":"调研发布日历"},"title":"继承的主标题"}}},
+            {"sessionId":"root","cwd":"old","projections":{"values":{
+                "title":"调研模型发布计划","workingDirectory":"effective","plan":{"active":true,"pending":false},
+                "permissions":{"currentValue":"workspace-write"},
+                "subagentCatalog":[{"id":"a","label":"调研美国模型发布计划"}]}}},
+            {"sessionId":"side","origin":"side","parentSessionId":"root","title":"旁支对话",
+                "projections":{"values":{"title":"","subagent":{"label":"继承的子任务"}}}}
+        ]});
+        let list = parse_session_list(&sample, 10);
+        assert_eq!(parse_session_list(&sample, 1)[0].title, "调研美国模型发布计划");
+        assert_eq!(list[0].parent_session_id.as_deref(), Some("root"));
+        assert!(list[0].active && list[0].is_subagent);
+        assert_eq!(list[1].title, "调研发布日历");
+        assert_eq!(list[2].permission_preset.as_deref(), Some("workspace-write"));
+        assert_eq!(list[2].plan_mode, Some(true));
+        assert_eq!(list[2].cwd.as_deref(), Some("effective"));
+        assert!(!list[3].is_subagent);
+        assert_eq!(list[3].title, "旁支对话");
     }
 
     #[test]

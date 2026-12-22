@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { CheckCircle2, ChevronDown, KeyRound, Loader2, Sparkles, TriangleAlert } from 'lucide-react'
-import { api } from '../lib/api'
+import { api, isLoopbackUrl } from '../lib/api'
 import type {
   TranslatorConfigInput,
   TranslatorConfigView,
@@ -19,7 +19,7 @@ const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: 'deepseek',
     label: 'DeepSeek',
-    hint: '国内直连，便宜',
+    hint: '官方接口',
     baseUrl: 'https://api.deepseek.com/v1',
     model: 'deepseek-chat',
   },
@@ -40,14 +40,14 @@ const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: 'openrouter',
     label: 'OpenRouter',
-    hint: '一个 Key 用多家模型',
+    hint: '多模型网关',
     baseUrl: 'https://openrouter.ai/api/v1',
     model: 'openai/gpt-4o-mini',
   },
   {
     id: 'custom',
     label: '自定义',
-    hint: '自己填地址和模型',
+    hint: '兼容接口',
     baseUrl: '',
     model: '',
   },
@@ -82,13 +82,17 @@ function signatureOf(config: TranslatorConfigView): string {
 
 function describeTest(result: TranslatorTestResult, afterSave: boolean): string {
   if (result.ok) {
+    const msg = result.message?.trim()
+    if (msg) {
+      return `${msg}${afterSave ? ' 理解模型已经能用了。' : ''}`
+    }
     const parts = ['连接正常']
     if (result.model) parts.push(`${result.model} 已响应`)
     if (typeof result.latencyMs === 'number') parts.push(`用时 ${result.latencyMs} 毫秒`)
     return `${parts.join('，')}。${afterSave ? '理解模型已经能用了。' : '可以保存了。'}`
   }
   const reason = result.message?.trim() || '服务没有响应'
-  return `没连通：${reason}。检查一下 Key 是否粘贴完整、网络能否访问这个服务，再试一次。`
+  return `没连通：${reason}。检查一下地址、模型名、Key 或超时设置，再试一次。`
 }
 
 type Notice = { kind: 'ok' | 'err' | 'info'; text: string }
@@ -108,7 +112,7 @@ export function TranslatorSetupCard(props: {
   const [model, setModel] = useState('deepseek-chat')
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [clearKey, setClearKey] = useState(false)
-  const [timeoutMs, setTimeoutMs] = useState(6000)
+  const [timeoutMs, setTimeoutMs] = useState(15000)
   const [polishOutput, setPolishOutput] = useState(true)
   const [minConfidence, setMinConfidence] = useState(0.72)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -152,16 +156,18 @@ export function TranslatorSetupCard(props: {
   const hasSavedKey = config?.hasApiKey ?? false
   const maskedApiKey = config?.maskedApiKey ?? ''
   const busy = saving || testing
-  const ready = enabled && (hasSavedKey || apiKeyInput.trim().length > 0) && !clearKey
+  const isCustom = provider === 'custom'
+  const isLocalCustom = isCustom && isLoopbackUrl(baseUrl)
+  const ready =
+    enabled &&
+    Boolean(baseUrl.trim() && model.trim()) &&
+    (isLocalCustom || ((hasSavedKey || apiKeyInput.trim().length > 0) && !clearKey))
 
   const pickProvider = (preset: ProviderPreset) => {
     if (preset.id === provider) return
     touch()
     setProvider(preset.id)
-    if (preset.id === 'custom') {
-      // Keep whatever address/model is already there so it can be tweaked.
-      setAdvancedOpen(true)
-    } else {
+    if (preset.id !== 'custom') {
       setBaseUrl(preset.baseUrl)
       setModel(preset.model)
     }
@@ -185,7 +191,7 @@ export function TranslatorSetupCard(props: {
       model: model.trim(),
       ...(key ? { apiKey: key } : {}),
       ...(clearKey && !key ? { clearApiKey: true } : {}),
-      timeoutMs: Math.min(30000, Math.max(500, Math.round(timeoutMs) || 6000)),
+      timeoutMs: Math.min(120000, Math.max(500, Math.round(timeoutMs) || 15000)),
       polishOutput,
       minConfidence: Math.min(1, Math.max(0, minConfidence)),
     }
@@ -193,6 +199,7 @@ export function TranslatorSetupCard(props: {
 
   const runTest = async (input: TranslatorConfigInput, afterSave: boolean) => {
     setTesting(true)
+    setNotice({ kind: 'info', text: '正在向理解模型发送测试请求，请稍候…' })
     try {
       const result = await api.testTranslatorConfig(input)
       setNotice({ kind: result.ok ? 'ok' : 'err', text: describeTest(result, afterSave) })
@@ -201,7 +208,7 @@ export function TranslatorSetupCard(props: {
       const message = err instanceof Error ? err.message : String(err)
       setNotice({
         kind: 'err',
-        text: `没连通：${message}。检查一下 Key 是否粘贴完整、网络能否访问这个服务，再试一次。`,
+        text: `没连通：${message}。检查一下地址、模型名、Key 或网络代理，再试一次。`,
       })
       return false
     } finally {
@@ -212,7 +219,7 @@ export function TranslatorSetupCard(props: {
   const handleTest = async () => {
     const input = buildInput()
     if (!input) return
-    if (!input.apiKey && (!hasSavedKey || clearKey)) {
+    if (!input.apiKey && (!hasSavedKey || clearKey) && !isLocalCustom) {
       setNotice({ kind: 'err', text: '先粘贴一个 API Key，再测试连接。' })
       return
     }
@@ -235,9 +242,9 @@ export function TranslatorSetupCard(props: {
       if (!saved.enabled) {
         setNotice({
           kind: 'info',
-          text: '已保存。理解模型处于关闭状态，企微消息会原样转发给执行器。',
+          text: '已保存。理解模型处于关闭状态，当前使用本地规则匹配指令。',
         })
-      } else if (!saved.hasApiKey) {
+      } else if (!saved.hasApiKey && !isLoopbackUrl(saved.baseUrl)) {
         setNotice({
           kind: 'info',
           text: '已保存，但还没有 API Key。粘贴一个 Key 保存后，理解模型就能启用了。',
@@ -283,8 +290,7 @@ export function TranslatorSetupCard(props: {
           <div>
             <div className="translator-title">理解模型</div>
             <div className="db-kpi-hint">
-              把你在企微里说的人话，翻译成执行器听得懂的指令；执行结果再说回人话发给你。
-              选一个服务、粘贴 Key 就能用。
+              识别自然语言指令，也可对执行结果进行润色。
             </div>
           </div>
         </div>
@@ -312,13 +318,13 @@ export function TranslatorSetupCard(props: {
         <span>
           <strong>启用理解模型</strong>
           <span className="db-kpi-hint" style={{ display: 'block' }}>
-            关掉后，企微消息会原样转发给执行器，不做理解和润色。
+            关闭后仅使用本地规则匹配指令。
           </span>
         </span>
       </label>
 
       <div>
-        <div className="db-label" style={{ marginBottom: 7 }}>用哪家的模型</div>
+        <div className="db-label" style={{ marginBottom: 7 }}>模型服务</div>
         <div className="translator-providers">
           {PROVIDER_PRESETS.map((preset) => (
             <button
@@ -335,10 +341,41 @@ export function TranslatorSetupCard(props: {
         </div>
       </div>
 
+      {isCustom && (
+        <div className="db-form-grid">
+          <div className="db-field">
+            <label className="db-label" htmlFor="translator-base-url-main">接口地址</label>
+            <input
+              id="translator-base-url-main"
+              className="db-input db-mono"
+              value={baseUrl}
+              placeholder="http://127.0.0.1:3425/v1"
+              onChange={(e) => {
+                touch()
+                setBaseUrl(e.target.value)
+              }}
+            />
+          </div>
+          <div className="db-field">
+            <label className="db-label" htmlFor="translator-model-main">模型名</label>
+            <input
+              id="translator-model-main"
+              className="db-input db-mono"
+              value={model}
+              placeholder="模型名"
+              onChange={(e) => {
+                touch()
+                setModel(e.target.value)
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       <div className="db-field">
         <label className="db-label" htmlFor="translator-api-key">
           <span className="db-row" style={{ gap: 5 }}>
-            <KeyRound size={12} /> API Key
+            <KeyRound size={12} /> API Key{isLocalCustom ? '（本地地址可留空）' : ''}
           </span>
         </label>
         <input
@@ -350,7 +387,9 @@ export function TranslatorSetupCard(props: {
           placeholder={
             hasSavedKey && !clearKey
               ? `已配置 ${maskedApiKey || '••••'}，留空表示不修改`
-              : '粘贴你的 API Key'
+              : isLocalCustom
+                ? '本地接口地址可留空，或填任意占位 Key'
+                : '粘贴你的 API Key'
           }
           onChange={(e) => {
             touch()
@@ -364,7 +403,9 @@ export function TranslatorSetupCard(props: {
               ? '保存后将清除已保存的 Key。'
               : hasSavedKey
                 ? `已保存 ${maskedApiKey || '一个 Key'}，完整值不会回显；想换一个就直接粘贴新的。`
-                : '地址和模型已按所选服务填好，通常只需要粘贴 Key。'}
+                : isLocalCustom
+                  ? '本地接口地址可留空，或填任意占位 Key。'
+                  : '地址和模型已按所选服务填好，通常只需要粘贴 Key。'}
           </span>
           {hasSavedKey && !clearKey && (
             <button
@@ -457,32 +498,36 @@ export function TranslatorSetupCard(props: {
         {advancedOpen && (
           <div className="translator-advanced">
             <div className="db-form-grid">
-              <div className="db-field">
-                <label className="db-label" htmlFor="translator-base-url">接口地址</label>
-                <input
-                  id="translator-base-url"
-                  className="db-input db-mono"
-                  value={baseUrl}
-                  placeholder="https://…/v1"
-                  onChange={(e) => {
-                    touch()
-                    setBaseUrl(e.target.value)
-                  }}
-                />
-              </div>
-              <div className="db-field">
-                <label className="db-label" htmlFor="translator-model">模型名</label>
-                <input
-                  id="translator-model"
-                  className="db-input db-mono"
-                  value={model}
-                  placeholder="模型名"
-                  onChange={(e) => {
-                    touch()
-                    setModel(e.target.value)
-                  }}
-                />
-              </div>
+              {!isCustom && (
+                <>
+                  <div className="db-field">
+                    <label className="db-label" htmlFor="translator-base-url">接口地址</label>
+                    <input
+                      id="translator-base-url"
+                      className="db-input db-mono"
+                      value={baseUrl}
+                      placeholder="https://…/v1"
+                      onChange={(e) => {
+                        touch()
+                        setBaseUrl(e.target.value)
+                      }}
+                    />
+                  </div>
+                  <div className="db-field">
+                    <label className="db-label" htmlFor="translator-model">模型名</label>
+                    <input
+                      id="translator-model"
+                      className="db-input db-mono"
+                      value={model}
+                      placeholder="模型名"
+                      onChange={(e) => {
+                        touch()
+                        setModel(e.target.value)
+                      }}
+                    />
+                  </div>
+                </>
+              )}
               <div className="db-field">
                 <label className="db-label" htmlFor="translator-timeout">超时（毫秒）</label>
                 <input
@@ -498,7 +543,25 @@ export function TranslatorSetupCard(props: {
                     setTimeoutMs(Number(e.target.value))
                   }}
                 />
-                <span className="db-kpi-hint">等模型回复的最长时间，默认 6000。</span>
+                <div className="db-row-between">
+                  <span className="db-kpi-hint">
+                    {timeoutMs < 10000
+                      ? '当前超时偏短，思考/推理模型容易超时，建议设为 15000–30000。'
+                      : '等模型回复的最长时间，默认 15000。'}
+                  </span>
+                  {timeoutMs < 10000 && (
+                    <button
+                      type="button"
+                      className="quiet-link"
+                      onClick={() => {
+                        touch()
+                        setTimeoutMs(15000)
+                      }}
+                    >
+                      设为 15000
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="db-field">
                 <label className="db-label" htmlFor="translator-confidence">置信度门槛</label>
@@ -530,7 +593,7 @@ export function TranslatorSetupCard(props: {
               <span>
                 <strong>润色执行结果</strong>
                 <span className="db-kpi-hint" style={{ display: 'block' }}>
-                  把执行器的输出整理成人话，再发回企微。
+                  主助理可整理 DSH 的最终回复，不改变连接器的执行模型。
                 </span>
               </span>
             </label>

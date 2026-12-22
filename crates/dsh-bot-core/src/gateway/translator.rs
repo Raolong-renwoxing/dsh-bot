@@ -73,16 +73,24 @@ pub struct TranslatorTestResult {
 }
 
 /// Join a user-supplied base URL into a chat-completions endpoint.
-/// Accepts a service root, a `/v1` root, or the full endpoint.
+/// Accepts a service root (`https://host`), a versioned API root
+/// (`https://host/v1`, `https://host/api/paas/v4`, `https://host/api/v3`),
+/// or the full `/chat/completions` endpoint.
 pub fn chat_completions_url(base_url: &str) -> String {
-    let base = base_url.trim().trim_end_matches('/');
+    let normalized = crate::config::normalize_base_url(base_url);
+    let base = normalized.trim().trim_end_matches('/');
     if base.ends_with("/chat/completions") {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{base}/chat/completions")
-    } else {
-        format!("{base}/v1/chat/completions")
+        return base.to_string();
     }
+    if let Ok(parsed) = url::Url::parse(base) {
+        let path = parsed.path().trim_end_matches('/');
+        if !path.is_empty() {
+            return format!("{base}/chat/completions");
+        }
+    } else if base.ends_with("/v1") {
+        return format!("{base}/chat/completions");
+    }
+    format!("{base}/v1/chat/completions")
 }
 
 /// Pull the first JSON object out of a model reply that may be wrapped in
@@ -401,6 +409,107 @@ pub fn polish_is_faithful(original: &str, polished: &str) -> bool {
     })
 }
 
+/// Extract assistant text from an OpenAI-compatible chat-completions (or
+/// Responses-style) JSON response.
+///
+/// Supports plain string `message.content`, array-of-blocks `message.content`,
+/// legacy `choices[0].text`, `output_text`, and (when `allow_reasoning_fallback`
+/// is true) `reasoning_content` / `reasoning` for thinking models that exhaust
+/// `max_tokens` inside their reasoning channel.
+pub fn extract_chat_content(value: &Value, allow_reasoning_fallback: bool) -> Option<String> {
+    if let Some(content) = value.pointer("/choices/0/message/content") {
+        match content {
+            Value::String(s) if !s.trim().is_empty() => return Some(s.to_string()),
+            Value::Array(parts) => {
+                let mut joined = String::new();
+                for part in parts {
+                    if let Some(s) = part.as_str() {
+                        joined.push_str(s);
+                    } else if let Some(s) = part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| part.get("content").and_then(Value::as_str))
+                    {
+                        joined.push_str(s);
+                    }
+                }
+                if !joined.trim().is_empty() {
+                    return Some(joined);
+                }
+            }
+            _ => {}
+        }
+    }
+    for ptr in ["/choices/0/text", "/output_text"] {
+        if let Some(s) = value.pointer(ptr).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    if allow_reasoning_fallback {
+        for ptr in [
+            "/choices/0/message/reasoning_content",
+            "/choices/0/message/reasoning",
+        ] {
+            if let Some(s) = value.pointer(ptr).and_then(Value::as_str) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract a concise human-readable error message from a JSON or plain-text API body.
+pub fn extract_api_error_message(body_text: &str) -> Option<String> {
+    let trimmed = body_text.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        for ptr in ["/error/message", "/error", "/message", "/detail"] {
+            match val.pointer(ptr) {
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    return Some(s.trim().chars().take(180).collect());
+                }
+                Some(Value::Object(obj)) => {
+                    if let Some(s) = obj.get("message").and_then(Value::as_str) {
+                        if !s.trim().is_empty() {
+                            return Some(s.trim().chars().take(180).collect());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(trimmed.chars().take(180).collect())
+}
+
+/// Walk `std::error::Error::source()` so reqwest errors report the real root
+/// cause (e.g. `connection refused`, `dns error`, `timed out`) instead of only
+/// `"error sending request for url (...)"`.
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&dyn StdError> = Some(err);
+    while let Some(e) = cur {
+        let s = e.to_string();
+        if !s.is_empty() && parts.last().map(|p| p != &s).unwrap_or(true) {
+            parts.push(s);
+        }
+        cur = e.source();
+    }
+    let combined = if parts.len() > 1 {
+        parts[1..].join(": ")
+    } else {
+        parts.into_iter().next().unwrap_or_default()
+    };
+    combined.chars().take(180).collect()
+}
+
 pub struct TranslatorClient {
     config: TranslatorConfig,
     http: reqwest::Client,
@@ -408,12 +517,22 @@ pub struct TranslatorClient {
 
 impl TranslatorClient {
     pub fn new(config: TranslatorConfig) -> Self {
-        let timeout = Duration::from_millis(config.clamped_timeout_ms());
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let timeout_ms = config.clamped_timeout_ms();
+        let http = Self::build_http_client(&config.base_url, timeout_ms);
         Self { config, http }
+    }
+
+    fn build_http_client(base_url: &str, timeout_ms: u64) -> reqwest::Client {
+        let timeout = Duration::from_millis(timeout_ms);
+        let connect_timeout = Duration::from_millis(timeout_ms.min(10_000));
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout);
+        if crate::config::is_loopback_url(base_url) {
+            // Never let Windows system proxies hijack local OpenAI-compatible gateways.
+            builder = builder.no_proxy();
+        }
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
     }
 
     pub fn is_ready(&self) -> bool {
@@ -424,13 +543,84 @@ impl TranslatorClient {
         self.config.is_ready() && self.config.polish_output
     }
 
-    async fn chat(&self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+    async fn send_and_read_chat(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        body: &Value,
+        timeout_ms: u64,
+        for_test: bool,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let fallback_suffix = if for_test { "" } else { "，已自动改用规则匹配" };
+        let mut req = http
+            .post(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(body);
+        let key = self.config.api_key.trim();
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+
+        let fut = async move {
+            let response = req.send().await?;
+            let status = response.status();
+            let text = response.text().await?;
+            Ok::<(reqwest::StatusCode, String), reqwest::Error>((status, text))
+        };
+
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+            Ok(Ok(pair)) => Ok(pair),
+            Ok(Err(e)) => {
+                if e.is_timeout() {
+                    Err(format!("理解模型响应超时（>{timeout_ms}ms）{fallback_suffix}"))
+                } else {
+                    let detail = format_reqwest_error(&e);
+                    Err(format!("连不上理解模型服务（{detail}）{fallback_suffix}"))
+                }
+            }
+            Err(_) => Err(format!("理解模型响应超时（>{timeout_ms}ms）{fallback_suffix}")),
+        }
+    }
+
+    async fn chat(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        allow_reasoning_fallback: bool,
+    ) -> Result<String, String> {
+        let timeout_ms = self.config.clamped_timeout_ms();
+        self.chat_with_options(
+            &self.http,
+            system,
+            user,
+            max_tokens,
+            allow_reasoning_fallback,
+            timeout_ms,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn chat_with_options(
+        &self,
+        http: &reqwest::Client,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        allow_reasoning_fallback: bool,
+        timeout_ms: u64,
+        for_test: bool,
+    ) -> Result<String, String> {
         if !self.config.is_ready() {
             return Err("理解模型还没有配置好".to_string());
         }
+        let fallback_suffix = if for_test { "" } else { "，已自动改用规则匹配" };
         let url = chat_completions_url(&self.config.base_url);
-        let body = json!({
+        let mut body = json!({
             "model": self.config.model,
+            "stream": false,
             "temperature": 0,
             "max_tokens": max_tokens,
             "messages": [
@@ -438,38 +628,59 @@ impl TranslatorClient {
                 { "role": "user", "content": user },
             ],
         });
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(self.config.api_key.trim())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "理解模型响应超时，已自动改用规则匹配".to_string()
-                } else {
-                    "连不上理解模型服务，已自动改用规则匹配".to_string()
+        let (mut status, mut body_text) = self
+            .send_and_read_chat(http, &url, &body, timeout_ms, for_test)
+            .await?;
+
+        // Compatibility retry for endpoints that reject `temperature` or require `max_completion_tokens`.
+        if status.as_u16() == 400 {
+            let lower = body_text.to_lowercase();
+            let mut changed = false;
+            if lower.contains("temperature") {
+                if let Some(obj) = body.as_object_mut() {
+                    changed |= obj.remove("temperature").is_some();
                 }
-            })?;
-        let status = response.status();
+            }
+            if lower.contains("max_completion_tokens") || lower.contains("max_tokens") {
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(mt) = obj.remove("max_tokens") {
+                        obj.insert("max_completion_tokens".to_string(), mt);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let (next_status, next_text) = self
+                    .send_and_read_chat(http, &url, &body, timeout_ms, for_test)
+                    .await?;
+                status = next_status;
+                body_text = next_text;
+            }
+        }
+
         if !status.is_success() {
+            let detail = extract_api_error_message(&body_text)
+                .map(|m| format!("：{m}"))
+                .unwrap_or_default();
             return Err(match status.as_u16() {
-                401 | 403 => "理解模型的 API Key 不对或没有权限，检查一下 Key 是否粘贴完整".to_string(),
-                404 => "理解模型的接口地址或模型名不对，在高级选项里检查一下".to_string(),
-                429 => "理解模型被限流了，稍后再试；这期间会自动改用规则匹配".to_string(),
-                code => format!("理解模型服务返回了错误（{code}），已自动改用规则匹配"),
+                401 | 403 => format!("理解模型的 API Key 不对或没有权限，检查一下 Key 是否粘贴完整{detail}"),
+                404 => format!("理解模型的接口地址或模型名不对，检查一下地址和模型名{detail}"),
+                429 => format!("理解模型被限流了，稍后再试{fallback_suffix}{detail}"),
+                code => format!("理解模型服务返回了错误（{code}）{detail}"),
             });
         }
-        let value: Value = response
-            .json()
-            .await
-            .map_err(|_| "理解模型返回的内容看不懂，已自动改用规则匹配".to_string())?;
-        value
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| "理解模型没有返回内容，已自动改用规则匹配".to_string())
+
+        let cleaned = body_text.trim().trim_start_matches('\u{feff}');
+        let value: Value = serde_json::from_str(cleaned).map_err(|_| {
+            let preview: String = cleaned.chars().take(120).collect();
+            format!("理解模型返回的内容不是有效 JSON（{preview}）{fallback_suffix}")
+        })?;
+        if value.get("error").is_some_and(|e| !e.is_null()) {
+            let detail = extract_api_error_message(cleaned).unwrap_or_else(|| "未知错误".to_string());
+            return Err(format!("理解模型返回了错误：{detail}"));
+        }
+        extract_chat_content(&value, allow_reasoning_fallback)
+            .ok_or_else(|| format!("理解模型没有返回内容{fallback_suffix}"))
     }
 
     /// Translate one user sentence into a validated routing decision.
@@ -506,7 +717,7 @@ impl TranslatorClient {
 规则：\
 1) workspaceId/sessionId/modelId 只能从候选列表里选，不要编造 id；允许容错大小写、缺下划线/短横线或简称（如 DSHTMP 对应 dsh_tmp）。\
 2) 当 pendingCandidates 非空且用户在选其中一项（编号、序数、“最后一个”、简称、确认词），用 select_candidate 并填 candidateIndex；如果用户要放弃本次切换/确认，用 cancel_pending；如果用户换了新话题或发了新任务，按新意图或 passthrough 处理。\
-3) 问有哪些功能/你能做什么/帮助用 list_capabilities；搜索历史会话用 search_sessions 并把关键词填 task；停止当前任务用 stop_current；压缩上下文用 compact_current。问当前在哪个工作目录/项目/工作区/会话/用什么模型用 query_current；列出/查看所有工作项目/工作目录/工作区用 list_workspaces；列出某个或当前项目下的所有会话/对话用 list_sessions；列出/询问有哪些可选或可用的模型用 list_models；问模型强度/思考强度/强度有哪些/effort 用 list_efforts；问哪些任务在跑/正在执行的会话/任务起了没用 list_running；要求切换执行模型用 switch_model 并填 modelId。这些控制面查询绝不能用 passthrough。\
+3) 问有哪些功能/你能做什么/帮助用 list_capabilities；搜索历史会话用 search_sessions 并把关键词填 task；停止当前任务用 stop_current；压缩上下文用 compact_current。问当前在哪个工作目录/项目/工作区/会话/用什么模型用 query_current；列出/查看所有工作项目/工作目录/工作区用 list_workspaces；列出某个或当前项目下的所有会话/对话用 list_sessions；只有询问当前连接器可选的执行模型才用 list_models，查询模型发布、新闻、评测或排行等信息用 passthrough；问模型强度/思考强度/强度有哪些/effort 用 list_efforts；问哪些任务在跑/正在执行的会话/任务起了没用 list_running；要求切换执行模型用 switch_model 并填 modelId。这些控制面查询绝不能用 passthrough。\
 4) 切换工作区/会话并带任务时 intent 用 switch_and_task，task 只写切换之后要做的事，保留原意。\
 5) 普通任务/问答/改代码/查 bug/编译测试等具体工作用 passthrough；拿不准是不是切换时用 passthrough 并降低 confidence。\
 6) userHabits 是用户操作习惯（常用说法→意图、常选项目/模型/强度），只辅助理解通俗说法；当前明确指令与习惯冲突时以当前指令为准；习惯本身绝不触发执行，切换/分发仍走确认。";
@@ -520,7 +731,7 @@ impl TranslatorClient {
             "userHabits": habits,
         })
         .to_string();
-        let content = self.chat(system, &user, 400).await?;
+        let content = self.chat(system, &user, 1024, true).await?;
         parse_model_reply_with_context(
             &content,
             workspaces,
@@ -555,26 +766,50 @@ impl TranslatorClient {
             "original": original,
         })
         .to_string();
-        match self.chat(system, &user, if long { 1200 } else { 600 }).await {
+        match self.chat(system, &user, if long { 1800 } else { 1000 }, false).await {
             Ok(polished) if polish_is_faithful(original, &polished) => polished.trim().to_string(),
             _ => original.to_string(),
         }
     }
 
     /// One tiny round-trip for the settings UI "测试连接" button.
+    /// Uses at least a 15s probe window and 256 max_tokens so thinking/reasoning
+    /// models don't starve or fail a connectivity check solely due to an old 6s
+    /// saved timeout, while explicitly warning when latency exceeds the user's
+    /// configured timeout.
     pub async fn test_connection(&self) -> TranslatorTestResult {
+        let configured_timeout_ms = self.config.clamped_timeout_ms();
+        let test_timeout_ms = configured_timeout_ms.max(15_000);
+        let http = if test_timeout_ms == configured_timeout_ms {
+            self.http.clone()
+        } else {
+            Self::build_http_client(&self.config.base_url, test_timeout_ms)
+        };
         let started = Instant::now();
-        match self.chat("只回复 OK", "ping", 8).await {
-            Ok(_) => TranslatorTestResult {
-                ok: true,
-                message: format!(
-                    "连接正常，{} 已响应，用时 {} 毫秒。理解模型已经能用了。",
-                    self.config.model,
-                    started.elapsed().as_millis()
-                ),
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                model: Some(self.config.model.clone()),
-            },
+        match self
+            .chat_with_options(&http, "只回复 OK", "ping", 256, true, test_timeout_ms, true)
+            .await
+        {
+            Ok(_) => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let message = if elapsed > configured_timeout_ms {
+                    format!(
+                        "连接正常，{} 已响应，用时 {} 毫秒。但超过了你当前设置的超时（{}ms），建议在高级选项里把超时调大到 15000–30000 毫秒。",
+                        self.config.model, elapsed, configured_timeout_ms
+                    )
+                } else {
+                    format!(
+                        "连接正常，{} 已响应，用时 {} 毫秒。",
+                        self.config.model, elapsed
+                    )
+                };
+                TranslatorTestResult {
+                    ok: true,
+                    message,
+                    latency_ms: Some(elapsed),
+                    model: Some(self.config.model.clone()),
+                }
+            }
             Err(message) => TranslatorTestResult {
                 ok: false,
                 message,
@@ -600,6 +835,18 @@ mod tests {
         assert_eq!(
             chat_completions_url("https://api.example.com/v1/chat/completions"),
             "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://ark.cn-beijing.volces.com/api/v3/"),
+            "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("127.0.0.1:3425/v1"),
+            "http://127.0.0.1:3425/v1/chat/completions"
         );
     }
 
@@ -768,5 +1015,151 @@ mod tests {
         ));
         assert!(!fact_checklist("部署失败，需要你确认").is_empty());
         assert!(should_polish("任务完成了，结果在报告里。"));
+    }
+
+    #[test]
+    fn extract_chat_content_handles_varied_shapes() {
+        let s = json!({ "choices": [{ "message": { "content": "OK" } }] });
+        assert_eq!(extract_chat_content(&s, false).as_deref(), Some("OK"));
+
+        let arr = json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "hello " },
+                        { "type": "text", "text": "world" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(extract_chat_content(&arr, false).as_deref(), Some("hello world"));
+
+        let reasoning = json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": "thinking..."
+                }
+            }]
+        });
+        assert_eq!(extract_chat_content(&reasoning, false), None);
+        assert_eq!(extract_chat_content(&reasoning, true).as_deref(), Some("thinking..."));
+
+        let out_text = json!({ "output_text": "done" });
+        assert_eq!(extract_chat_content(&out_text, false).as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn loopback_detection_and_keyless_readiness() {
+        assert!(crate::config::is_loopback_url("http://127.0.0.1:3425/v1"));
+        assert!(crate::config::is_loopback_url("127.0.0.1:3425/v1"));
+        assert!(crate::config::is_loopback_url("http://localhost:8000"));
+        assert!(crate::config::is_loopback_url("http://[::1]:11434/v1"));
+        assert!(!crate::config::is_loopback_url("https://api.deepseek.com/v1"));
+
+        let local_cfg = TranslatorConfig {
+            enabled: true,
+            provider: "custom".into(),
+            base_url: "http://127.0.0.1:3425/v1".into(),
+            model: "trae-cn/glm-5.3-flash".into(),
+            api_key: String::new(),
+            ..TranslatorConfig::default()
+        };
+        assert!(local_cfg.is_ready());
+
+        let remote_cfg = TranslatorConfig {
+            enabled: true,
+            provider: "deepseek".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-chat".into(),
+            api_key: String::new(),
+            ..TranslatorConfig::default()
+        };
+        assert!(!remote_cfg.is_ready());
+    }
+
+    #[tokio::test]
+    async fn test_connection_handles_reasoning_and_retry_against_local_mock() {
+        use axum::{extract::Json, http::StatusCode, routing::post, Router};
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                // Reject `temperature` on first try to verify 400 compatibility retry.
+                if body.get("temperature").is_some() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": { "message": "Unsupported parameter: temperature" } })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "OK"
+                            }
+                        }]
+                    })),
+                )
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = TranslatorConfig {
+            enabled: true,
+            provider: "custom".into(),
+            base_url: format!("http://{addr}/v1"),
+            model: "test-thinking-model".into(),
+            api_key: String::new(),
+            timeout_ms: 5_000,
+            ..TranslatorConfig::default()
+        };
+        let res = TranslatorClient::new(cfg).test_connection().await;
+        server.abort();
+        assert!(res.ok, "expected ok, got: {}", res.message);
+        assert!(res.latency_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_connection_reports_timeout_without_hanging() {
+        use axum::{routing::post, Router};
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "late"
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = TranslatorConfig {
+            enabled: true,
+            provider: "custom".into(),
+            base_url: format!("http://{addr}/v1"),
+            model: "slow-model".into(),
+            api_key: String::new(),
+            timeout_ms: 500,
+            ..TranslatorConfig::default()
+        };
+        let client = TranslatorClient::new(cfg);
+        let err = client
+            .chat_with_options(&client.http, "只回复 OK", "ping", 64, true, 500, true)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(err.contains("超时"), "expected timeout error, got: {err}");
     }
 }

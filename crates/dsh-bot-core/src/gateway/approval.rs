@@ -151,6 +151,7 @@ impl ApprovalBroker {
             }),
             body: Some(req.reason),
             task_id: id.clone(),
+            selection: Vec::new(),
             actions: vec![
                 TemplateCardAction {
                     key: format!("approval:allow:{id}"),
@@ -187,7 +188,7 @@ impl ApprovalBroker {
         (id, decision)
     }
 
-    pub fn try_handle_card_key(&self, event_key: &str) -> (bool, Option<String>) {
+    pub fn try_handle_card_key(&self, key: &str, event_key: &str) -> (bool, Option<String>) {
         let trimmed = event_key.trim();
         let Some(rest) = trimmed.strip_prefix("approval:") else {
             return (false, None);
@@ -201,6 +202,9 @@ impl ApprovalBroker {
             "deny" => ApprovalDecision::Rejected,
             _ => return (false, None),
         };
+        if !self.pending.lock().unwrap().get(id).is_some_and(|q| q.chat_key == key) {
+            return (true,Some("审批已处理或不属于当前对话。".into()));
+        }
         let ok = self.settle(id, decision);
         let msg = if ok {
             if decision == ApprovalDecision::AllowedOnce {

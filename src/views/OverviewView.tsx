@@ -8,7 +8,7 @@ import {
   TriangleAlert,
   UserCheck,
 } from 'lucide-react'
-import { formatTime } from '../lib/api'
+import { formatTime, isTranslatorReady } from '../lib/api'
 import type {
   AppOverview,
   PolicyConfig,
@@ -35,10 +35,11 @@ const STATE_BADGE: Record<StepState, { className: string; text: string }> = {
   error: { className: 'db-badge db-badge-red', text: '异常' },
 }
 
-function scrollToTranslator() {
-  document
-    .getElementById('translator-setup')
-    ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+export function scrollToTranslator() {
+  const panel = document.getElementById('translator-setup')
+  const section = panel?.closest('details')
+  if (section) section.open = true
+  panel?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
 export function OverviewView(props: {
@@ -71,12 +72,12 @@ export function OverviewView(props: {
           : 'pending',
     summary:
       dsh?.state === 'connected'
-        ? '执行器在线，可以接活了。'
+        ? 'DSH 已连接，可以执行任务。'
         : dsh?.state === 'starting' || dsh?.state === 'connecting'
           ? '正在连接执行器，稍等一下。'
           : dsh?.state === 'error'
             ? `执行器连接出错${dsh.lastError ? `：${dsh.lastError}` : ''}，进去看看。`
-            : '还没连上执行器，它负责真正干活。',
+            : '连接 DSH 以执行任务。',
     actionLabel: dsh?.state === 'connected' ? '查看连接' : '去连接',
     onAction: () => props.onJump('dsh'),
   }
@@ -97,7 +98,7 @@ export function OverviewView(props: {
         ? `${wecomOnline} 个机器人在线，能在企微里收发消息。`
         : channels.length > 0
           ? `已添加 ${channels.length} 个机器人，但现在不在线，进去看看原因。`
-          : '还没有机器人，扫码就能创建，不用填一堆参数。',
+          : '使用企业微信扫码创建机器人。',
     actionLabel:
       channels.length === 0 ? '扫码添加' : wecomOnline > 0 ? '查看机器人' : '去看看',
     onAction: channels.length === 0 ? props.onOpenQr : () => props.onJump('wecom'),
@@ -105,28 +106,29 @@ export function OverviewView(props: {
 
   // --- Step 3: 配置理解模型 -----------------------------------------------
   const translator = props.translator
+  const translatorReady = isTranslatorReady(translator)
   const translatorStep: SetupStep = {
     id: 'translator',
     title: '配置理解模型',
     icon: Sparkles,
     state:
-      translator?.enabled && translator.hasApiKey
+      translatorReady
         ? 'ready'
         : props.translatorError && !translator
           ? 'error'
           : 'pending',
     summary:
-      translator?.enabled && translator.hasApiKey
-        ? `${translatorProviderLabel(translator.provider)} · ${translator.model}，能把人话翻成指令了。`
+      translatorReady && translator
+        ? `${translatorProviderLabel(translator.provider)} · ${translator.model}`
         : props.translatorError && !translator
           ? '已保存的配置没读出来，重新读取或在下面重新配置。'
           : translator && !translator.enabled
-            ? '理解模型已关闭，企微消息会原样转发给执行器。'
-            : '选一个服务、粘贴 API Key，它负责听懂你说的人话。',
+            ? '理解模型已关闭，当前使用本地规则。'
+            : '选择服务并配置 API Key，启用语义理解。',
     actionLabel:
       props.translatorError && !translator
         ? '重新读取'
-        : translator?.enabled && translator.hasApiKey
+        : translatorReady
           ? '调整配置'
           : '去配置',
     onAction:
@@ -153,12 +155,12 @@ export function OverviewView(props: {
     icon: UserCheck,
     state: bound ? 'ready' : 'pending',
     summary: allowAll && boundIds.size === 0
-      ? '现在所有人都能派活。建议只绑定你自己，在企微机器人页调整。'
+      ? '现在所有人都能发送任务。建议只绑定你自己，在企微机器人页调整。'
       : boundIds.size > 0
-        ? `已绑定 ${boundIds.size} 位使用人，只有他们能派活。`
+        ? `已绑定 ${boundIds.size} 位使用人，只有他们能发送任务。`
         : channels.length === 0
-          ? '先添加企微机器人，再绑定谁能派活。'
-          : '还没绑定谁能派活。去企微机器人页保存后，在企微里给机器人发一条消息即可完成绑定；手填 ID 在高级选项里，一般用不上。',
+          ? '先添加企微机器人，再绑定谁能发送任务。'
+          : '还没绑定谁能发送任务。去企微机器人页保存后，在企微里给机器人发一条消息即可完成绑定；手填 ID 在高级选项里，一般用不上。',
     actionLabel: bound ? '查看绑定' : '去绑定',
     onAction: () => props.onJump('wecom'),
     actionDisabled: channels.length === 0 && !bound,
@@ -170,14 +172,14 @@ export function OverviewView(props: {
   const remaining = steps.length - readyCount
 
   const conclusion = !nextStep
-    ? '已就绪，可以在企微里派活了'
+    ? '工作区已就绪'
     : nextStep.state === 'error'
       ? `有一步出问题了：${nextStep.title}`
       : remaining === 1
         ? `还差一步：${nextStep.title}`
         : `还差 ${remaining} 步，先从「${nextStep.title}」开始`
   const conclusionHint = !nextStep
-    ? '在企微里给机器人发消息，说人话就行，剩下的交给它。'
+    ? '可以在这里或通过企业微信向 Bot 发送任务。'
     : nextStep.summary
 
   return (
@@ -261,13 +263,16 @@ export function OverviewView(props: {
         })}
       </section>
 
-      <TranslatorSetupCard
+      <details className="fold-panel">
+        <summary>理解模型设置</summary>
+        <TranslatorSetupCard
         config={props.translator}
         loadError={props.translatorError}
         onSaved={props.onTranslatorSaved}
         onRetryLoad={props.onRetryTranslator}
         onToast={props.onToast}
-      />
+        />
+      </details>
 
       {ov && ov.pendingApprovals.length > 0 && (
         <section className="db-card" style={{ borderColor: 'rgba(245, 158, 11, 0.45)' }}>
@@ -286,7 +291,9 @@ export function OverviewView(props: {
         </section>
       )}
 
-      <section className="db-card">
+      <details className="fold-panel">
+        <summary>最近动态和更多设置</summary>
+        <section className="db-card">
         <div className="db-row-between">
           <strong>最近动态</strong>
           <button
@@ -312,7 +319,7 @@ export function OverviewView(props: {
                         : 'db-dot-connected'
                   }`}
                 />
-                <span className="activity-summary">{item.summary}</span>
+                <span className="activity-summary" title={item.summary}>{item.summary.replace(/^#{1,6}\s+/, '')}</span>
                 {item.level !== 'info' && (
                   <span
                     className={`db-badge ${item.level === 'error' ? 'db-badge-red' : 'db-badge-amber'}`}
@@ -346,6 +353,7 @@ export function OverviewView(props: {
           </span>
         )}
       </div>
+      </details>
     </div>
   )
 }

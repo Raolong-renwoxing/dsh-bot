@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { MarkdownEditor } from './components/MarkdownEditor'
+import { Modal } from './components/Modal'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Search, Plus, Save, Trash2 } from 'lucide-react'
 import { api, formatTime } from '../lib/api'
 import type { BotProfile, MemoryEntryMeta } from '../lib/types'
@@ -14,10 +16,11 @@ export function MemoryView(props: {
   const [botFilter, setBotFilter] = useState<string>(props.initialBotFilter ?? '')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<MemoryEntryMeta | null>(null)
+  const readSequence = useRef(0)
   const [content, setContent] = useState('')
   const [rawMode, setRawMode] = useState(true)
   const [newTopicOpen, setNewTopicOpen] = useState(false)
-  const [topicDraft, setTopicDraft] = useState({ botId: props.bots[0]?.id ?? 'main', topic: '', summary: '' })
+  const [topicDraft, setTopicDraft] = useState({ botId: props.initialBotFilter ?? props.bots[0]?.id ?? 'main', topic: '', summary: '' })
 
   useEffect(() => {
     if (props.initialBotFilter) {
@@ -43,14 +46,15 @@ export function MemoryView(props: {
   }, [props.memories, filterScope, botFilter, query])
 
   const openEntry = async (m: MemoryEntryMeta) => {
-    setSelected(m)
-    const res = await api.readMemory({
-      scope: m.scope,
-      botId: m.botId,
-      chatKey: m.chatKey,
-      topic: m.topic,
-    })
-    setContent(rawMode ? res.raw : res.body)
+    const seq = ++readSequence.current
+    try {
+      const res = await api.readMemory({ scope: m.scope, botId: m.botId, chatKey: m.chatKey, topic: m.topic })
+      if (seq !== readSequence.current) return
+      setSelected(m)
+      setContent(res.raw)
+    } catch (err) {
+      if (seq === readSequence.current) props.onToast(String(err), true)
+    }
   }
 
   const saveSelected = async () => {
@@ -75,8 +79,8 @@ export function MemoryView(props: {
     <div className="db-col">
       <div className="db-row-between">
         <div>
-          <strong>分层 Markdown 记忆（Orca 风格）</strong>
-          <div className="db-kpi-hint">TEAM.md 团队共享 · Bot 专属记忆与 Topics · 群聊/单聊隔离记忆（支持本地编辑器热改）。</div>
+          <strong>记忆文件</strong>
+          <div className="db-kpi-hint">查看并编辑当前角色的记忆。</div>
         </div>
         <button className="db-btn db-btn-primary" onClick={() => setNewTopicOpen(true)}>
           <Plus size={13} /> 新建专题记忆
@@ -89,7 +93,7 @@ export function MemoryView(props: {
             <Search size={13} style={{ color: 'var(--text-faint)' }} />
             <input className="db-input" placeholder="筛选记忆…" value={query} onChange={(e) => setQuery(e.target.value)} />
           </div>
-          <div className="db-row" style={{ flexWrap: 'wrap' }}>
+          {!props.initialBotFilter && <div className="db-row" style={{ flexWrap: 'wrap' }}>
             {(['all', 'team', 'bot', 'chat'] as const).map((s) => (
               <button
                 key={s}
@@ -97,11 +101,12 @@ export function MemoryView(props: {
                 className={`db-btn db-btn-sm ${filterScope === s ? 'db-btn-primary' : ''}`}
                 onClick={() => setFilterScope(s)}
               >
-                {s === 'all' ? '全部' : s === 'team' ? 'TEAM' : s === 'bot' ? 'Bot' : 'Chat'}
+                {s === 'all' ? '全部' : s === 'team' ? '团队' : s === 'bot' ? 'Bot' : '会话'}
               </button>
             ))}
-          </div>
+          </div>}
           <div className="db-list">
+            {!filtered.length && <div className="db-empty">{query ? '没有匹配的记忆' : '暂无记忆文件'}</div>}
             {filtered.map((m) => (
               <button
                 key={m.id}
@@ -131,11 +136,7 @@ export function MemoryView(props: {
                     {selected.filePath} · ~{selected.estimatedTokens} tokens · 更新于 {formatTime(selected.updatedAt)}
                   </div>
                 </div>
-                <div className="db-row">
-                  <label className="db-row db-kpi-hint" style={{ cursor: 'pointer' }}>
-                    <input type="checkbox" checked={rawMode} onChange={(e) => setRawMode(e.target.checked)} />
-                    <span>含 Frontmatter</span>
-                  </label>
+                <div className="db-row editor-bar">
                   {selected.scope !== 'team' && (
                     <button
                       className="db-btn db-btn-sm db-btn-danger"
@@ -160,27 +161,23 @@ export function MemoryView(props: {
                   </button>
                 </div>
               </div>
-              <textarea
-                className="db-textarea db-mono"
-                style={{ flex: 1, minHeight: 380 }}
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-              />
+              <MarkdownEditor key={selected.id} label="编辑记忆" value={content} onChange={setContent}
+                showMetadata={rawMode} onShowMetadata={setRawMode} />
             </>
           )}
         </div>
       </div>
 
       {newTopicOpen && (
-        <div className="db-modal-backdrop" onClick={() => setNewTopicOpen(false)}>
-          <div className="db-modal" style={{ width: 'min(460px, 100%)' }} onClick={(e) => e.stopPropagation()}>
-            <strong>新建 Bot 专题记忆</strong>
+        <Modal label="新建专题记忆" onClose={() => setNewTopicOpen(false)}>
+          <div className="db-modal" style={{ width: 'min(460px, 100%)' }}>
+            <strong>新建专题记忆</strong>
             <div className="db-field">
-              <label className="db-label">所属 Bot</label>
-              <select className="db-select" value={topicDraft.botId} onChange={(e) => setTopicDraft({ ...topicDraft, botId: e.target.value })}>
-                {props.bots.map((b) => (
-                  <option key={b.id} value={b.id}>{b.name} ({b.id})</option>
-                ))}
+              <label className="db-label">所属角色</label>
+              <select className="db-select" value={topicDraft.botId} disabled={!!props.initialBotFilter}
+                onChange={e => setTopicDraft({ ...topicDraft, botId: e.target.value })}>
+                <option value="__assistant__">主助理</option>
+                {props.bots.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
               </select>
             </div>
             <div className="db-field">
@@ -214,7 +211,7 @@ export function MemoryView(props: {
               </button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   )

@@ -11,13 +11,11 @@ export function SecurityLogsView(props: {
 }) {
   const [draft, setDraft] = useState<PolicyConfig | null>(props.policy)
   const [rootsText, setRootsText] = useState('')
-  const [globalUsersText, setGlobalUsersText] = useState('')
   const [catFilter, setCatFilter] = useState('all')
 
   useEffect(() => {
     setDraft(props.policy)
     setRootsText((props.policy?.allowedWorkspaceRoots ?? []).join('\n'))
-    setGlobalUsersText((props.policy?.allowedUserIds?.['*'] ?? []).join('\n'))
   }, [props.policy])
 
   const savePolicy = async () => {
@@ -25,10 +23,6 @@ export function SecurityLogsView(props: {
     const next: PolicyConfig = {
       ...draft,
       allowedWorkspaceRoots: rootsText.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean),
-      allowedUserIds: {
-        ...draft.allowedUserIds,
-        '*': globalUsersText.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean),
-      },
     }
     try {
       await api.updatePolicy(next)
@@ -46,63 +40,64 @@ export function SecurityLogsView(props: {
       {draft && (
         <div className="db-card">
           <div className="db-row-between">
-            <strong>安全与运行时策略</strong>
+            <strong>运行与安全策略</strong>
             <button className="db-btn db-btn-primary db-btn-sm" onClick={() => void savePolicy()}>
               <Save size={12} /> 保存策略
             </button>
           </div>
           <div className="db-form-grid">
-            <div className="db-field">
-              <label className="db-label">流式节流间隔 (ms)</label>
-              <input className="db-input db-mono" type="number" value={draft.streamThrottleMs} onChange={(e) => setDraft({ ...draft, streamThrottleMs: Number(e.target.value) || 600 })} />
-            </div>
-            <div className="db-field">
-              <label className="db-label">连发消息合并窗口 (秒)</label>
-              <input className="db-input db-mono" type="number" step="0.5" value={draft.mergeTimeoutSecs} onChange={(e) => setDraft({ ...draft, mergeTimeoutSecs: Number(e.target.value) || 0 })} />
-            </div>
-            <div className="db-field">
-              <label className="db-label">审批等待超时 (秒)</label>
-              <input className="db-input db-mono" type="number" value={draft.approvalTimeoutSecs} onChange={(e) => setDraft({ ...draft, approvalTimeoutSecs: Number(e.target.value) || 120 })} />
-            </div>
-            <div className="db-field">
-              <label className="db-label">提问等待超时 (秒)</label>
-              <input className="db-input db-mono" type="number" value={draft.questionTimeoutSecs} onChange={(e) => setDraft({ ...draft, questionTimeoutSecs: Number(e.target.value) || 600 })} />
-            </div>
-            <div className="db-field">
-              <label className="db-label">多 Bot 协作最大跳数 (maxBotHops)</label>
-              <input className="db-input db-mono" type="number" value={draft.maxBotHops} onChange={(e) => setDraft({ ...draft, maxBotHops: Number(e.target.value) || 3 })} />
-            </div>
-            <div className="db-field">
-              <label className="db-label">记忆索引字符上限</label>
-              <input className="db-input db-mono" type="number" value={draft.memoryIndexMaxChars} onChange={(e) => setDraft({ ...draft, memoryIndexMaxChars: Number(e.target.value) || 4000 })} />
-            </div>
+            <details className="fold-panel" style={{ gridColumn: '1 / -1', order: 1 }}>
+              <summary>高级设置 · 等待时间与协作限制</summary>
+              <div className="db-form-grid">
+                <div className="db-field">
+                  <label className="db-label">流式节流间隔 (ms)</label>
+                  <input className="db-input db-mono" type="number" value={draft.streamThrottleMs} onChange={(e) => setDraft({ ...draft, streamThrottleMs: Number(e.target.value) || 600 })} />
+                </div>
+                <div className="db-field">
+                  <label className="db-label">审批等待超时 (秒)</label>
+                  <input className="db-input db-mono" type="number" value={draft.approvalTimeoutSecs} onChange={(e) => setDraft({ ...draft, approvalTimeoutSecs: Number(e.target.value) || 120 })} />
+                </div>
+                <div className="db-field">
+                  <label className="db-label">提问等待超时 (秒)</label>
+                  <input className="db-input db-mono" type="number" value={draft.questionTimeoutSecs} onChange={(e) => setDraft({ ...draft, questionTimeoutSecs: Number(e.target.value) || 600 })} />
+                </div>
+                <div className="db-field">
+                  <label className="db-label">助手间最多转交次数</label>
+                  <input className="db-input db-mono" type="number" value={draft.maxBotHops} onChange={(e) => setDraft({ ...draft, maxBotHops: Number(e.target.value) || 3 })} />
+                </div>
+                <div className="db-field">
+                  <label className="db-label">记忆索引字符上限</label>
+                  <input className="db-input db-mono" type="number" value={draft.memoryIndexMaxChars} onChange={(e) => setDraft({ ...draft, memoryIndexMaxChars: Number(e.target.value) || 4000 })} />
+                </div>
+              </div>
+            </details>
             <div className="db-field" style={{ gridColumn: '1 / -1' }}>
               <label className="db-label">允许免确认切换的工作区根目录（每行一个绝对路径）</label>
               <textarea className="db-textarea db-mono" style={{ minHeight: 72 }} value={rootsText} onChange={(e) => setRootsText(e.target.value)} placeholder="E:\projects" />
             </div>
-            <div className="db-field" style={{ gridColumn: '1 / -1' }}>
-              <label className="db-label">全局用户白名单 userid（每行一个）</label>
-              <textarea className="db-textarea db-mono" style={{ minHeight: 62 }} value={globalUsersText} onChange={(e) => setGlobalUsersText(e.target.value)} />
-            </div>
             <label className="db-row" style={{ cursor: 'pointer' }}>
               <input type="checkbox" checked={draft.escapeCommandsEnabled} onChange={(e) => setDraft({ ...draft, escapeCommandsEnabled: e.target.checked })} />
-              <span>启用硬逃生命令（/stop /reset /status）</span>
-            </label>
-            <label className="db-row" style={{ cursor: 'pointer' }}>
-              <input type="checkbox" checked={draft.allowAllUsers} onChange={(e) => setDraft({ ...draft, allowAllUsers: e.target.checked })} />
-              <span>全局放行所有企微用户（谨慎）</span>
+              <span>启用快捷命令（/stop /reset /status）</span>
             </label>
           </div>
         </div>
       )}
 
-      <div className="db-card">
+      <details className="db-card fold-panel">
+        <summary>查看审计日志</summary>
         <div className="db-row-between">
-          <strong>审计日志（audit.jsonl）</strong>
-          <select className="db-select" style={{ width: 150 }} value={catFilter} onChange={(e) => setCatFilter(e.target.value)}>
+          <strong>按分类筛选</strong>
+          <select className="db-select" style={{ width: 170 }} value={catFilter} onChange={(e) => setCatFilter(e.target.value)}>
             <option value="all">全部分类</option>
             <option value="dsh">dsh</option>
             <option value="wecom">wecom</option>
+            <option value="translator">translator</option>
+            <option value="routing">routing</option>
+            <option value="timeline-user">timeline-user</option>
+            <option value="timeline-control">timeline-control</option>
+            <option value="timeline-dsh">timeline-dsh</option>
+            <option value="timeline-summary">timeline-summary</option>
+            <option value="session">对话设置</option>
             <option value="bot">bot</option>
             <option value="memory">memory</option>
             <option value="workspace">workspace</option>
@@ -114,6 +109,7 @@ export function SecurityLogsView(props: {
         {filteredLogs.length === 0 ? (
           <div className="db-kpi-hint">暂无匹配日志</div>
         ) : (
+          <div className="table-scroll" tabIndex={0}>
           <table className="db-table">
             <thead>
               <tr>
@@ -135,13 +131,16 @@ export function SecurityLogsView(props: {
                   </td>
                   <td className="db-mono">{l.category}</td>
                   <td className="db-mono">{l.actor}</td>
-                  <td>{l.summary}</td>
+                  <td>{l.summary.length > 96 ? (
+                    <details><summary>{l.summary.slice(0, 80)}…</summary><div className="log-full">{l.summary}</div></details>
+                  ) : l.summary}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          </div>
         )}
-      </div>
+      </details>
     </div>
   )
 }

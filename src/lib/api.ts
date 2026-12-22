@@ -9,6 +9,9 @@ import type {
   CatalogsView,
   ChannelStatusSnapshot,
   DirectoryListingView,
+  DesktopSession,
+  DshSkill,
+  SessionAction,
   DshConnectionConfig,
   DshStatusSnapshot,
   McpStatusSnapshot,
@@ -26,9 +29,16 @@ export const isTauri = () =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 export const api = {
+  startWindowDrag: () => invoke<void>('start_window_drag'),
   getOverview: () => invoke<AppOverview>('get_overview'),
-  sendDesktopMessage: (botId: string, text: string) =>
-    invoke<void>('send_desktop_message', { botId, text }),
+  desktopSessions: () => invoke<DesktopSession[]>('desktop_sessions'),
+  desktopSkills: (botId: string, sessionId: string) =>
+    invoke<DshSkill[]>('desktop_skills', { botId, sessionId }),
+  sessionAction: (botId: string, sessionId: string | null, action: SessionAction) =>
+    invoke<void>('desktop_session_action', { botId, sessionId, action }),
+  sendDesktopMessage: (botId: string, text: string, chatKey: string, messageId: string, guideId?: string) =>
+    invoke<void>('send_desktop_message', { botId, text, chatKey, messageId, guideId: guideId ?? null }),
+  cancelDesktopMessage: (botId: string) => invoke<boolean>('cancel_desktop_message', { botId }),
   resolveRouteConfirmation: (confirmId: string, approve: boolean) =>
     invoke<string>('resolve_route_confirmation', { confirmId, approve }),
 
@@ -54,11 +64,8 @@ export const api = {
   deleteChannel: (id: string) => invoke<{ ok: boolean }>('delete_channel', { id }),
   reconnectChannel: (id: string) =>
     invoke<{ ok: boolean; message: string }>('reconnect_channel', { id }),
-  testSendChannel: (id: string, chatId?: string) =>
-    invoke<{ ok: boolean; chatId?: string; message: string }>('test_send_channel', {
-      id,
-      chatId: chatId || null,
-    }),
+  testSendChannel: (id: string) =>
+    invoke<{ ok: boolean; chatId?: string; message: string }>('test_send_channel', { id }),
   startWeComQr: () => invoke<WeComQrState>('start_wecom_qr'),
   pollWeComQr: (loginId: string) => invoke<WeComQrState>('poll_wecom_qr', { loginId }),
   importLegacyChannels: () => invoke<number>('import_legacy_channels'),
@@ -122,15 +129,38 @@ export const api = {
     listen<string>('dsh-bot://dsh-log', (e) => cb(e.payload)),
 }
 
+export function isLoopbackUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  const withScheme = trimmed.includes('://') ? trimmed : `http://${trimmed}`
+  try {
+    const parsed = new URL(withScheme)
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.startsWith('127.')
+  } catch {
+    return false
+  }
+}
+
+export function isTranslatorReady(
+  cfg: Pick<TranslatorConfigView, 'enabled' | 'baseUrl' | 'model' | 'hasApiKey'> | null | undefined,
+): boolean {
+  if (!cfg || !cfg.enabled) return false
+  if (!cfg.baseUrl.trim() || !cfg.model.trim()) return false
+  return cfg.hasApiKey || isLoopbackUrl(cfg.baseUrl)
+}
+
+const auditTime = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+})
+
 export function formatTime(iso?: string | null): string {
   if (!iso) return '—'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  })
+  return auditTime.format(d)
 }

@@ -276,6 +276,9 @@ const LIST_WORKSPACES: &[&str] = &[
     "列一下项目",
     "有哪些工作区",
     "工作区列表",
+    "工作目录列表",
+    "有哪些工作目录",
+    "工作目录有哪些",
     "list workspaces",
     "list projects",
 ];
@@ -389,7 +392,7 @@ const LIST_VERBS: &[&str] = &[
     "可以选择", "能选", "list", "show",
 ];
 
-const WORKSPACE_OBJECTS: &[&str] = &["工作项目", "项目", "工作区", "仓库"];
+const WORKSPACE_OBJECTS: &[&str] = &["工作项目", "工作目录", "项目", "工作区", "仓库"];
 const SESSION_OBJECTS: &[&str] = &["会话", "对话"];
 const MODEL_OBJECTS: &[&str] = &["模型"];
 
@@ -404,6 +407,17 @@ const CONTENT_TASK_MARKERS: &[&str] = &[
     "添加", "新增", "实现", "重构", "优化", "翻译", "解释", "介绍",
     "创建", "新建", "窗口", "记录", "组件", "函数", "模块", "功能",
 ];
+
+/// News about models is a task for the current executor. The word "模型"
+/// alone must not let the translator reopen the executor's model picker.
+fn is_model_news_task(body: &str) -> bool {
+    contains_any(body, &["模型", "model"])
+        && (contains_any(body, &[
+            "发布", "推出", "上线", "面世", "问世", "开源", "新出", "新发", "上新",
+            "新闻", "最新动态", "release", "launch", "announced",
+        ]) || (contains_any(body, &["新模型", "new models"])
+            && contains_any(body, &["今天", "今日", "昨天", "昨日", "本周", "这周", "最近", "近期", "today", "this week"])))
+}
 
 fn has_path_or_file_hint(body: &str) -> bool {
     body.contains('/') || body.contains('\\') || {
@@ -557,7 +571,7 @@ fn decide_workspaces(ranked: Vec<ScoredWorkspace>, task: Option<String>) -> Rout
                 RouteDecision::SwitchWorkspace { workspace: ranked[0].workspace.clone(), task }
             } else {
                 RouteDecision::AmbiguousWorkspace {
-                    candidates: ranked.into_iter().take(5).collect(),
+                    candidates: ranked,
                     task,
                 }
             }
@@ -576,7 +590,7 @@ fn decide_sessions(ranked: Vec<ScoredSession>, task: Option<String>) -> RouteDec
                 RouteDecision::SwitchSession { session: ranked[0].session.clone(), task }
             } else {
                 RouteDecision::AmbiguousSession {
-                    candidates: ranked.into_iter().take(5).collect(),
+                    candidates: ranked,
                     task,
                 }
             }
@@ -833,7 +847,8 @@ pub fn parse_route(
 
     // Exact pointer-table queries stay high priority unless content markers
     // veto them ("列出项目里的文件" is determined work, not a list query).
-    let content_task = contains_any(body, CONTENT_TASK_MARKERS) || has_path_or_file_hint(body);
+    let model_news = is_model_news_task(body);
+    let content_task = model_news || contains_any(body, CONTENT_TASK_MARKERS) || has_path_or_file_hint(body);
     // Running sessions/tasks: bridge answers from DSH session state,
     // never dispatched as work ("哪些任务在跑" is a status query).
     if is_running_query(body) {
@@ -892,7 +907,7 @@ pub fn parse_route(
     if !content_task && is_enumeration_query(body, WORKSPACE_OBJECTS) {
         return RouteDecision::ListWorkspaces;
     }
-    if is_current_query(body) {
+    if !model_news && is_current_query(body) {
         return RouteDecision::QueryCurrent;
     }
     for trigger in WEAK_TRIGGERS {
@@ -1191,19 +1206,27 @@ pub fn is_obvious_task_for_model_skip(text: &str) -> bool {
 pub fn looks_like_routing(text: &str, workspaces: &[WorkspaceRef]) -> bool {
     let normalized = normalize(text);
     let body = strip_polite(&normalized);
+    if is_model_news_task(body) {
+        return false;
+    }
     let lower = body.to_lowercase();
     let hints = [
         "切", "换个项目", "换项目", "另一个项目", "别的项目", "项目里", "目录里", "工作区",
-        "工作目录", "哪个目录", "哪个项目", "哪个会话", "哪一个", "模型",
+        "工作目录", "目录", "文件夹", "哪个目录", "哪个项目", "哪个会话", "哪一个", "模型",
         "会话", "对话", "switch", "workspace", "model",
         // Enumeration queries must reach the bridge even when the rule
         // phrasing is novel; the translator classifies them as
         // list_workspaces/list_sessions instead of passthrough.
         "列出", "列一下", "列举", "有哪些", "所有项目", "全部项目", "工作项目",
         "所有会话", "全部会话", "项目列表", "会话列表", "模型切换", "切换模型", "强度切换", "推理强度", "effort",
-        "有哪些功能", "你能做什么", "帮助", "搜索会话", "压缩上下文", "停止当前任务", "模型强度", "思考强度", "强度", "开会话", "开始会话", "开启会话",
+        "有哪些功能", "你能做什么", "帮助", "搜索会话", "压缩上下文", "压缩", "停止当前任务", "停一下", "停掉", "在跑", "运行中", "模型强度", "思考强度", "强度", "开会话", "开始会话", "开启会话",
     ];
     if hints.iter().any(|h| lower.contains(h)) {
+        return true;
+    }
+    if !is_obvious_task_for_model_skip(text)
+        && contains_any(body, &["上次", "之前", "刚才", "接着", "那个", "继续", "交给", "调一下", "换一下"])
+    {
         return true;
     }
     // A known workspace name at the very start, e.g. "camera 那个 bug…"
@@ -1305,6 +1328,29 @@ mod tests {
             parse_route("当前绑定的是哪个项目", &workspaces(), &sessions()),
             RouteDecision::QueryCurrent
         );
+    }
+
+    #[test]
+    fn model_news_is_work_but_executor_controls_still_route() {
+        let ws = workspaces();
+        let sessions = sessions();
+        for text in [
+            "看下今天发布了哪些模型",
+            "帮我看看今天有哪些模型发布了？",
+            "查一下刚才上线了什么模型",
+            "最近有哪些新模型",
+            "列出本周新推出的模型",
+            "Which AI models were released today?",
+        ] {
+            assert_eq!(parse_route(text, &ws, &sessions), RouteDecision::Passthrough, "{text}");
+            assert!(!looks_like_routing(text, &ws), "{text}");
+        }
+        for text in ["有哪些可用模型", "看看可选模型", "切换一下模型"] {
+            assert_eq!(parse_route(text, &ws, &sessions), RouteDecision::ListModels, "{text}");
+        }
+        assert_eq!(parse_route("当前用什么模型", &ws, &sessions), RouteDecision::QueryCurrent);
+        assert!(matches!(parse_route("新建会话，然后查下今天发布了哪些模型", &ws, &sessions),
+            RouteDecision::NewSession { task: Some(task) } if task.contains("今天发布了哪些模型")));
     }
 
     #[test]
@@ -1545,8 +1591,6 @@ mod tests {
     }
 
     #[test]
-
-    #[test]
     fn running_query_phrasings() {
         for t in ["哪些任务在跑", "正在执行的会话有哪些", "任务起了没", "列出运行中的任务", "现在有什么会话在跑"] {
             assert_eq!(parse_route(t, &[], &[]), RouteDecision::ListRunning, "{t}");
@@ -1556,6 +1600,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn dispatch_confirmation_words() {
         for text in ["确认", "确定", "好", "好的", "是", "可以", "行", "开始吧", "ok", "Yes"] {
             assert!(parse_dispatch_confirmation(text), "{text}");
@@ -1658,5 +1703,27 @@ mod tests {
             RouteDecision::NewSession { task } => assert_eq!(task, None),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn work_directory_list_queries_stay_in_bridge() {
+        let ws = workspaces();
+        assert_eq!(
+            parse_route("当前工作目录有哪些", &ws, &[]),
+            RouteDecision::ListWorkspaces
+        );
+        assert_eq!(
+            parse_route("工作目录有哪些", &ws, &[]),
+            RouteDecision::ListWorkspaces
+        );
+        assert_eq!(
+            parse_route("列出所有工作目录", &ws, &[]),
+            RouteDecision::ListWorkspaces
+        );
+        assert_eq!(
+            parse_route("列出 src 目录", &ws, &[]),
+            RouteDecision::Passthrough
+        );
+        assert!(looks_like_routing("当前工作目录有哪些", &ws));
     }
 }

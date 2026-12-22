@@ -4,9 +4,9 @@ use tauri::State;
 
 use dsh_bot_core::bots::{BotActor, BotProfile, UpsertBotInput};
 use dsh_bot_core::config::{DshConnectionConfig, PolicyConfig};
-use dsh_bot_core::dsh::{DirectoryListingView, DshStatusSnapshot};
+use dsh_bot_core::dsh::{DirectoryListingView, DshSkill, DshStatusSnapshot};
 use dsh_bot_core::gateway::audit::AuditEntry;
-use dsh_bot_core::gateway::service::{TranslatorConfigInput, TranslatorConfigView};
+use dsh_bot_core::gateway::service::{DesktopSession, SessionAction, TranslatorConfigInput, TranslatorConfigView};
 use dsh_bot_core::gateway::translator::TranslatorTestResult;
 use dsh_bot_core::gateway::{AppOverview, CatalogsView, McpStatusSnapshot, WeComChannelUpsertInput};
 use dsh_bot_core::memory::{MemoryAddress, MemoryEntryMeta, MemoryScope, MemorySearchHit};
@@ -19,13 +19,98 @@ fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Start native window dragging from a custom titlebar.
+///
+/// On Windows, `tao`'s `drag_window()` sets an internal `dragging` flag that is
+/// only cleared on `WM_EXITSIZEMOVE`; a quick click without moving can leave that
+/// flag stuck `true` and permanently disable dragging. Posting `WM_NCLBUTTONDOWN`
+/// (`HTCAPTION`) directly on the main thread with real cursor coordinates avoids
+/// that lockup while preserving native Aero Snap and unmaximize-on-drag.
+#[tauri::command]
+pub fn start_window_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetAsyncKeyState(v_key: i32) -> i16;
+            fn GetCursorPos(lp_point: *mut Point) -> i32;
+            fn ReleaseCapture() -> i32;
+            fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+        }
+
+        const VK_LBUTTON: i32 = 0x01;
+        const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+        const HTCAPTION: usize = 2;
+
+        let hwnd = window.hwnd().map_err(err_str)?.0 as isize;
+        window
+            .run_on_main_thread(move || unsafe {
+                // Only start a move loop if the primary mouse button is still held down.
+                if (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 {
+                    return;
+                }
+                let mut pt = Point { x: 0, y: 0 };
+                let _ = GetCursorPos(&mut pt);
+                let lparam = (((pt.y as i16 as u16 as u32) << 16)
+                    | (pt.x as i16 as u16 as u32)) as usize as isize;
+                let _ = ReleaseCapture();
+                let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, lparam);
+            })
+            .map_err(err_str)?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.start_dragging().map_err(err_str)
+    }
+}
+
 #[tauri::command]
 pub async fn send_desktop_message(
     state: State<'_, AppState>,
     bot_id: String,
     text: String,
+    guide_id: Option<String>,
+    chat_key: String,
+    message_id: String,
 ) -> Result<(), String> {
-    state.gw.send_desktop_message(&bot_id, &text).await.map_err(err_str)
+    state.gw.desktop_input_for(&bot_id, &text, guide_id.as_deref(), &chat_key, &message_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn desktop_sessions(state: State<'_, AppState>) -> Result<Vec<DesktopSession>, String> {
+    Ok(state.gw.desktop_sessions().await)
+}
+
+#[tauri::command]
+pub async fn desktop_skills(
+    state: State<'_, AppState>,
+    bot_id: String,
+    session_id: String,
+) -> Result<Vec<DshSkill>, String> {
+    state.gw.desktop_skills(&bot_id, &session_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn desktop_session_action(
+    state: State<'_, AppState>,
+    bot_id: String,
+    session_id: Option<String>,
+    action: SessionAction,
+) -> Result<(), String> {
+    state.gw.desktop_session_action(&bot_id, session_id.as_deref(), action).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn cancel_desktop_message(state: State<'_, AppState>, bot_id: String) -> Result<bool, String> {
+    Ok(state.gw.cancel_desktop_message(&bot_id))
 }
 
 #[tauri::command]
@@ -143,17 +228,16 @@ pub async fn reconnect_channel(state: State<'_, AppState>, id: String) -> Result
 pub async fn test_send_channel(
     state: State<'_, AppState>,
     id: String,
-    chat_id: Option<String>,
 ) -> Result<Value, String> {
-    let Some(ch) = state.gw.get_channel(&id).await else {
-        return Ok(json!({ "ok": false, "message": "通道不存在" }));
-    };
-    let (ok, cid, message) = ch.send_test_message(chat_id.as_deref()).await;
+    let (ok, cid, message) = state.gw.test_shared_chat(&id).await.map_err(err_str)?;
     Ok(json!({ "ok": ok, "chatId": cid, "message": message }))
 }
 
 #[tauri::command]
 pub async fn start_wecom_qr(state: State<'_, AppState>) -> Result<WeComQrState, String> {
+    if !state.gw.list_channel_statuses().await.is_empty() {
+        return Err("已绑定企业微信机器人，请先解绑再扫码".into());
+    }
     state.gw.qr.start().await.map_err(err_str)
 }
 

@@ -58,6 +58,18 @@ pub struct WeComChannelConfig {
     pub allow_all_users: bool,
     #[serde(default)]
     pub allowed_user_ids: Vec<String>,
+    /// A desktop selection among existing direct chats, independent of the access policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_chat_id: Option<String>,
+}
+
+impl WeComChannelConfig {
+    pub fn allows_user(&self, policy: &PolicyConfig, user: &str) -> bool {
+        !user.trim().is_empty() && (self.allow_all_users || policy.allow_all_users
+            || self.allowed_user_ids.iter().any(|id| id == user)
+            || ["*", self.id.as_str()].iter().any(|key| policy.allowed_user_ids.get(*key)
+                .is_some_and(|ids| ids.iter().any(|id| id == user))))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,18 +255,60 @@ impl Default for TranslatorConfig {
     }
 }
 
+/// Normalize a user-supplied OpenAI-compatible base URL: trim whitespace and
+/// add a default scheme (`http://` for loopback hosts, `https://` otherwise)
+/// when the user omitted `http://` or `https://`.
+pub fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_local = lower.starts_with("localhost")
+        || lower.starts_with("127.")
+        || lower.starts_with("[::1]")
+        || lower.starts_with("::1");
+    if is_local {
+        format!("http://{trimmed}")
+    } else {
+        format!("https://{trimmed}")
+    }
+}
+
+/// True when `raw` points to a local loopback interface (`localhost`,
+/// `127.0.0.1`, `::1`, or any loopback IP). Used to bypass system proxies
+/// and allow keyless local gateways.
+pub fn is_loopback_url(raw: &str) -> bool {
+    let normalized = normalize_base_url(raw);
+    let Ok(parsed) = url::Url::parse(&normalized) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 impl TranslatorConfig {
     /// True only when an API call is actually possible. Anything else
     /// means "use the rule router", never an error for the user.
+    /// Loopback URLs (local OpenAI-compatible gateways) may omit the API key.
     pub fn is_ready(&self) -> bool {
         self.enabled
             && !self.base_url.trim().is_empty()
             && !self.model.trim().is_empty()
-            && !self.api_key.trim().is_empty()
+            && (!self.api_key.trim().is_empty() || is_loopback_url(&self.base_url))
     }
 
     pub fn clamped_timeout_ms(&self) -> u64 {
-        self.timeout_ms.clamp(500, 30_000)
+        self.timeout_ms.clamp(500, 120_000)
     }
 
     pub fn clamped_min_confidence(&self) -> f64 {
@@ -404,7 +458,7 @@ fn default_memory_index_max_chars() -> usize {
     4000
 }
 fn default_translator_timeout_ms() -> u64 {
-    6_000
+    15_000
 }
 fn default_translator_min_confidence() -> f64 {
     0.72
@@ -427,7 +481,7 @@ mod tests {
         assert!(!cfg.translator.enabled);
         assert!(!cfg.translator.is_ready());
         assert!(cfg.translator.polish_output); // humanized forwarding by default
-        assert_eq!(cfg.translator.timeout_ms, 6_000);
+        assert_eq!(cfg.translator.timeout_ms, 15_000);
     }
 
     #[test]

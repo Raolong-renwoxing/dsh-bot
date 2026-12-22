@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-use crate::wecom::format::clip_text;
-use crate::wecom::types::{SimpleTemplateCardSpec, TemplateCardAction, TemplateCardField};
+use super::service::cards;
+use crate::wecom::types::{SimpleTemplateCardSpec, TemplateCardAction};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +32,7 @@ pub struct QuestionPromptItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuestionOutcome {
-    Answered(HashMap<String, String>),
+    Answered(HashMap<String, Vec<String>>),
     Cancelled,
     Timeout,
 }
@@ -41,8 +41,94 @@ struct PendingQuestion {
     id: String,
     chat_key: String,
     items: Vec<QuestionPromptItem>,
+    index: usize,
+    revision: u64,
+    selected: Vec<usize>,
+    answers: HashMap<String, Vec<String>>,
+    channel_id: String,
+    chat_id: String,
     created_at_ms: i64,
     tx: Option<oneshot::Sender<QuestionOutcome>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionView {
+    pub id: String,
+    pub chat_key: String,
+    pub question: String,
+    pub options: Vec<(String, String)>,
+    pub multi_select: bool,
+    pub selected: Vec<usize>,
+}
+
+impl PendingQuestion {
+    fn view(&self) -> QuestionView {
+        let item = &self.items[self.index];
+        let question = if self.items.len() == 1 {
+            item.question.clone()
+        } else {
+            format!(
+                "{} / {} · {}",
+                self.index + 1,
+                self.items.len(),
+                item.question
+            )
+        };
+        QuestionView {
+            id: format!("{}-{}", self.id, self.revision),
+            chat_key: self.chat_key.clone(),
+            question,
+            options: item
+                .options
+                .iter()
+                .map(|o| (o.label.clone(), o.description.clone().unwrap_or_default()))
+                .collect(),
+            multi_select: item.multi_select,
+            selected: self.selected.clone(),
+        }
+    }
+}
+
+impl QuestionView {
+    pub fn card(&self, page: usize) -> Option<SimpleTemplateCardSpec> {
+        let mut options = self.options.clone();
+        for i in &self.selected {
+            options[*i].0.insert_str(0, "✓ ");
+        }
+        let hint = if self.multi_select {
+            format!("多选 · 已选 {} 项", self.selected.len())
+        } else {
+            "单选".into()
+        };
+        // Reserve a slot for submitting the multi-select set.
+        let mut card = cards::menu(
+            &self.id,
+            &self.question,
+            &hint,
+            &options,
+            self.multi_select,
+            page,
+        )?;
+        card.source_desc = Some("主助理 · DSH 需要确认".into());
+        if self.question.chars().count() > 26 {
+            card.title = "需要你的选择".into();
+            card.body = Some(self.question.clone());
+        }
+        for a in card.actions.iter_mut().chain(&mut card.selection) {
+            a.key = a.key.replacen("route:", "question:", 1);
+            if a.key.ends_with(":back") {
+                *a = TemplateCardAction {
+                    key: format!("question:{}:done", self.id),
+                    text: "提交多选".into(),
+                    style: "primary".into(),
+                };
+            } else if self.multi_select && a.key.ends_with(":submit") {
+                a.text = "勾选或取消".into();
+            }
+        }
+        Some(card)
+    }
 }
 
 pub fn parse_question_reply(text: &str, item: &QuestionPromptItem) -> String {
@@ -137,7 +223,13 @@ impl QuestionBroker {
                 PendingQuestion {
                     id: id.clone(),
                     chat_key,
-                    items: items.clone(),
+                    items,
+                    index: 0,
+                    revision: 0,
+                    selected: vec![],
+                    answers: HashMap::new(),
+                    channel_id,
+                    chat_id,
                     created_at_ms: Utc::now().timestamp_millis(),
                     tx: Some(tx),
                 },
@@ -147,75 +239,7 @@ impl QuestionBroker {
             }
         }
 
-        let first = &items[0];
-        if items.len() == 1
-            && !first.multi_select
-            && !first.options.is_empty()
-            && first.options.len() <= 6
-        {
-            let card = SimpleTemplateCardSpec {
-                title: "需要你选择一个选项".into(),
-                subtitle: Some(clip_text(&first.question, 30)),
-                body: if first.question.chars().count() > 30 {
-                    Some(first.question.clone())
-                } else {
-                    None
-                },
-                task_id: id.clone(),
-                actions: first
-                    .options
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, opt)| TemplateCardAction {
-                        key: format!("question:{id}:{idx}"),
-                        text: clip_text(&opt.label, 10),
-                        style: if idx == 0 { "primary".into() } else { "default".into() },
-                    })
-                    .collect(),
-                source_desc: Some("等待你的回答".into()),
-                source_desc_color: Some(3),
-                danger: false,
-                fields: first
-                    .options
-                    .iter()
-                    .enumerate()
-                    .take(6)
-                    .map(|(idx, opt)| TemplateCardField {
-                        key: (idx + 1).to_string(),
-                        value: match &opt.description {
-                            Some(d) if !d.is_empty() => format!("{} — {d}", opt.label),
-                            _ => opt.label.clone(),
-                        },
-                    })
-                    .collect(),
-                links: Vec::new(),
-                footer: Some("也可以直接回数字编号或文字".into()),
-            };
-            (self.send_card)(channel_id, chat_id, card);
-        } else {
-            let mut blocks = Vec::new();
-            for (i, item) in items.iter().enumerate() {
-                let head = if items.len() > 1 {
-                    format!("**{}. {}**", i + 1, item.question)
-                } else {
-                    format!("**{}**", item.question)
-                };
-                let mut lines = vec![head];
-                for (j, opt) in item.options.iter().enumerate() {
-                    let desc = opt
-                        .description
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(|d| format!(" — {d}"))
-                        .unwrap_or_default();
-                    lines.push(format!("  {}. {}{desc}", j + 1, opt.label));
-                }
-                blocks.push(lines.join("\n"));
-            }
-            blocks.push("> 💡 直接回复选项编号或文字即可继续；回「取消」可放弃本次提问。".into());
-            (self.send_markdown)(channel_id, chat_id, blocks.join("\n\n"));
-        }
-
+        self.show(&id, 0);
         match tokio::time::timeout(Duration::from_secs(timeout_s), rx).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => QuestionOutcome::Cancelled,
@@ -226,69 +250,165 @@ impl QuestionBroker {
         }
     }
 
-    pub fn try_handle_card_key(&self, event_key: &str) -> (bool, Option<String>) {
-        let trimmed = event_key.trim();
-        let Some(rest) = trimmed.strip_prefix("question:") else {
-            return (false, None);
+    pub fn list(&self) -> Vec<QuestionView> {
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .map(PendingQuestion::view)
+            .collect()
+    }
+
+    fn show(&self, id: &str, page: usize) {
+        let data = self
+            .pending
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|q| (q.view(), q.channel_id.clone(), q.chat_id.clone()));
+        if let Some((view, channel, chat)) = data {
+            if let Some(card) = view.card(page) {
+                (self.send_card)(channel, chat, card);
+            } else {
+                (self.send_markdown)(
+                    channel,
+                    chat,
+                    format!("{}\n请直接回复你的答案，或回复「取消」。", view.question),
+                );
+            }
+        }
+    }
+
+    pub fn answer(
+        &self,
+        key: &str,
+        view_id: &str,
+        value: &str,
+        typed: bool,
+    ) -> Result<String, String> {
+        let mut pending = self.pending.lock().unwrap();
+        let q = pending
+            .values_mut()
+            .find(|q| q.chat_key == key && q.view().id == view_id)
+            .ok_or("提问已处理或过期")?;
+        let id = q.id.clone();
+        let item = &q.items[q.index];
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("请先输入答案".into());
+        }
+        let (outcome, summary) = if matches!(value, "取消" | "cancel") {
+            (QuestionOutcome::Cancelled, "已取消本次提问".to_owned())
+        } else {
+            let picked = if !typed && value == "done" && item.multi_select {
+                if q.selected.is_empty() {
+                    return Err("请先选择至少一项".into());
+                }
+                q.selected.clone()
+            } else if !typed
+                || (!item.options.is_empty()
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || " ,，、\t".contains(c)))
+            {
+                let mut indices = vec![];
+                for token in value
+                    .split([' ', ',', '，', '、', '\t'])
+                    .filter(|t| !t.is_empty())
+                {
+                    let i = token
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|i| *i < item.options.len())
+                        .ok_or("选项超出范围，请重新选择")?;
+                    if !indices.contains(&i) {
+                        indices.push(i);
+                    }
+                }
+                if indices.is_empty() || (!item.multi_select && indices.len() != 1) {
+                    return Err("请选择有效选项".into());
+                }
+                if !typed && item.multi_select {
+                    let i = indices[0];
+                    if q.selected.contains(&i) {
+                        q.selected.retain(|n| *n != i);
+                    } else {
+                        q.selected.push(i);
+                    }
+                    q.revision += 1;
+                    drop(pending);
+                    self.show(&id, i / 10);
+                    return Ok("已更新选择".into());
+                }
+                indices
+            } else {
+                vec![]
+            };
+            let answers = if picked.is_empty() {
+                vec![value.to_string()]
+            } else {
+                picked
+                    .iter()
+                    .map(|i| item.options[*i].label.clone())
+                    .collect::<Vec<_>>()
+            };
+            let summary = format!("已回答 · {}", answers.join("、"));
+            q.answers.insert(item.id.clone(), answers);
+            if q.index + 1 < q.items.len() {
+                q.index += 1;
+                q.selected.clear();
+                q.revision += 1;
+                drop(pending);
+                self.show(&id, 0);
+                return Ok(summary);
+            }
+            (
+                QuestionOutcome::Answered(std::mem::take(&mut q.answers)),
+                summary,
+            )
         };
-        let mut parts = rest.splitn(2, ':');
-        let (Some(id), Some(idx_raw)) = (parts.next(), parts.next()) else {
-            return (false, None);
-        };
-        let Ok(idx) = idx_raw.parse::<usize>() else {
-            return (false, None);
-        };
-        let entry = {
-            let map = self.pending.lock().unwrap();
-            map.get(id).map(|q| q.items.first().cloned())
-        };
-        let Some(Some(item)) = entry else {
-            return (true, Some("⌛ 该提问已过期或已回答。".into()));
-        };
-        let label = item
-            .options
-            .get(idx)
-            .map(|o| o.label.clone())
-            .unwrap_or_else(|| idx_raw.to_string());
-        let mut answers = HashMap::new();
-        answers.insert(item.id, label.clone());
-        self.settle(id, QuestionOutcome::Answered(answers));
-        (true, Some(format!("✅ 已选择：**{label}**")))
+        let mut q = pending.remove(&id).unwrap();
+        drop(pending);
+        self.by_call_id.lock().unwrap().retain(|_, v| *v != id);
+        if let Some(tx) = q.tx.take() {
+            let _ = tx.send(outcome);
+        }
+        Ok(summary)
     }
 
     pub fn try_handle_text(&self, chat_key: &str, text: &str) -> (bool, Option<String>) {
-        let found = {
-            let map = self.pending.lock().unwrap();
-            map.values()
-                .filter(|q| q.chat_key == chat_key)
-                .max_by_key(|q| q.created_at_ms)
-                .map(|q| (q.id.clone(), q.items.clone()))
-        };
-        let Some((id, items)) = found else {
+        let found = self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|q| q.chat_key == chat_key)
+            .max_by_key(|q| q.created_at_ms)
+            .map(|q| (q.id.clone(), q.view()));
+        let Some((id, view)) = found else {
             return (false, None);
         };
-        let t = text.trim();
-        if t == "取消" || t.eq_ignore_ascii_case("cancel") {
-            self.settle(&id, QuestionOutcome::Cancelled);
-            return (true, Some("🚫 已取消本次提问。".into()));
-        }
-        let mut answers = HashMap::new();
-        if items.len() == 1 {
-            answers.insert(items[0].id.clone(), parse_question_reply(t, &items[0]));
-        } else {
-            let parts: Vec<&str> = t
-                .split(|c| c == '\n' || c == ';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            for (i, item) in items.iter().enumerate() {
-                let raw = parts.get(i).copied().unwrap_or(t);
-                answers.insert(item.id.clone(), parse_question_reply(raw, item));
+        if let Some(page) = text
+            .trim()
+            .strip_prefix('第')
+            .and_then(|s| s.strip_suffix('页'))
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+        {
+            if view.card(page).is_some() {
+                self.show(&id, page);
+                return (true, None);
             }
+            return (true, Some("没有这一页".into()));
         }
-        let summary = answers.values().cloned().collect::<Vec<_>>().join(" / ");
-        self.settle(&id, QuestionOutcome::Answered(answers));
-        (true, Some(format!("✅ 已收到回答：**{summary}**")))
+        (
+            true,
+            Some(
+                self.answer(chat_key, &view.id, text, true)
+                    .unwrap_or_else(|err| err),
+            ),
+        )
     }
 
     pub fn cancel_by_call_id(&self, call_id: &str) -> bool {
@@ -316,6 +436,61 @@ impl QuestionBroker {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn multi_page_answers_survive_followup_and_stale_clicks() {
+        let broker = Arc::new(QuestionBroker::new(|| 15, |_, _, _| {}, |_, _, _| {}));
+        let questions = vec![
+            QuestionPromptItem {
+                id: "languages".into(),
+                question: "选语言".into(),
+                header: None,
+                multi_select: true,
+                options: (0..23)
+                    .map(|i| QuestionOption {
+                        label: format!("语言,{i}"),
+                        description: None,
+                    })
+                    .collect(),
+            },
+            QuestionPromptItem {
+                id: "name".into(),
+                question: "项目名".into(),
+                header: None,
+                multi_select: false,
+                options: vec![],
+            },
+        ];
+        let copy = broker.clone();
+        let handle = tokio::spawn(async move {
+            copy.ask("k".into(), "c".into(), "u".into(), questions, None)
+                .await
+        });
+        tokio::task::yield_now().await;
+        let view = broker.list().pop().unwrap();
+        let card = view.card(1).unwrap();
+        assert_eq!(card.selection.len(), 10);
+        assert!(card.selection[0].key.ends_with(":pick:10"));
+        assert!(card.actions.iter().any(|a| a.key.ends_with(":done")));
+        assert!(broker.answer("other", &view.id, "11", false).is_err());
+        assert!(broker.answer("k", &view.id, "24", false).is_err());
+        broker.answer("k", &view.id, "11", false).unwrap();
+        assert!(broker.answer("k", &view.id, "11", false).is_err());
+        broker
+            .answer("k", &broker.list()[0].id, "3", false)
+            .unwrap();
+        let updated = broker.list().pop().unwrap();
+        assert_eq!(updated.selected, vec![10, 2]);
+        broker.answer("k", &updated.id, "done", false).unwrap();
+        assert!(broker.list()[0].options.is_empty());
+        broker.try_handle_text("k", "a,b");
+        let QuestionOutcome::Answered(map) = handle.await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(map["languages"], ["语言,10", "语言,2"]);
+        assert_eq!(map["name"], ["a,b"]);
+        assert_eq!(broker.pending_count(), 0);
+    }
+
     #[test]
     fn parses_single_and_multi_select_replies() {
         let item = QuestionPromptItem {
@@ -323,9 +498,18 @@ mod tests {
             question: "选择语言".into(),
             header: None,
             options: vec![
-                QuestionOption { label: "Rust".into(), description: None },
-                QuestionOption { label: "TS".into(), description: None },
-                QuestionOption { label: "Go".into(), description: None },
+                QuestionOption {
+                    label: "Rust".into(),
+                    description: None,
+                },
+                QuestionOption {
+                    label: "TS".into(),
+                    description: None,
+                },
+                QuestionOption {
+                    label: "Go".into(),
+                    description: None,
+                },
             ],
             multi_select: true,
         };

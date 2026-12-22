@@ -41,6 +41,10 @@ pub trait WeComCallbacks: Send + Sync {
     fn on_status_change(&self, status: ChannelStatusSnapshot);
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("WeCom {0} acknowledgement missing")]
+pub(crate) struct MissingAck(String);
+
 struct PendingAck {
     tx: oneshot::Sender<Value>,
 }
@@ -79,6 +83,27 @@ pub struct WeComChannel {
 }
 
 impl WeComChannel {
+    #[cfg(test)]
+    pub(crate) async fn capture_outbound(&self) -> mpsc::UnboundedReceiver<Value> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        *self.socket.write().await = Some(SocketHandle { tx, stop_tx });
+        self.connected.store(true, Ordering::SeqCst);
+        let acks = self.pending_acks.clone();
+        let (frames, captured) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(raw) = rx.recv().await {
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                let id = frame["headers"]["req_id"].as_str().unwrap().to_owned();
+                frames.send(frame).unwrap();
+                if let Some(ack) = acks.lock().unwrap().remove(&id) {
+                    let _ = ack.tx.send(json!({"errcode": 0}));
+                }
+            }
+        });
+        captured
+    }
+
     pub fn new(
         config: WeComChannelConfig,
         attachments_dir: PathBuf,
@@ -170,6 +195,8 @@ impl WeComChannel {
             reconnect_attempts: sup.attempts,
             auto_reconnect_paused: sup.paused,
             last_known_chat_id: rt.last_known_chat_id.clone(),
+            direct_chat_ids: Vec::new(),
+            desktop_chat_id: None,
         }
     }
 
@@ -224,18 +251,8 @@ impl WeComChannel {
         self.supervisor.force_reconnect().await;
     }
 
-    pub async fn send_test_message(&self, target_chat_id: Option<&str>) -> (bool, Option<String>, String) {
-        let chat_id = target_chat_id
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .or_else(|| self.runtime.lock().unwrap().last_known_chat_id.clone());
-        let Some(chat_id) = chat_id else {
-            return (
-                false,
-                None,
-                "尚无最近会话记录，请先在企业微信里给该机器人发一句话".into(),
-            );
-        };
+    pub async fn send_test_message(&self, chat_id: &str) -> (bool, Option<String>, String) {
+        let chat_id = chat_id.to_owned();
         if !self.connected.load(Ordering::SeqCst) {
             return (false, Some(chat_id), "当前长连接未在线，请先重连".into());
         }
@@ -254,6 +271,9 @@ impl WeComChannel {
     }
 
     pub async fn stream_delta(&self, frame: &ReplyFrameRef, stream_id: &str, content: &str) -> bool {
+        if frame.headers.req_id.is_empty() {
+            return false;
+        }
         if !self.connected.load(Ordering::SeqCst) {
             return false;
         }
@@ -290,12 +310,18 @@ impl WeComChannel {
         stream_id: &str,
         chat_id: &str,
         full_text: &str,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let text = if full_text.trim().is_empty() {
             EMPTY_REPLY_TEXT
         } else {
             full_text
         };
+        if frame.headers.req_id.is_empty() {
+            if chat_id.starts_with("desktop:") {
+                return Ok(Vec::new());
+            }
+            return self.send_tracked_markdown(chat_id, text).await;
+        }
         let chunks = split_text(&polish_markdown(text), WECOM_MAX_MESSAGE_CHARS);
         let first = chunks.first().map(String::as_str).unwrap_or("（完成）");
         let body = json!({
@@ -306,12 +332,14 @@ impl WeComChannel {
                 "content": first,
             }
         });
-        self.send_cmd_wait("aibot_respond_msg", &frame.headers.req_id, body, true)
+        let ack = self.send_cmd_wait("aibot_respond_msg", &frame.headers.req_id, body, true)
             .await?;
+        let mut ids = Vec::new();
+        collect_message_id(&ack, &mut ids);
         for chunk in chunks.iter().skip(1) {
-            let _ = self.proactive_send_markdown(chat_id, chunk).await;
+            ids.extend(self.send_tracked_markdown(chat_id, chunk).await.unwrap_or_default());
         }
-        Ok(())
+        Ok(ids)
     }
 
     pub async fn reply_markdown(&self, frame: &ReplyFrameRef, chat_id: &str, text: &str) -> Result<()> {
@@ -356,7 +384,18 @@ impl WeComChannel {
         Ok(())
     }
 
+    fn check_recipient(&self, chat_id: &str) -> Result<()> {
+        anyhow::ensure!(self.runtime.lock().unwrap().config.enabled && !chat_id.is_empty(), "机器人已停用或会话不可用");
+        Ok(())
+    }
+
     pub async fn proactive_send_markdown(&self, chat_id: &str, text: &str) -> Result<()> {
+        self.send_tracked_markdown(chat_id, text).await.map(|_| ())
+    }
+
+    pub(crate) async fn send_tracked_markdown(&self, chat_id: &str, text: &str) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        self.check_recipient(chat_id)?;
         if !self.connected.load(Ordering::SeqCst) {
             bail!("WeCom channel {} is not connected", self.id);
         }
@@ -369,9 +408,10 @@ impl WeComChannel {
                 "msgtype": "markdown",
                 "markdown": { "content": chunk }
             });
-            self.send_cmd_wait("aibot_send_msg", &req_id, body, true).await?;
+            let ack = self.send_cmd_wait("aibot_send_msg", &req_id, body, true).await?;
+            collect_message_id(&ack, &mut ids);
         }
-        Ok(())
+        Ok(ids)
     }
 
     pub async fn send_template_card(
@@ -380,9 +420,23 @@ impl WeComChannel {
         card: &SimpleTemplateCardSpec,
         frame: Option<&ReplyFrameRef>,
     ) -> Result<()> {
+        self.send_card_with_fallback(chat_id, card, frame, None).await
+    }
+
+    pub(crate) async fn send_card_with_fallback(
+        &self,
+        chat_id: &str,
+        card: &SimpleTemplateCardSpec,
+        frame: Option<&ReplyFrameRef>,
+        fallback_text: Option<&str>,
+    ) -> Result<()> {
+        if chat_id.starts_with("desktop:") {
+            return Ok(());
+        }
         if !self.connected.load(Ordering::SeqCst) {
             return Ok(());
         }
+        self.check_recipient(chat_id)?;
         let template_card = to_wecom_template_card(card);
         let res = if let Some(f) = frame.filter(|f| !f.headers.req_id.is_empty()) {
             let body = json!({
@@ -402,12 +456,16 @@ impl WeComChannel {
         };
 
         if let Err(err) = res {
+            // An absent ACK does not mean the card was rejected. Retrying as text
+            // would give the user a second copy of an already displayed choice.
+            if err.is::<MissingAck>() { return Err(err); }
             tracing::warn!("[wecom:{}] template card rejected, falling back to markdown: {err}", self.id);
-            let fallback = build_card_fallback_markdown(card);
+            // A paged card needs the full numbered list, not its navigation buttons.
+            let fallback = fallback_text.map(str::to_owned).unwrap_or_else(|| build_card_fallback_markdown(card));
             if let Some(f) = frame {
-                let _ = self.reply_markdown(f, chat_id, &fallback).await;
+                self.reply_markdown(f, chat_id, &fallback).await?;
             } else {
-                let _ = self.proactive_send_markdown(chat_id, &fallback).await;
+                self.proactive_send_markdown(chat_id, &fallback).await?;
             }
         }
         Ok(())
@@ -435,7 +493,7 @@ impl WeComChannel {
         if let Some(uid) = user_id.filter(|u| !u.trim().is_empty()) {
             body["userids"] = json!([uid]);
         }
-        self.send_cmd_wait("aibot_respond_msg", &frame.headers.req_id, body, true)
+        self.send_cmd_wait("aibot_respond_update_msg", &frame.headers.req_id, body, true)
             .await?;
         Ok(())
     }
@@ -449,6 +507,7 @@ impl WeComChannel {
         if !self.connected.load(Ordering::SeqCst) {
             bail!("WeCom channel {} is not connected", self.id);
         }
+        self.check_recipient(chat_id)?;
         let buf = tokio::fs::read(file_path).await?;
         let filename = file_path
             .file_name()
@@ -675,7 +734,7 @@ impl WeComChannel {
                                         continue;
                                     }
                                     // Ack response for an outbound command
-                                    if cmd.is_empty() && !req_id.is_empty() {
+                                    if !req_id.is_empty() && (cmd.is_empty() || frame.get("errcode").is_some() && !cmd.ends_with("_callback")) {
                                         me.mark_traffic();
                                         if let Some(ack) = me.pending_acks.lock().unwrap().remove(req_id) {
                                             let _ = ack.tx.send(frame.clone());
@@ -769,8 +828,7 @@ impl WeComChannel {
                 }
                 Ok(reply)
             }
-            Ok(Err(_)) => bail!("WeCom {cmd} ack channel dropped"),
-            Err(_) => bail!("WeCom {cmd} ack timeout"),
+            Ok(Err(_)) | Err(_) => Err(MissingAck(cmd.into()).into()),
         }
     }
 
@@ -888,13 +946,16 @@ impl WeComChannel {
                 self.runtime.lock().unwrap().last_known_chat_id = Some(chat_id.clone());
             }
 
+            let cfg = self.current_config();
+            if !cfg.enabled || user_id.is_empty() || chat_id.is_empty() {
+                return;
+            }
             let (text, attachments) = self.extract_content_and_media(body).await;
-            let quote_text = body["quote"]["text"]["content"]
-                .as_str()
-                .or_else(|| body["quote"]["voice"]["content"].as_str())
+            let quote_text = ["text", "markdown", "stream", "voice"]
+                .iter().find_map(|kind| body["quote"][*kind]["content"].as_str())
+                .or_else(|| body["quote"]["content"].as_str())
                 .map(str::to_string);
             let quote_msg_id = extract_quote_msg_id(body);
-            let cfg = self.current_config();
 
             self.callbacks
                 .on_message(WeComInboundMessage {
@@ -1160,6 +1221,13 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
     None
 }
 
+fn collect_message_id(ack: &Value, ids: &mut Vec<String>) {
+    if let Some(id) = ["/body/msgid", "/body/msg_id", "/msgid", "/msg_id"]
+        .iter().find_map(|p| ack.pointer(p)?.as_str()).filter(|id| !id.is_empty()) {
+        ids.push(id.to_string());
+    }
+}
+
 /// WeCom quote payloads vary: try every known id location. In
 /// practice the aibot callback usually carries only quote text, so
 /// callers must fall back to text matching when this returns None.
@@ -1169,6 +1237,7 @@ pub fn extract_quote_msg_id(body: &Value) -> Option<String> {
         &["quote", "msg_id"][..],
         &["quote", "id"][..],
         &["quote", "text", "msgid"][..],
+        &["quote", "markdown", "msgid"][..],
         &["quote_msgid"][..],
         &["quote_msg_id"][..],
     ] {
@@ -1231,6 +1300,33 @@ pub fn extract_card_event_fields(body: &Value) -> (String, Option<String>) {
             event_key = found;
         }
     }
+    // Only the explicit submit button consumes a dropdown value. Never
+    // interpret a selected option as approval, cancellation or navigation.
+    if let Some(prefix) = event_key.strip_suffix(":submit") {
+        let id = prefix.split(':').nth(1).unwrap_or_default();
+        let selected = ["/event/template_card_event", "/event", "/template_card_event", ""]
+            .iter().filter_map(|p| body.pointer(p))
+            .filter_map(|v| v.get("selected_items").or_else(|| v.get("selectedItems")))
+            .find_map(|items| {
+                let items = items.get("selected_item").or_else(|| items.get("selectedItem")).unwrap_or(items);
+                let item = items.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(items))
+                    .iter().find(|v| v["question_key"].as_str().or(v["questionKey"].as_str()) == Some(id))?;
+                let ids = item.get("option_ids").or_else(|| item.get("optionIds"))
+                    .or_else(|| item.get("option_id")).or_else(|| item.get("optionId"))?;
+                let ids = ids.get("option_id").or_else(|| ids.get("optionId")).unwrap_or(ids);
+                match ids.as_array().map(Vec::as_slice) {
+                    Some([only]) => only.as_str(),
+                    None => ids.as_str(),
+                    _ => None,
+                }
+            });
+        if let Some(key) = selected {
+            if key.strip_prefix(prefix).and_then(|s| s.strip_prefix(":pick:"))
+                .is_some_and(|i| i.parse::<usize>().is_ok()) {
+                event_key = key.into();
+            }
+        }
+    }
     (event_key, task_id)
 }
 
@@ -1270,6 +1366,25 @@ mod quote_tests {
             None
         );
         assert_eq!(extract_quote_msg_id(&json!({})), None);
+    }
+
+    #[test]
+    fn scoped_dropdown_submit_ignores_selection_on_paging_and_forged_targets() {
+        let event=|verb:&str, value:&str| json!({"event":{"template_card_event":{
+            "event_key":format!("route:g1:{verb}"),"task_id":"g1",
+            "selected_items":[{"question_key":"g1","option_ids":[value]}]
+        }}});
+        let nested = json!({"event":{"template_card_event":{
+            "event_key":"question:q-1:submit", "task_id":"q-1",
+            "selected_items":{"selected_item":[{"question_key":"q-1",
+                "option_ids":{"option_id":["question:q-1:pick:8"]}}]}
+        }}});
+        assert_eq!(extract_card_event_fields(&nested).0,"question:q-1:pick:8");
+        assert_eq!(extract_card_event_fields(&event("submit","route:g1:pick:10")).0,"route:g1:pick:10");
+        assert_eq!(extract_card_event_fields(&event("page:1","route:g1:pick:10")).0,"route:g1:page:1");
+        for invalid in ["route:g1:approve","route:g2:pick:2","question:g1:pick:2"] {
+            assert_eq!(extract_card_event_fields(&event("submit",invalid)).0,"route:g1:submit");
+        }
     }
 
     #[test]

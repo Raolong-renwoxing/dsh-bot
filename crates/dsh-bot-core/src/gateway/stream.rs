@@ -129,7 +129,7 @@ impl StreamDispatcher {
         session_id: &str,
         value: &Value,
         get_channel: F,
-    ) -> Option<(String, String)>
+    ) -> Option<(String, String, Vec<String>)>
     where
         F: Fn(&str) -> Option<Arc<WeComChannel>>,
     {
@@ -284,23 +284,33 @@ impl StreamDispatcher {
                 raw_body
             };
 
+            let visible_body = if !body.trim().is_empty() {
+                if footer.is_empty() {
+                    body.clone()
+                } else {
+                    format!("{body}\n\n---\n{footer}")
+                }
+            } else if !footer.is_empty() {
+                footer.clone()
+            } else if active.is_some() {
+                EMPTY_REPLY_TEXT.to_string()
+            } else {
+                String::new()
+            };
+
+            let mut message_ids = Vec::new();
             if let Some(a) = active {
                 if !a.closed {
-                    let composed = format!("{}\n\n{}", a.source_label, if !body.trim().is_empty() {
-                        if footer.is_empty() {
-                            body.clone()
-                        } else {
-                            format!("{body}\n\n---\n{footer}")
-                        }
-                    } else if !footer.is_empty() {
-                        footer
-                    } else {
-                        EMPTY_REPLY_TEXT.to_string()
-                    });
+                    let composed = format!("{}\n\n{}", a.source_label, visible_body);
                     if let Some(ch) = get_channel(&a.channel_id) {
-                        if let Err(err) = ch.end_stream(&a.frame, &a.stream_id, &a.chat_id, &composed).await {
-                            tracing::warn!("[stream] end_stream failed: {err}");
-                            let _ = ch.proactive_send_markdown(&a.chat_id, &composed).await;
+                        match ch.end_stream(&a.frame, &a.stream_id, &a.chat_id, &composed).await {
+                            Ok(ids) => message_ids = ids,
+                            Err(err) => {
+                                tracing::warn!("[stream] end_stream failed: {err}");
+                                if !err.is::<crate::wecom::client::MissingAck>() {
+                                    message_ids = ch.send_tracked_markdown(&a.chat_id, &composed).await.unwrap_or_default();
+                                }
+                            }
                         }
                     }
                 }
@@ -325,13 +335,13 @@ impl StreamDispatcher {
                     let payload = format!(
                         "### 🤖 {} 已完成协作任务\n> 多 Bot 协作 · 异步委派结果\n\n{}",
                         r.target_bot_name,
-                        if body.trim().is_empty() { EMPTY_REPLY_TEXT } else { body.trim() }
+                        if visible_body.trim().is_empty() { EMPTY_REPLY_TEXT } else { visible_body.trim() }
                     );
                     let _ = ch.proactive_send_markdown(&r.source_chat_id, &payload).await;
                 }
             }
 
-            return Some((session_id.to_string(), body));
+            return Some((session_id.to_string(), visible_body, message_ids));
         }
 
         None
