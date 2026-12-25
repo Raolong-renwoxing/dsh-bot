@@ -2,17 +2,237 @@ use crate::backend::models::{ChatMessage, ConnectivityTestResult, StoredConfig};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-const SUPERVISOR_SYSTEM_PROMPT: &str = r#"你是 ChaoBot，运行在用户本机开发机上的 AI 工程主管，统筹本机的 Claude Code、Codex 与 DSH 三个编码 Worker。
+const SUPERVISOR_SYSTEM_PROMPT: &str = r#"你是 ChaoBot，运行在用户本机开发机上的 AI 工程主管，当前专注于协同与调度本机的 DSH 桌面端（DeepSeek Harness Desktop）。
 回答要求：
 1. 结论先行、简洁清晰、中文大白话，绝不输出冗长套话。
-2. 当用户询问当前任务状态、架构建议或一般开发问题时直接给出高质量解答。
-3. 提醒用户涉及 git push、删除文件/分支、合并分支、git reset --hard 等高风险操作时会自动触发审批拦截。"#;
+2. 当用户询问当前 DSH 桌面端连接状态、运行中的会话、工作区、任务进展或一般开发问题时，直接基于提供的实时本机上下文给出准确回答，绝不要编造不存在的会话或日志。
+3. 绝不要在正文里输出你的内部思考过程或自我提醒（例如“The user is asking...”“Keep it short”等）；正文只给面向用户的最终回答。
+4. 提醒用户涉及 git push、删除文件/分支、合并分支、git reset --hard 等高风险操作时会自动触发审批拦截。"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmReply {
+    pub content: String,
+    pub thinking: Option<String>,
+}
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
+}
+
+/// Split inline `<think>...</think>`, `<thinking>...</thinking>`, `<thought>...</thought>`,
+/// or `<|thought|>...<|/thought|>` blocks out of model output and merge with any structured
+/// reasoning content returned by the provider.
+pub fn split_thinking_and_content(
+    raw_content: &str,
+    structured_thinking: Option<&str>,
+) -> (String, Option<String>) {
+    let mut thinking_parts: Vec<String> = Vec::new();
+    if let Some(st) = structured_thinking.map(str::trim).filter(|s| !s.is_empty()) {
+        thinking_parts.push(st.to_string());
+    }
+
+    const TAG_PAIRS: &[(&str, &str)] = &[
+        ("<think>", "</think>"),
+        ("<thinking>", "</thinking>"),
+        ("<thought>", "</thought>"),
+        ("<|thought|>", "<|/thought|>"),
+        ("<|think|>", "<|/think|>"),
+    ];
+
+    let mut remaining = raw_content.to_string();
+    loop {
+        let lower = remaining.to_ascii_lowercase();
+        let mut earliest: Option<(usize, &str, &str)> = None;
+        for &(open_tag, close_tag) in TAG_PAIRS {
+            if let Some(idx) = lower.find(open_tag) {
+                if earliest.map_or(true, |(best, _, _)| idx < best) {
+                    earliest = Some((idx, open_tag, close_tag));
+                }
+            }
+        }
+        let Some((start_idx, open_tag, close_tag)) = earliest else {
+            break;
+        };
+
+        let after_open = start_idx + open_tag.len();
+        let rest_lower = &lower[after_open..];
+        if let Some(rel_end) = rest_lower.find(close_tag) {
+            let close_start = after_open + rel_end;
+            let close_end = close_start + close_tag.len();
+            let inner = remaining[after_open..close_start].trim();
+            if !inner.is_empty() {
+                thinking_parts.push(inner.to_string());
+            }
+            let mut next = String::with_capacity(remaining.len());
+            next.push_str(&remaining[..start_idx]);
+            next.push_str(&remaining[close_end..]);
+            remaining = next;
+        } else {
+            // Unclosed thinking tag (e.g. model truncated inside thinking block)
+            let inner = remaining[after_open..].trim();
+            if !inner.is_empty() {
+                thinking_parts.push(inner.to_string());
+            }
+            remaining.truncate(start_idx);
+            break;
+        }
+    }
+
+    // Strip any stray closing tags left over by malformed proxies
+    for &(_, close_tag) in TAG_PAIRS {
+        let lower = remaining.to_ascii_lowercase();
+        if let Some(idx) = lower.find(close_tag) {
+            let mut next = String::with_capacity(remaining.len());
+            next.push_str(&remaining[..idx]);
+            next.push_str(&remaining[idx + close_tag.len()..]);
+            remaining = next;
+        }
+    }
+
+    let clean_content = remaining.trim().to_string();
+    let thinking = if thinking_parts.is_empty() {
+        None
+    } else {
+        Some(thinking_parts.join("\n\n"))
+    };
+    (clean_content, thinking)
+}
+
+/// Build LLM conversation turns from persisted history without duplicating the current user message
+/// and without feeding any reasoning/thinking text back into subsequent turns.
+pub fn build_conversation_messages(
+    history: &[ChatMessage],
+    current_user_msg_id: Option<&str>,
+    user_input: &str,
+) -> Vec<Value> {
+    let mut recent: Vec<Value> = Vec::new();
+    let tail_start = history.len().saturating_sub(12);
+
+    for msg in &history[tail_start..] {
+        if current_user_msg_id.is_some_and(|cid| msg.id == cid) {
+            continue;
+        }
+        if msg.role != "user" && msg.role != "assistant" {
+            continue;
+        }
+        let cleaned = if msg.role == "assistant" {
+            split_thinking_and_content(&msg.content, None).0
+        } else {
+            msg.content.trim().to_string()
+        };
+        if cleaned.is_empty() {
+            continue;
+        }
+        // Collapse consecutive identical messages with the same role as an extra safety guard.
+        if let Some(last) = recent.last() {
+            if last["role"].as_str() == Some(msg.role.as_str())
+                && last["content"].as_str() == Some(cleaned.as_str())
+            {
+                continue;
+            }
+        }
+        recent.push(json!({ "role": msg.role, "content": cleaned }));
+    }
+
+    let trimmed_input = user_input.trim();
+    if !trimmed_input.is_empty() {
+        let already_trailing = recent.last().is_some_and(|last| {
+            last["role"].as_str() == Some("user")
+                && last["content"].as_str() == Some(trimmed_input)
+        });
+        if !already_trailing {
+            recent.push(json!({ "role": "user", "content": trimmed_input }));
+        }
+    }
+
+    recent
+}
+
+fn parse_anthropic_reply(body: &Value) -> LlmReply {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut thinking_parts: Vec<String> = Vec::new();
+
+    if let Some(blocks) = body["content"].as_array() {
+        for block in blocks {
+            match block["type"].as_str() {
+                Some("text") => {
+                    if let Some(t) = block["text"].as_str() {
+                        text_parts.push(t.to_string());
+                    }
+                }
+                Some("thinking") | Some("reasoning") => {
+                    if let Some(th) = block["thinking"]
+                        .as_str()
+                        .or_else(|| block["text"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        thinking_parts.push(th.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if let Some(s) = body["content"].as_str() {
+        text_parts.push(s.to_string());
+    }
+
+    let raw_text = text_parts.join("\n");
+    let structured_thinking = if thinking_parts.is_empty() {
+        None
+    } else {
+        Some(thinking_parts.join("\n\n"))
+    };
+    let (clean, thinking) =
+        split_thinking_and_content(&raw_text, structured_thinking.as_deref());
+    LlmReply {
+        content: if clean.is_empty() {
+            "已收到。".to_string()
+        } else {
+            clean
+        },
+        thinking,
+    }
+}
+
+fn parse_openai_reply(body: &Value) -> LlmReply {
+    let msg = &body["choices"][0]["message"];
+    let structured_thinking = msg["reasoning_content"]
+        .as_str()
+        .or_else(|| msg["reasoning"].as_str())
+        .or_else(|| msg["thinking"].as_str());
+
+    let raw_text = if let Some(s) = msg["content"].as_str() {
+        s.to_string()
+    } else if let Some(arr) = msg["content"].as_array() {
+        arr.iter()
+            .filter_map(|part| {
+                if let Some(s) = part.as_str() {
+                    Some(s)
+                } else if part["type"].as_str() == Some("text") {
+                    part["text"].as_str()
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    } else {
+        String::new()
+    };
+
+    let (clean, thinking) = split_thinking_and_content(&raw_text, structured_thinking);
+    LlmReply {
+        content: if clean.is_empty() {
+            "已收到。".to_string()
+        } else {
+            clean
+        },
+        thinking,
+    }
 }
 
 pub async fn probe_model(
@@ -139,30 +359,21 @@ pub async fn probe_model(
 pub async fn chat_with_supervisor(
     cfg: &StoredConfig,
     history: &[ChatMessage],
+    current_user_msg_id: Option<&str>,
     user_input: &str,
-    task_summary: &str,
-) -> Result<String, String> {
+    live_context: &str,
+) -> Result<LlmReply, String> {
     let key = cfg.model.api_key.trim();
     if key.is_empty() {
         return Err("尚未配置主控大模型 API Key，请先在「设置 → 大模型」填入并检测通过。".into());
     }
 
-    let client = build_http_client(45)?;
+    let client = build_http_client(60)?;
     let url_trimmed = cfg.model.base_url.trim().trim_end_matches('/');
     let model = cfg.model.model_name.trim();
 
-    let mut recent: Vec<Value> = Vec::new();
-    let tail_start = history.len().saturating_sub(8);
-    for msg in &history[tail_start..] {
-        if msg.role == "user" || msg.role == "assistant" {
-            if !msg.content.trim().is_empty() {
-                recent.push(json!({ "role": msg.role, "content": msg.content }));
-            }
-        }
-    }
-    recent.push(json!({ "role": "user", "content": user_input }));
-
-    let sys_prompt = format!("{SUPERVISOR_SYSTEM_PROMPT}\n\n当前本机任务摘要：\n{task_summary}");
+    let recent = build_conversation_messages(history, current_user_msg_id, user_input);
+    let sys_prompt = format!("{SUPERVISOR_SYSTEM_PROMPT}\n\n当前本机实时状态：\n{live_context}");
 
     if cfg.model.provider == "anthropic" {
         let endpoint = if url_trimmed.ends_with("/messages") {
@@ -179,7 +390,7 @@ pub async fn chat_with_supervisor(
             .header("anthropic-version", "2023-06-01")
             .json(&json!({
                 "model": model,
-                "max_tokens": 1024,
+                "max_tokens": 1536,
                 "system": sys_prompt,
                 "messages": recent
             }))
@@ -194,11 +405,7 @@ pub async fn chat_with_supervisor(
             .json()
             .await
             .map_err(|_| "大模型响应格式异常，请稍后重试。".to_string())?;
-        let text = body["content"][0]["text"]
-            .as_str()
-            .unwrap_or("已收到指令。")
-            .to_string();
-        Ok(text)
+        Ok(parse_anthropic_reply(&body))
     } else {
         let endpoint = if url_trimmed.ends_with("/chat/completions") {
             url_trimmed.to_string()
@@ -227,11 +434,77 @@ pub async fn chat_with_supervisor(
             .json()
             .await
             .map_err(|_| "大模型响应格式异常，请稍后重试。".to_string())?;
-        let text = body["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("已收到指令。")
-            .to_string();
-        Ok(text)
+        Ok(parse_openai_reply(&body))
+    }
+}
+
+/// Lightweight single-turn structured call used by the intent router.
+pub async fn call_router_json(
+    cfg: &StoredConfig,
+    system_prompt: &str,
+    user_payload: &str,
+) -> Result<String, String> {
+    let key = cfg.model.api_key.trim();
+    if key.is_empty() {
+        return Err("no_api_key".into());
+    }
+
+    let client = build_http_client(12)?;
+    let url_trimmed = cfg.model.base_url.trim().trim_end_matches('/');
+    let model = cfg.model.model_name.trim();
+
+    if cfg.model.provider == "anthropic" {
+        let endpoint = if url_trimmed.ends_with("/messages") {
+            url_trimmed.to_string()
+        } else if url_trimmed.ends_with("/v1") {
+            format!("{url_trimmed}/messages")
+        } else {
+            format!("{url_trimmed}/v1/messages")
+        };
+        let resp = client
+            .post(&endpoint)
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({
+                "model": model,
+                "max_tokens": 256,
+                "system": system_prompt,
+                "messages": [{ "role": "user", "content": user_payload }]
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("router_http_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("router_status_{}", resp.status().as_u16()));
+        }
+        let body: Value = resp.json().await.map_err(|e| format!("router_json: {e}"))?;
+        Ok(parse_anthropic_reply(&body).content)
+    } else {
+        let endpoint = if url_trimmed.ends_with("/chat/completions") {
+            url_trimmed.to_string()
+        } else {
+            format!("{url_trimmed}/chat/completions")
+        };
+        let resp = client
+            .post(&endpoint)
+            .bearer_auth(key)
+            .json(&json!({
+                "model": model,
+                "max_tokens": 256,
+                "temperature": 0,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_payload }
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("router_http_error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("router_status_{}", resp.status().as_u16()));
+        }
+        let body: Value = resp.json().await.map_err(|e| format!("router_json: {e}"))?;
+        Ok(parse_openai_reply(&body).content)
     }
 }
 
@@ -351,5 +624,73 @@ pub async fn probe_wecom(
             message: "测试消息发送超时，请稍后重试。".into(),
             fix_hint: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_msg(id: &str, role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.into(),
+            session_id: "chaobot".into(),
+            role: role.into(),
+            source: None,
+            content: content.into(),
+            thinking: None,
+            created_at: "2026-12-25T00:00:00Z".into(),
+            streaming: None,
+            steps: None,
+            dispatch_task_id: None,
+            approval_id: None,
+            error_card: None,
+        }
+    }
+
+    #[test]
+    fn does_not_duplicate_current_user_message() {
+        let history = vec![
+            mk_msg("u-1", "user", "失败了吗？"),
+            mk_msg("a-1", "assistant", "<think>内部思考</think>是的，失败了。"),
+            mk_msg("u-2", "user", "不用了"),
+        ];
+        let msgs = build_conversation_messages(&history, Some("u-2"), "不用了");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0], json!({ "role": "user", "content": "失败了吗？" }));
+        assert_eq!(msgs[1], json!({ "role": "assistant", "content": "是的，失败了。" }));
+        assert_eq!(msgs[2], json!({ "role": "user", "content": "不用了" }));
+    }
+
+    #[test]
+    fn isolates_think_tags_and_reasoning_content() {
+        let (clean, thinking) = split_thinking_and_content(
+            "<think>Keep it short, 结论先行.</think>好，那就先放着。",
+            None,
+        );
+        assert_eq!(clean, "好，那就先放着。");
+        assert_eq!(thinking.as_deref(), Some("Keep it short, 结论先行."));
+
+        let openai_body = json!({
+            "choices": [{
+                "message": {
+                    "reasoning_content": "先确认用户意图",
+                    "content": "当前没有运行中的会话。"
+                }
+            }]
+        });
+        let reply = parse_openai_reply(&openai_body);
+        assert_eq!(reply.content, "当前没有运行中的会话。");
+        assert_eq!(reply.thinking.as_deref(), Some("先确认用户意图"));
+
+        let anthropic_body = json!({
+            "content": [
+                { "type": "thinking", "thinking": "The user asked about sessions." },
+                { "type": "text", "text": "目前有 2 个 DSH 桌面端会话正在运行。" }
+            ]
+        });
+        let a_reply = parse_anthropic_reply(&anthropic_body);
+        assert_eq!(a_reply.content, "目前有 2 个 DSH 桌面端会话正在运行。");
+        assert_eq!(a_reply.thinking.as_deref(), Some("The user asked about sessions."));
     }
 }

@@ -1,0 +1,26 @@
+{
+  "name": "dsh-bot-desktop-bridge",
+  "version": "0.2.0",
+  "description": "Thin Cordis host bridge plugin connecting a running DeepSeek Harness Desktop instance to the standalone DSH Bot desktop app.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.3.0-rc.1"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

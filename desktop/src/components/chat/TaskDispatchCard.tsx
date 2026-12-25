@@ -1,7 +1,7 @@
 import { ChevronRight, GitBranch } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
-import { cn, TASK_STATUS_META, WORKER_META } from "@/lib/utils";
+import { cn, getWorkerMeta, TASK_STATUS_META } from "@/lib/utils";
 import type { TaskStatus, WorkerTask } from "@/types/chaobot";
 
 function dotForStatus(status: TaskStatus): DotVariant {
@@ -18,7 +18,7 @@ interface TaskDispatchCardProps {
 }
 
 export function TaskDispatchCard({ task, onDrillIn }: TaskDispatchCardProps) {
-  const workerMeta = WORKER_META[task.worker];
+  const workerMeta = getWorkerMeta(task.worker);
   const statusMeta = TASK_STATUS_META[task.status];
 
   return (

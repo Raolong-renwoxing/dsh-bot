@@ -35,28 +35,56 @@ export const WORKER_META: Record<
     description: string;
   }
 > = {
-  claude: {
-    name: "Claude Code",
-    short: "CC",
-    color: "var(--bot-claude)",
-    bg: "var(--bot-claude-bg)",
-    description: "深度重构、架构分析与复杂单测",
-  },
-  codex: {
-    name: "Codex",
-    short: "CX",
-    color: "var(--bot-codex)",
-    bg: "var(--bot-codex-bg)",
-    description: "快速 Bug 排查、补丁修复与 CLI 执行",
-  },
   dsh: {
-    name: "DSH",
+    name: "DSH 桌面端",
     short: "DS",
     color: "var(--bot-dsh)",
     bg: "var(--bot-dsh-bg)",
-    description: "DeepSeek Harness 日志洞察与工程分析",
+    description: "DeepSeek Harness Desktop 桥接协同与工程执行",
   },
 };
+
+export function getWorkerMeta(_worker?: string) {
+  return WORKER_META.dsh;
+}
+
+/**
+ * Defensive frontend splitter for any legacy persisted assistant messages that still contain
+ * inline `<think>...</think>`, `<thinking>...</thinking>`, or `<thought>...</thought>` tags.
+ */
+export function splitThinkingContent(
+  rawContent: string,
+  explicitThinking?: string
+): { content: string; thinking?: string } {
+  const thinkingParts: string[] = [];
+  if (explicitThinking?.trim()) {
+    thinkingParts.push(explicitThinking.trim());
+  }
+
+  let remaining = rawContent ?? "";
+  const tagPattern = /<(?:think|thinking|thought|\|thought\||\|think\|)>([\s\S]*?)<\/(?:think|thinking|thought|\|thought\||\|think\|)>/gi;
+  remaining = remaining.replace(tagPattern, (_match, inner: string) => {
+    const cleaned = inner.trim();
+    if (cleaned) thinkingParts.push(cleaned);
+    return "";
+  });
+
+  // Handle unclosed trailing <think> tag if model truncated mid-thought
+  const unclosedPattern = /<(?:think|thinking|thought|\|thought\||\|think\|)>([\s\S]*)$/i;
+  remaining = remaining.replace(unclosedPattern, (_match, inner: string) => {
+    const cleaned = inner.trim();
+    if (cleaned) thinkingParts.push(cleaned);
+    return "";
+  });
+
+  // Strip stray closing tags
+  remaining = remaining.replace(/<\/(?:think|thinking|thought|\|thought\||\|think\|)>/gi, "");
+
+  return {
+    content: remaining.trim(),
+    thinking: thinkingParts.length > 0 ? thinkingParts.join("\n\n") : undefined,
+  };
+}
 
 export const TASK_STATUS_META: Record<
   TaskStatus,

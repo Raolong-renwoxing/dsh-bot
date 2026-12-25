@@ -1,33 +1,31 @@
-use serde::{Deserialize, Serialize};
+use crate::backend::dsh_bridge::{read_dsh_bridge_file_config, DshBridgeStatus};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Active engineering worker type.
+/// Currently only DSH Desktop (`dsh`) is supported; legacy persisted values
+/// (`claude`, `codex`) gracefully normalize to `Dsh` so existing configs/state stay intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerKind {
-    Claude,
-    Codex,
+    #[default]
     Dsh,
+}
+
+impl<'de> Deserialize<'de> for WorkerKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let _raw = Option::<String>::deserialize(deserializer)?;
+        Ok(Self::Dsh)
+    }
 }
 
 impl WorkerKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Dsh => "DSH",
-        }
-    }
-
-    pub fn detect_from_prompt(prompt: &str, fallback: Self) -> Self {
-        let lower = prompt.to_ascii_lowercase();
-        if lower.contains("codex") {
-            Self::Codex
-        } else if lower.contains("dsh") || lower.contains("deepseek") {
-            Self::Dsh
-        } else if lower.contains("claude") {
-            Self::Claude
-        } else {
-            fallback
+            Self::Dsh => "DSH 桌面端",
         }
     }
 }
@@ -121,15 +119,25 @@ pub struct StoredWeComConfig {
     pub allowed_user_id: String,
 }
 
+fn default_bridge_port() -> u16 {
+    read_dsh_bridge_file_config().0
+}
+
+fn default_bridge_token() -> String {
+    read_dsh_bridge_file_config().1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolsConfig {
+    #[serde(default)]
     pub default_worker: WorkerKind,
+    #[serde(default)]
     pub default_repo_root: String,
-    pub claude_bin: String,
-    pub codex_bin: String,
-    pub dsh_bin: String,
-    pub dsh_port: u16,
+    #[serde(default = "default_bridge_port")]
+    pub dsh_bridge_port: u16,
+    #[serde(default = "default_bridge_token")]
+    pub dsh_bridge_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +166,7 @@ impl Default for StoredConfig {
         let default_repo = std::env::current_dir()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| ".".to_string());
+        let (bridge_port, bridge_token) = read_dsh_bridge_file_config();
         Self {
             is_configured: false,
             model: StoredModelConfig {
@@ -175,16 +184,14 @@ impl Default for StoredConfig {
                 allowed_user_id: String::new(),
             },
             tools: ToolsConfig {
-                default_worker: WorkerKind::Claude,
+                default_worker: WorkerKind::Dsh,
                 default_repo_root: default_repo,
-                claude_bin: "claude".into(),
-                codex_bin: "codex".into(),
-                dsh_bin: "dsh".into(),
-                dsh_port: 39180,
+                dsh_bridge_port: bridge_port,
+                dsh_bridge_token: bridge_token,
             },
             safety: SafetyConfig {
                 require_high_risk_approval: true,
-                isolate_worktrees_by_default: true,
+                isolate_worktrees_by_default: false,
                 stall_timeout_secs: 180,
                 turn_timeout_secs: 1800,
                 max_concurrent_tasks: 3,
@@ -357,6 +364,8 @@ pub struct ChatMessage {
     pub role: String,
     pub source: Option<String>,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
     pub created_at: String,
     pub streaming: Option<bool>,
     pub steps: Option<Vec<ExecutionStep>>,
@@ -438,6 +447,7 @@ pub struct BootstrapResponse {
     pub health: HealthSnapshot,
     pub config: MaskedConfig,
     pub tool_scans: Vec<ToolScanItem>,
+    pub dsh_bridge: DshBridgeStatus,
     pub tasks: Vec<WorkerTask>,
     pub messages: HashMap<String, Vec<ChatMessage>>,
     pub approvals: HashMap<String, ApprovalRequest>,
@@ -450,10 +460,67 @@ pub struct BootstrapResponse {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerEvent {
     HealthUpdate { health: HealthSnapshot },
+    DshBridgeUpdate { dsh_bridge: DshBridgeStatus },
     TaskUpdated { task: WorkerTask },
     MessageAdded { message: ChatMessage },
     ApprovalRequested { approval: ApprovalRequest },
     ApprovalResolved { approval: ApprovalRequest },
     ActivityAdded { activity: ActivityEvent },
     RoutineUpdated { routine: RoutineItem },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_worker_kinds_normalize_to_dsh() {
+        let w1: WorkerKind = serde_json::from_str("\"claude\"").unwrap();
+        let w2: WorkerKind = serde_json::from_str("\"codex\"").unwrap();
+        let w3: WorkerKind = serde_json::from_str("\"dsh\"").unwrap();
+        assert_eq!(w1, WorkerKind::Dsh);
+        assert_eq!(w2, WorkerKind::Dsh);
+        assert_eq!(w3, WorkerKind::Dsh);
+    }
+
+    #[test]
+    fn legacy_stored_config_deserializes_without_losing_api_key() {
+        let legacy_json = r#"{
+            "isConfigured": true,
+            "model": {
+                "provider": "openai-compatible",
+                "baseUrl": "https://api.deepseek.com/v1",
+                "modelName": "deepseek-reasoner",
+                "apiKey": "sk-secret-12345"
+            },
+            "wecom": {
+                "enabled": false,
+                "corpId": "",
+                "agentId": "",
+                "botId": "",
+                "secret": "",
+                "allowedUserId": ""
+            },
+            "tools": {
+                "defaultWorker": "claude",
+                "defaultRepoRoot": "E:/dsh-bot",
+                "claudeBin": "claude",
+                "codexBin": "codex",
+                "dshBin": "dsh",
+                "dshPort": 39180
+            },
+            "safety": {
+                "requireHighRiskApproval": true,
+                "isolateWorktreesByDefault": true,
+                "stallTimeoutSecs": 180,
+                "turnTimeoutSecs": 1800,
+                "maxConcurrentTasks": 3,
+                "highRiskActions": ["git_push"]
+            }
+        }"#;
+        let parsed: StoredConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.model.api_key, "sk-secret-12345");
+        assert_eq!(parsed.tools.default_worker, WorkerKind::Dsh);
+        assert_eq!(parsed.tools.default_repo_root, "E:/dsh-bot");
+    }
 }

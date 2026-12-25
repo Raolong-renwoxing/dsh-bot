@@ -1,18 +1,20 @@
 import { useEffect, useState } from "react";
 import {
-  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Bot,
   Check,
+  Copy,
   Eye,
   EyeOff,
+  FolderOpen,
   Loader2,
   MessageCircle,
   RefreshCw,
   RotateCw,
   ShieldCheck,
   Terminal,
+  Unplug,
   Wrench,
   X,
 } from "lucide-react";
@@ -26,13 +28,12 @@ import type {
   ConnectivityTestResult,
   HighRiskCategory,
   SettingsTab,
-  WorkerKind,
 } from "@/types/chaobot";
 
 const SETTINGS_TABS: { id: SettingsTab; label: string; stepIndex: number; icon: typeof Bot }[] = [
   { id: "model", label: "大模型", stepIndex: 0, icon: Bot },
   { id: "wecom", label: "企业微信", stepIndex: 1, icon: MessageCircle },
-  { id: "tools", label: "本机工具", stepIndex: 2, icon: Wrench },
+  { id: "tools", label: "DSH 桌面端", stepIndex: 2, icon: Wrench },
   { id: "safety", label: "安全审批", stepIndex: 3, icon: ShieldCheck },
 ];
 
@@ -52,11 +53,13 @@ export function SettingsWizardModal() {
     setSettingsTab,
     closeSettings,
     config,
-    toolScans,
+    dshBridge,
+    dshSessions,
     daemonLogs,
     testModel,
     testWeCom,
     rescanTools,
+    disconnectDsh,
     saveConfig,
     restartDaemon,
   } = useChaoBot();
@@ -76,12 +79,9 @@ export function SettingsWizardModal() {
   const [showWecomSecret, setShowWecomSecret] = useState(false);
   const [allowedUserId, setAllowedUserId] = useState(config.wecom.allowedUserId);
 
-  const [defaultWorker, setDefaultWorker] = useState<WorkerKind>(config.tools.defaultWorker);
   const [defaultRepoRoot, setDefaultRepoRoot] = useState(config.tools.defaultRepoRoot);
-  const [claudeBin, setClaudeBin] = useState(config.tools.claudeBin);
-  const [codexBin, setCodexBin] = useState(config.tools.codexBin);
-  const [dshBin, setDshBin] = useState(config.tools.dshBin);
-  const [dshPort, setDshPort] = useState(config.tools.dshPort);
+  const [dshBridgePort, setDshBridgePort] = useState(config.tools.dshBridgePort);
+  const [dshBridgeToken, setDshBridgeToken] = useState(config.tools.dshBridgeToken);
 
   const [requireHighRiskApproval, setRequireHighRiskApproval] = useState(
     config.safety.requireHighRiskApproval
@@ -105,6 +105,7 @@ export function SettingsWizardModal() {
   const [wecomTestResult, setWecomTestResult] = useState<ConnectivityTestResult | null>(null);
 
   const [scanningTools, setScanningTools] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [showLogs, setShowLogs] = useState(false);
@@ -126,12 +127,9 @@ export function SettingsWizardModal() {
     setShowWecomSecret(false);
     setAllowedUserId(config.wecom.allowedUserId);
 
-    setDefaultWorker(config.tools.defaultWorker);
     setDefaultRepoRoot(config.tools.defaultRepoRoot);
-    setClaudeBin(config.tools.claudeBin);
-    setCodexBin(config.tools.codexBin);
-    setDshBin(config.tools.dshBin);
-    setDshPort(config.tools.dshPort);
+    setDshBridgePort(config.tools.dshBridgePort || 3091);
+    setDshBridgeToken(config.tools.dshBridgeToken ?? "");
 
     setRequireHighRiskApproval(config.safety.requireHighRiskApproval);
     setIsolateWorktrees(config.safety.isolateWorktreesByDefault);
@@ -164,6 +162,16 @@ export function SettingsWizardModal() {
       err = "必须配置本人企微账号白名单，防止他人误控本机";
     }
     setFieldErrors((prev) => ({ ...prev, [name]: err }));
+  };
+
+  const handleCopy = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(key);
+      window.setTimeout(() => setCopiedField(null), 1600);
+    } catch {
+      // Ignore clipboard permission errors
+    }
   };
 
   const handleTestModel = async () => {
@@ -224,12 +232,10 @@ export function SettingsWizardModal() {
         allowedUserId: allowedUserId.trim(),
       },
       tools: {
-        defaultWorker,
+        defaultWorker: "dsh",
         defaultRepoRoot: defaultRepoRoot.trim(),
-        claudeBin: claudeBin.trim() || "claude",
-        codexBin: codexBin.trim() || "codex",
-        dshBin: dshBin.trim() || "dsh",
-        dshPort: Number(dshPort) || 39180,
+        dshBridgePort: Math.max(1024, Math.min(65535, Number(dshBridgePort) || 3091)),
+        dshBridgeToken: dshBridgeToken.trim(),
       },
       safety: {
         requireHighRiskApproval,
@@ -245,7 +251,6 @@ export function SettingsWizardModal() {
     setSaving(false);
     setSaveFeedback(res);
     if (res.ok) {
-      // Clear transient secret inputs from memory immediately
       setApiKeyInput("");
       setWecomSecretInput("");
       if (wizardMode) {
@@ -253,6 +258,8 @@ export function SettingsWizardModal() {
       }
     }
   };
+
+  const runningSessionsCount = dshSessions.filter((s) => s.active).length;
 
   return (
     <div
@@ -285,7 +292,7 @@ export function SettingsWizardModal() {
             </h2>
             <p className="mt-0.5 text-[12.5px] text-[var(--on-surface-variant)]">
               {wizardMode
-                ? "无需命令行即可跑通模型、企业微信与本机工具，所有密钥仅交由本地后端安全保存。"
+                ? "无需命令行即可跑通模型、企业微信与本机 DSH 桌面端桥接，所有密钥仅保存在本地。"
                 : "修改保存时自动执行探活校验，异常将自动回滚至上一可用版本。"}
             </p>
           </div>
@@ -336,7 +343,7 @@ export function SettingsWizardModal() {
                 <div>
                   <p className="text-[13.5px] font-medium text-[var(--on-surface)]">主控模型连通性</p>
                   <p className="text-[12px] text-[var(--on-surface-variant)]">
-                    负责理解你的中文指令、拆解任务并调度本机三大工程工具
+                    负责理解你的中文意图、区分会话查询与任务派发，并协同本机 DSH 桌面端
                   </p>
                 </div>
                 <ProbeButton
@@ -485,7 +492,7 @@ export function SettingsWizardModal() {
 
               <Field
                 label="企业微信 Secret（圆点掩码保护，留空保留原值）"
-                hint={config.wecom.hasSecret ? "当前 Secret 已安全托管于系统凭据库" : undefined}
+                hint={config.wecom.hasSecret ? "当前 Secret 已安全托管于本机配置" : undefined}
               >
                 <div className="relative">
                   <input
@@ -511,148 +518,217 @@ export function SettingsWizardModal() {
             </div>
           )}
 
-          {/* TAB 3: 本机工具 */}
+          {/* TAB 3: DSH 桌面端桥接 (参考 taimei 分支 Cordis 反向桥接方案，已下掉 Claude Code / Codex) */}
           {settingsTab === "tools" && (
             <div className="flex flex-col gap-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-[13.5px] font-medium text-[var(--on-surface)]">本机编码 CLI 扫描状态</p>
-                  <p className="text-[12px] text-[var(--on-surface-variant)]">
-                    自动探测 Claude Code、Codex 与 DSH 的安装路径、版本与登录授权状态
-                  </p>
+              {/* Live DSH Desktop Bridge Status Card */}
+              <div
+                className={cn(
+                  "rounded-[16px] border p-4",
+                  dshBridge.connected
+                    ? "border-[var(--emerald-border)] bg-[var(--emerald-bg)]/55"
+                    : "border-[var(--amber-border)] bg-[var(--amber-bg)]/60"
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <BotAvatar kind="dsh" size="sm" />
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[14.5px] font-medium text-[var(--on-surface)]">
+                          DSH 桌面端桥接 (DeepSeek Harness Desktop)
+                        </span>
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium",
+                            dshBridge.connected
+                              ? "bg-[var(--emerald-bg)] text-[var(--emerald)]"
+                              : "bg-[var(--amber-bg)] text-[var(--amber)]"
+                          )}
+                        >
+                          <StatusDot variant={dshBridge.connected ? "online" : "warning"} />
+                          {dshBridge.connected ? "已桥接" : "等待连入"}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[12px] text-[var(--on-surface-variant)]">
+                        {dshBridge.detail}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      id="rescan-tools-btn"
+                      type="button"
+                      disabled={scanningTools}
+                      onClick={() => void handleRescanTools()}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline-strong)] bg-[var(--surface-high)] px-3 py-1.5 text-[12px] font-medium text-[var(--on-surface)] transition-colors hover:bg-[var(--surface-active)] disabled:opacity-50"
+                    >
+                      <RefreshCw className={cn("h-3.5 w-3.5", scanningTools && "animate-spin")} />
+                      {scanningTools ? "刷新中…" : "刷新状态"}
+                    </button>
+                    {dshBridge.connected && (
+                      <button
+                        type="button"
+                        onClick={() => void disconnectDsh()}
+                        className="inline-flex items-center gap-1 rounded-full border border-[var(--coral-border)] bg-[var(--coral-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--coral)] transition-opacity hover:opacity-90"
+                      >
+                        <Unplug className="h-3.5 w-3.5" />
+                        断开
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <button
-                  id="rescan-tools-btn"
-                  type="button"
-                  disabled={scanningTools}
-                  onClick={() => void handleRescanTools()}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline-strong)] bg-[var(--surface-high)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--on-surface)] transition-colors hover:bg-[var(--surface-active)] disabled:opacity-50"
-                >
-                  <RefreshCw className={cn("h-3.5 w-3.5", scanningTools && "animate-spin")} />
-                  {scanningTools ? "正在扫描…" : "一键重检"}
-                </button>
+
+                {dshBridge.connected && (
+                  <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[var(--hairline)] pt-2.5 text-[12px] text-[var(--on-surface-variant)]">
+                    <span>工作区：{dshBridge.workspaceCount} 个</span>
+                    <span>·</span>
+                    <span>运行中会话：{runningSessionsCount} 个</span>
+                    <span>·</span>
+                    <span className="font-mono text-[11.5px]">
+                      总会话：{dshSessions.length} 个
+                    </span>
+                  </div>
+                )}
               </div>
 
-              <div className="flex flex-col gap-2.5">
-                {toolScans.map((tool) => {
-                  const needsLogin = tool.installed && !tool.loggedIn;
-                  return (
-                    <div
-                      key={tool.worker}
-                      className={cn(
-                        "rounded-[16px] border p-3.5",
-                        needsLogin
-                          ? "border-[var(--amber-border)] bg-[var(--amber-bg)]"
-                          : "border-[var(--hairline)] bg-[var(--surface-card)]"
-                      )}
+              {/* Bridge Install Guide (matching taimei's packages/dsh-desktop-bridge) */}
+              <div className="rounded-[16px] border border-[var(--hairline)] bg-[var(--surface-card)] p-4">
+                <p className="text-[13px] font-medium text-[var(--on-surface)]">
+                  连接本机 DSH Desktop（Cordis 薄桥接插件）
+                </p>
+                <p className="mt-1 text-[12px] leading-relaxed text-[var(--on-surface-variant)]">
+                  当前仅支持本机 DSH 桌面端。插件会自动读取 <code className="font-mono">$DSH_HOME/dsh-bot/app-config.json</code> 并反向连入下方回环地址，自动同步工作区、运行中的会话与执行流。
+                </p>
+
+                <div className="mt-3 flex flex-col gap-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="w-20 shrink-0 text-[12px] text-[var(--on-surface-muted)]">桥接地址</span>
+                    <input
+                      readOnly
+                      value={dshBridge.bridgeUrl}
+                      className="flex-1 rounded-[10px] border border-[var(--hairline)] bg-[var(--surface-input)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--on-surface)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy("bridgeUrl", dshBridge.bridgeUrl)}
+                      className="inline-flex items-center gap-1 rounded-[10px] border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1.5 text-[12px] text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-3">
-                          <BotAvatar kind={tool.worker} size="sm" />
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="text-[14px] font-medium text-[var(--on-surface)]">{tool.name}</span>
-                              {tool.version && (
-                                <span className="font-mono text-[11.5px] text-[var(--on-surface-muted)]">
-                                  {tool.version}
-                                </span>
-                              )}
-                            </div>
-                            <p className="mt-0.5 font-mono text-[11.5px] text-[var(--on-surface-muted)]">
-                              {tool.binPath}
-                            </p>
-                          </div>
-                        </div>
+                      {copiedField === "bridgeUrl" ? (
+                        <Check className="h-3.5 w-3.5 text-[var(--emerald)]" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedField === "bridgeUrl" ? "已复制" : "复制"}
+                    </button>
+                  </div>
 
-                        <div className="flex items-center gap-2">
-                          {tool.latencyMs !== undefined && (
-                            <span className="tnum font-mono text-[11.5px] text-[var(--on-surface-muted)]">
-                              {tool.latencyMs} ms
+                  <div className="flex items-center gap-2">
+                    <span className="w-20 shrink-0 text-[12px] text-[var(--on-surface-muted)]">插件路径</span>
+                    <input
+                      readOnly
+                      value={dshBridge.pluginPathHint}
+                      className="flex-1 rounded-[10px] border border-[var(--hairline)] bg-[var(--surface-input)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--on-surface)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy("pluginPath", dshBridge.pluginPathHint)}
+                      className="inline-flex items-center gap-1 rounded-[10px] border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1.5 text-[12px] text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
+                    >
+                      {copiedField === "pluginPath" ? (
+                        <Check className="h-3.5 w-3.5 text-[var(--emerald)]" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedField === "pluginPath" ? "已复制" : "复制"}
+                    </button>
+                  </div>
+                </div>
+
+                <ol className="mt-3 list-decimal space-y-1 pl-4 text-[12px] leading-relaxed text-[var(--on-surface-muted)]">
+                  <li>打开 DSH Desktop 左侧「插件」→「添加插件」，粘贴上方本地目录路径并安装。</li>
+                  <li>安装完成后点击「立即启用」（如提示需要重启则重启 DSH Desktop）。</li>
+                  <li>启用后会自动连入本应用，直接在主对话询问「我的 dsh 当前有哪些运行的会话」即可验证。</li>
+                </ol>
+              </div>
+
+              {/* Live Synced DSH Workspaces & Sessions Preview */}
+              {dshBridge.connected && (dshBridge.workspaces.length > 0 || dshSessions.length > 0) && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-card)] p-3">
+                    <p className="mb-2 flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--on-surface)]">
+                      <FolderOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      已同步工作区 ({dshBridge.workspaces.length})
+                    </p>
+                    <div className="flex max-h-28 flex-col gap-1.5 overflow-y-auto">
+                      {dshBridge.workspaces.map((ws) => (
+                        <div
+                          key={ws.id}
+                          className="rounded-lg border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1.5 text-[12px]"
+                        >
+                          <p className="truncate font-medium text-[var(--on-surface)]">{ws.name}</p>
+                          <p className="truncate font-mono text-[11px] text-[var(--on-surface-muted)]">
+                            {ws.path}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-card)] p-3">
+                    <p className="mb-2 text-[12.5px] font-medium text-[var(--on-surface)]">
+                      DSH 桌面端会话 ({runningSessionsCount} 运行中 / {dshSessions.length})
+                    </p>
+                    <div className="flex max-h-28 flex-col gap-1.5 overflow-y-auto">
+                      {dshSessions.length === 0 ? (
+                        <p className="py-3 text-center text-[12px] text-[var(--on-surface-muted)]">
+                          暂无活跃会话
+                        </p>
+                      ) : (
+                        dshSessions.slice(0, 8).map((s) => (
+                          <div
+                            key={s.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1.5 text-[12px]"
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <StatusDot variant={s.active ? "running" : "muted"} />
+                              <span className="truncate text-[var(--on-surface)]">{s.title}</span>
                             </span>
-                          )}
-                          <span
-                            className={cn(
-                              "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium",
-                              needsLogin
-                                ? "bg-[var(--amber-bg)] text-[var(--amber)]"
-                                : "bg-[var(--emerald-bg)] text-[var(--emerald)]"
-                            )}
-                          >
-                            <StatusDot variant={needsLogin ? "warning" : "online"} />
-                            {needsLogin ? "未登录" : "已就绪"}
-                          </span>
-                        </div>
-                      </div>
-
-                      {tool.hint && (
-                        <div className="mt-2.5 flex items-center justify-between gap-3 rounded-[12px] bg-black/25 px-3 py-2 text-[12.5px] text-[var(--amber)]">
-                          <span className="inline-flex items-center gap-2">
-                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--amber)]" />
-                            {tool.hint}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void handleRescanTools()}
-                            className="shrink-0 rounded-full bg-[#fbbf24]/20 px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--amber)] hover:opacity-92/30"
-                          >
-                            已完成，重检
-                          </button>
-                        </div>
+                            <span className="shrink-0 font-mono text-[10.5px] text-[var(--on-surface-muted)]">
+                              {s.active ? "运行中" : "空闲"}
+                            </span>
+                          </div>
+                        ))
                       )}
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                </div>
+              )}
 
-              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-                <Field label="未指定时的默认 Worker">
-                  <select
-                    value={defaultWorker}
-                    onChange={(e) => setDefaultWorker(e.target.value as WorkerKind)}
-                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-elevated)] px-3 py-2.5 text-[13.5px] text-[var(--on-surface)] focus:border-[var(--accent)]/60 focus:outline-none"
-                  >
-                    <option value="claude">Claude Code</option>
-                    <option value="codex">Codex</option>
-                    <option value="dsh">DSH (DeepSeek Harness)</option>
-                  </select>
+              {/* Bridge Port, Token & Default Workspace */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Field label="DSH 桥接端口">
+                  <input
+                    type="number"
+                    value={dshBridgePort}
+                    onChange={(e) => setDshBridgePort(Number(e.target.value))}
+                    className="tnum w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[13px] text-[var(--on-surface)]"
+                  />
+                </Field>
+                <Field label="桥接 Token（可选，留空免鉴权）">
+                  <input
+                    value={dshBridgeToken}
+                    onChange={(e) => setDshBridgeToken(e.target.value)}
+                    placeholder="与 app-config.json 保持一致"
+                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[12.5px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)]"
+                  />
                 </Field>
                 <Field label="默认代码仓库根目录">
                   <input
                     value={defaultRepoRoot}
                     onChange={(e) => setDefaultRepoRoot(e.target.value)}
-                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2.5 font-mono text-[12.5px] text-[var(--on-surface)] focus:border-[var(--accent)]/60 focus:outline-none"
-                  />
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <Field label="Claude 命令">
-                  <input
-                    value={claudeBin}
-                    onChange={(e) => setClaudeBin(e.target.value)}
-                    className="w-full rounded-[10px] border border-[var(--hairline)] bg-[var(--surface-input)] px-2.5 py-2 font-mono text-[12.5px] text-[var(--on-surface)]"
-                  />
-                </Field>
-                <Field label="Codex 命令">
-                  <input
-                    value={codexBin}
-                    onChange={(e) => setCodexBin(e.target.value)}
-                    className="w-full rounded-[10px] border border-[var(--hairline)] bg-[var(--surface-input)] px-2.5 py-2 font-mono text-[12.5px] text-[var(--on-surface)]"
-                  />
-                </Field>
-                <Field label="DSH 命令">
-                  <input
-                    value={dshBin}
-                    onChange={(e) => setDshBin(e.target.value)}
-                    className="w-full rounded-[10px] border border-[var(--hairline)] bg-[var(--surface-input)] px-2.5 py-2 font-mono text-[12.5px] text-[var(--on-surface)]"
-                  />
-                </Field>
-                <Field label="DSH 托管端口">
-                  <input
-                    type="number"
-                    value={dshPort}
-                    onChange={(e) => setDshPort(Number(e.target.value))}
-                    className="tnum w-full rounded-[10px] border border-[var(--hairline)] bg-[var(--surface-input)] px-2.5 py-2 font-mono text-[12.5px] text-[var(--on-surface)]"
+                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[12.5px] text-[var(--on-surface)]"
                   />
                 </Field>
               </div>
@@ -662,7 +738,7 @@ export function SettingsWizardModal() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-[13px] font-medium text-[var(--on-surface)]/88">
                     <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    ZeroClaw 本地守护进程控制
+                    ChaoBot 本机后端服务日志
                   </span>
                   <div className="flex items-center gap-2">
                     <button
@@ -678,7 +754,7 @@ export function SettingsWizardModal() {
                       className="inline-flex items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-3 py-1 text-[12px] text-[var(--on-surface)]/88 hover:bg-[var(--surface-active)]"
                     >
                       <RotateCw className="h-3 w-3" />
-                      重启服务
+                      刷新服务
                     </button>
                   </div>
                 </div>
@@ -712,7 +788,7 @@ export function SettingsWizardModal() {
                 <div>
                   <p className="text-[13.5px] font-medium text-[var(--on-surface)]">并发任务默认启用 Git Worktree 隔离</p>
                   <p className="mt-0.5 text-[12px] text-[var(--on-surface-variant)]">
-                    为每个写代码任务自动创建独立分支目录，避免多 Worker 互相覆盖改动
+                    为每个派发给 DSH 桌面端的写代码任务自动创建独立分支目录，避免改动互相干扰
                   </p>
                 </div>
                 <Switch
@@ -778,7 +854,7 @@ export function SettingsWizardModal() {
                     className="tnum w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[13px] text-[var(--on-surface)]"
                   />
                 </Field>
-                <Field label="最大并发 Worker 上限">
+                <Field label="最大并发任务上限">
                   <input
                     type="number"
                     min={1}

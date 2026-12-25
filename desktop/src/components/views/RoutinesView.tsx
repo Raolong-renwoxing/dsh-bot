@@ -15,7 +15,7 @@ export function RoutinesView() {
   const [description, setDescription] = useState("");
   const [cron, setCron] = useState("0 9 * * 1-5");
   const [cronLabel, setCronLabel] = useState("工作日 09:00");
-  const [worker, setWorker] = useState<WorkerKind>("claude");
+  const [worker, setWorker] = useState<WorkerKind>("dsh");
   const [repoRoot, setRepoRoot] = useState(config.tools.defaultRepoRoot);
 
   const handleCreate = (e: React.FormEvent) => {
@@ -41,7 +41,7 @@ export function RoutinesView() {
           <div>
             <h1 className="text-[22px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">例行维护</h1>
             <p className="mt-1 text-[13.5px] text-[var(--on-surface-variant)]">
-              让 Worker 按计划执行仓库巡检、日志分析与环境自检；涉及破坏性清理仍会先弹窗审批。
+              让 DSH 桌面端按计划执行仓库巡检、日志分析与环境自检；涉及破坏性清理仍会先弹窗审批。
             </p>
           </div>
           <button
@@ -93,15 +93,13 @@ export function RoutinesView() {
                 />
               </label>
               <label className="flex flex-col gap-1.5 text-[12.5px] text-[var(--on-surface-variant)]">
-                指派 Worker
+                执行引擎
                 <select
                   value={worker}
                   onChange={(e) => setWorker(e.target.value as WorkerKind)}
                   className="rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-elevated)] px-3 py-2 text-[13.5px] text-[var(--on-surface)] focus:border-[var(--accent)]/60 focus:outline-none"
                 >
-                  <option value="claude">Claude Code</option>
-                  <option value="codex">Codex</option>
-                  <option value="dsh">DSH</option>
+                  <option value="dsh">DSH 桌面端</option>
                 </select>
               </label>
               <label className="flex flex-col gap-1.5 text-[12.5px] text-[var(--on-surface-variant)]">
@@ -145,7 +143,7 @@ export function RoutinesView() {
         {/* Routine Cards */}
         <div className="flex flex-col gap-3">
           {routines.map((item) => {
-            const workerMeta = WORKER_META[item.worker];
+            const workerMeta = WORKER_META[item.worker] ?? WORKER_META.dsh;
             return (
               <article
                 key={item.id}

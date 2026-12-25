@@ -74,7 +74,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         id: `session-${t.id}`,
         group: t.archived ? "已归档会话" : "Bot 会话",
         title: t.title,
-        subtitle: `${t.id} · ${WORKER_META[t.worker].name} · ${t.branchName ?? t.projectName}`,
+        subtitle: `${t.id} · ${(WORKER_META[t.worker] ?? WORKER_META.dsh).name} · ${t.branchName ?? t.projectName}`,
         keywords: `${t.id} ${t.title} ${t.worker} ${t.projectName} ${t.branchName ?? ""}`,
         icon: <BotAvatar kind={t.worker} size="sm" />,
         run: () => {
@@ -85,9 +85,9 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
       {
         id: "act-dispatch",
         group: "快捷操作",
-        title: "新建 Worker 任务派单",
-        subtitle: "选择 Claude Code / Codex / DSH 与隔离工作区",
-        keywords: "new task dispatch claude codex dsh paidan",
+        title: "新建 DSH 桌面端任务派单",
+        subtitle: "选择 DSH 桌面端工作区与隔离分支",
+        keywords: "new task dispatch dsh desktop paidan",
         icon: <Plus className="h-4 w-4 text-[var(--accent)]" />,
         run: () => {
           selectSession("chaobot");

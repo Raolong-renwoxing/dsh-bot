@@ -1,4 +1,4 @@
-export type WorkerKind = "claude" | "codex" | "dsh";
+export type WorkerKind = "dsh";
 
 export type TaskStatus =
   | "queued"
@@ -23,7 +23,7 @@ export type HighRiskCategory =
   | "destructive_git_reset";
 
 export interface HealthServiceItem {
-  id: "daemon" | "model" | "wecom" | "claude" | "codex" | "dsh";
+  id: "daemon" | "model" | "wecom" | "dsh";
   label: string;
   state: ServiceState;
   latencyMs?: number;
@@ -38,6 +38,41 @@ export interface HealthSnapshot {
   uptimeSecs: number;
   services: HealthServiceItem[];
   updatedAt: string;
+}
+
+export interface DshWorkspaceInfo {
+  id: string;
+  name: string;
+  path: string;
+}
+
+export interface DshSessionSummary {
+  id: string;
+  title: string;
+  cwd?: string;
+  updatedAt?: string;
+  active: boolean;
+  isSubagent: boolean;
+  parentSessionId?: string;
+  permissionPreset?: string;
+  planMode?: boolean;
+  planPending: boolean;
+}
+
+export interface DshBridgeStatus {
+  connected: boolean;
+  state: "connected" | "waiting" | "error";
+  bridgeUrl: string;
+  bridgePort: number;
+  hasToken: boolean;
+  clientId?: string;
+  hostHome?: string;
+  dshHomeDetected: boolean;
+  pluginPathHint: string;
+  workspaceCount: number;
+  workspaces: DshWorkspaceInfo[];
+  detail: string;
+  lastError?: string;
 }
 
 export interface ToolScanItem {
@@ -72,10 +107,8 @@ export interface MaskedConfig {
   tools: {
     defaultWorker: WorkerKind;
     defaultRepoRoot: string;
-    claudeBin: string;
-    codexBin: string;
-    dshBin: string;
-    dshPort: number;
+    dshBridgePort: number;
+    dshBridgeToken: string;
   };
   safety: {
     requireHighRiskApproval: boolean;
@@ -109,10 +142,8 @@ export interface ConfigUpdatePayload {
   tools: {
     defaultWorker: WorkerKind;
     defaultRepoRoot: string;
-    claudeBin: string;
-    codexBin: string;
-    dshBin: string;
-    dshPort: number;
+    dshBridgePort: number;
+    dshBridgeToken: string;
   };
   safety: {
     requireHighRiskApproval: boolean;
@@ -170,6 +201,7 @@ export interface ChatMessage {
   role: "user" | "assistant" | "system";
   source?: "desktop" | "wecom";
   content: string;
+  thinking?: string;
   createdAt: string;
   streaming?: boolean;
   steps?: ExecutionStep[];
@@ -231,6 +263,7 @@ export interface BootstrapResponse {
   health: HealthSnapshot;
   config: MaskedConfig;
   toolScans: ToolScanItem[];
+  dshBridge: DshBridgeStatus;
   tasks: WorkerTask[];
   messages: Record<string, ChatMessage[]>;
   approvals: Record<string, ApprovalRequest>;
@@ -241,6 +274,7 @@ export interface BootstrapResponse {
 
 export type WsServerEvent =
   | { type: "health_update"; health: HealthSnapshot }
+  | { type: "dsh_bridge_update"; dshBridge: DshBridgeStatus }
   | { type: "message_chunk"; sessionId: string; messageId: string; delta: string; done?: boolean }
   | { type: "message_added"; message: ChatMessage }
   | { type: "task_updated"; task: WorkerTask }

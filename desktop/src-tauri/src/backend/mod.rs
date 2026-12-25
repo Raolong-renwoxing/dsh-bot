@@ -1,6 +1,8 @@
+pub mod dsh_bridge;
 pub mod llm;
 pub mod models;
 pub mod risk;
+pub mod routing;
 pub mod server;
 pub mod state;
 pub mod tools;

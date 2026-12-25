@@ -13,7 +13,6 @@ import { apiClient } from "@/services/api";
 import {
   createInitialMockSnapshot,
   delay,
-  detectWorkerFromPrompt,
   mockSaveConfigAtomic,
   mockTestModelConnectivity,
   mockTestWeComConnectivity,
@@ -29,6 +28,8 @@ import type {
   ChatMessage,
   ConfigUpdatePayload,
   ConnectivityTestResult,
+  DshBridgeStatus,
+  DshSessionSummary,
   HealthSnapshot,
   MainView,
   MaskedConfig,
@@ -49,6 +50,8 @@ interface ChaoBotContextValue {
   health: HealthSnapshot;
   config: MaskedConfig;
   toolScans: ToolScanItem[];
+  dshBridge: DshBridgeStatus;
+  dshSessions: DshSessionSummary[];
   tasks: WorkerTask[];
   messagesBySession: Record<string, ChatMessage[]>;
   approvals: Record<string, ApprovalRequest>;
@@ -110,6 +113,8 @@ interface ChaoBotContextValue {
     allowedUserId: string;
   }) => Promise<ConnectivityTestResult>;
   rescanTools: () => Promise<ToolScanItem[]>;
+  refreshDshSessions: () => Promise<DshSessionSummary[]>;
+  disconnectDsh: () => Promise<void>;
   saveConfig: (payload: ConfigUpdatePayload) => Promise<{ ok: boolean; message: string }>;
   reconnectDaemon: () => Promise<void>;
   restartDaemon: () => Promise<void>;
@@ -131,6 +136,8 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const [health, setHealth] = useState<HealthSnapshot>(initial.health);
   const [config, setConfig] = useState<MaskedConfig>(initial.config);
   const [toolScans, setToolScans] = useState<ToolScanItem[]>(initial.toolScans);
+  const [dshBridge, setDshBridge] = useState<DshBridgeStatus>(initial.dshBridge);
+  const [dshSessions, setDshSessions] = useState<DshSessionSummary[]>(initial.dshSessions);
   const [tasks, setTasks] = useState<WorkerTask[]>(initial.tasks);
   const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>(
     initial.messages
@@ -192,6 +199,9 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           setHealth({ ...boot.health, mode: "live" });
           setConfig(boot.config);
           setToolScans(boot.toolScans);
+          if (boot.dshBridge) {
+            setDshBridge(boot.dshBridge);
+          }
           setTasks(boot.tasks);
           setMessagesBySession(boot.messages);
           setApprovals(boot.approvals);
@@ -199,6 +209,14 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           setActivities(boot.activities);
           setDaemonLogs(boot.daemonLogs);
           setConnectionMode("live");
+
+          if (boot.dshBridge?.connected) {
+            void apiClient.fetchDshSessions().then((res) => {
+              if (res.ok) setDshSessions(res.sessions);
+            }).catch(() => {});
+          } else {
+            setDshSessions([]);
+          }
 
           if (!boot.config.isConfigured) {
             setWizardMode(true);
@@ -282,6 +300,15 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     return apiClient.connectEvents((evt) => {
       if (evt.type === "health_update") {
         setHealth({ ...evt.health, mode: "live" });
+      } else if (evt.type === "dsh_bridge_update") {
+        setDshBridge(evt.dshBridge);
+        if (evt.dshBridge.connected) {
+          void apiClient.fetchDshSessions().then((res) => {
+            if (res.ok) setDshSessions(res.sessions);
+          }).catch(() => {});
+        } else {
+          setDshSessions([]);
+        }
       } else if (evt.type === "message_added") {
         appendMessage(evt.message.sessionId, evt.message);
       } else if (evt.type === "task_updated") {
@@ -390,7 +417,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     }) => {
       if (connectionMode === "live") {
         try {
-          await apiClient.dispatchTask(payload);
+          await apiClient.dispatchTask({ ...payload, worker: "dsh" });
           return;
         } catch {
           pushToast({
@@ -413,20 +440,20 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       const newTask: WorkerTask = {
         id,
         title: payload.prompt.length > 26 ? `${payload.prompt.slice(0, 26)}…` : payload.prompt,
-        worker: payload.worker,
+        worker: "dsh",
         projectName: payload.repoRoot.split(/[\\/]/).filter(Boolean).pop() ?? "workspace",
         repoRoot: payload.repoRoot,
         workingDir,
         worktreePath: payload.isolateWorktree ? workingDir : undefined,
         branchName: branch,
-        nativeSessionId: `${payload.worker}_${Date.now().toString(36)}`,
+        nativeSessionId: `dsh_${Date.now().toString(36)}`,
         status: "running",
         archived: false,
         unread: false,
         lastPrompt: payload.prompt,
-        lastOutputPreview: "正在初始化工作区并分析相关代码上下文…",
+        lastOutputPreview: "正在通过 DSH 桌面端桥接执行任务…",
         terminalTail: [
-          `[${new Date().toTimeString().slice(0, 8)}] $ dispatch ${payload.worker} (${branch})`,
+          `[${new Date().toTimeString().slice(0, 8)}] dsh> 已连接 DSH 桌面端 (${branch})`,
         ],
         createdAt: now,
         updatedAt: now,
@@ -444,13 +471,10 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         createdAt: now,
       });
 
-      const workerLabel =
-        payload.worker === "claude" ? "Claude Code" : payload.worker === "codex" ? "Codex" : "DSH";
-
       await streamTextIntoMessage(
         "chaobot",
         ackId,
-        `已派发给 **${workerLabel}** 在后台执行（\`${branch}\`），点击下方任务卡可查看实时会话。`
+        `已派发给 **DSH 桌面端** 在后台执行（\`${branch}\`），点击下方任务卡可查看实时会话。`
       );
     },
     [appendMessage, connectionMode, pushToast, streamTextIntoMessage]
@@ -466,7 +490,10 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
 
       if (connectionMode === "live") {
         try {
-          await apiClient.sendChatMessage(activeSessionId, trimmed, opts);
+          await apiClient.sendChatMessage(activeSessionId, trimmed, {
+            ...opts,
+            worker: opts?.worker ?? (opts?.forceDispatch ? "dsh" : undefined),
+          });
           return;
         } catch {
           pushToast({
@@ -478,7 +505,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      // Offline Demo Fallback
+      // Offline Demo Fallback (mirrors backend control-plane query vs dispatch logic)
       const now = new Date().toISOString();
       appendMessage(activeSessionId, {
         id: `u-${Date.now()}`,
@@ -489,16 +516,41 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         createdAt: now,
       });
 
+      const isRunningQuery =
+        activeSessionId === "chaobot" &&
+        !opts?.forceDispatch &&
+        /(运行|在跑|正在执行|活跃)/.test(trimmed) &&
+        /(会话|任务|对话|dsh|session)/i.test(trimmed);
+
+      if (isRunningQuery) {
+        const running = dshSessions.filter((s) => s.active);
+        const replyId = `a-${Date.now()}`;
+        appendMessage(activeSessionId, {
+          id: replyId,
+          sessionId: activeSessionId,
+          role: "assistant",
+          content: "",
+          streaming: true,
+          createdAt: now,
+        });
+        const text =
+          running.length > 0
+            ? `当前 DSH 桌面端共有 **${running.length}** 个运行中的会话：\n\n` +
+              running.map((s) => `- 🟢 **${s.title}** (\`${s.id}\`) · \`${s.cwd ?? "未指定"}\``).join("\n")
+            : "当前 DSH 桌面端没有正在运行中的会话。";
+        await streamTextIntoMessage(activeSessionId, replyId, text);
+        return;
+      }
+
       const shouldDispatch =
         activeSessionId === "chaobot" &&
         (opts?.forceDispatch ||
-          /排查|修复|补全|重构|分析|单测|测试|写一个|帮我改|claude|codex|dsh|任务/i.test(trimmed));
+          (/(排查|修复|补全单测|补单测|重构|帮我改|派单|开个任务)/.test(trimmed) &&
+            !/(有哪些|什么|吗\??$|\?|？$)/.test(trimmed)));
 
       if (shouldDispatch) {
-        const chosenWorker =
-          opts?.worker ?? detectWorkerFromPrompt(trimmed, config.tools.defaultWorker);
         await dispatchQuickTask({
-          worker: chosenWorker,
+          worker: "dsh",
           prompt: trimmed,
           repoRoot: opts?.repoRoot ?? config.tools.defaultRepoRoot,
           isolateWorktree: config.safety.isolateWorktreesByDefault,
@@ -518,7 +570,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       await streamTextIntoMessage(
         activeSessionId,
         replyId,
-        `已收到你的指令：「${trimmed}」。当前处于离线预览模式，使用桌面端安装包运行时将直接调用本机后端与真实模型。`
+        `已收到你的消息：「${trimmed}」。当前处于离线预览模式，使用桌面端运行时将直接调用本机后端与 DSH 桌面端桥接。`
       );
     },
     [
@@ -526,9 +578,9 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       appendMessage,
       config.safety.isolateWorktreesByDefault,
       config.tools.defaultRepoRoot,
-      config.tools.defaultWorker,
       connectionMode,
       dispatchQuickTask,
+      dshSessions,
       pushToast,
       streamTextIntoMessage,
     ]
@@ -622,7 +674,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     async (routineId: string) => {
       if (connectionMode === "live") {
         await apiClient.runRoutine(routineId);
-        pushToast({ tone: "info", title: "已在后台拉起例行检查" });
+        pushToast({ tone: "info", title: "已在 DSH 桌面端拉起例行检查" });
         return;
       }
 
@@ -655,7 +707,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       repoRoot: string;
     }) => {
       if (connectionMode === "live") {
-        void apiClient.createRoutine(item).then(() => {
+        void apiClient.createRoutine({ ...item, worker: "dsh" }).then(() => {
           pushToast({ tone: "success", title: `已保存例行任务「${item.name}」` });
         });
         return;
@@ -663,6 +715,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       const next: RoutineItem = {
         id: `rt-${Date.now()}`,
         ...item,
+        worker: "dsh",
         enabled: true,
         running: false,
         lastStatus: "idle",
@@ -709,19 +762,63 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
 
   const rescanTools = useCallback(async () => {
     if (connectionMode === "live") {
-      const scanned = await apiClient.scanTools();
+      const [scanned, bridgeStatus] = await Promise.all([
+        apiClient.scanTools(),
+        apiClient.fetchDshStatus(),
+      ]);
       setToolScans(scanned);
-      pushToast({ tone: "success", title: "本机 CLI 工具扫描完成" });
+      setDshBridge(bridgeStatus);
+      if (bridgeStatus.connected) {
+        const sessRes = await apiClient.fetchDshSessions().catch(() => null);
+        if (sessRes?.ok) setDshSessions(sessRes.sessions);
+      } else {
+        setDshSessions([]);
+      }
+      pushToast({ tone: "success", title: "DSH 桌面端桥接状态已刷新" });
       return scanned;
     }
-    await delay(500);
-    const updated: ToolScanItem[] = toolScans.map((item) =>
-      item.worker === "codex" ? { ...item, loggedIn: true, latencyMs: 74, hint: undefined } : item
-    );
-    setToolScans(updated);
-    pushToast({ tone: "success", title: "本机工具重检完成" });
-    return updated;
+    await delay(400);
+    pushToast({ tone: "success", title: "DSH 桌面端状态已刷新" });
+    return toolScans;
   }, [connectionMode, pushToast, toolScans]);
+
+  const refreshDshSessions = useCallback(async () => {
+    if (connectionMode === "live") {
+      try {
+        const res = await apiClient.fetchDshSessions();
+        if (res.ok) {
+          setDshSessions(res.sessions);
+          return res.sessions;
+        }
+        setDshSessions([]);
+        return [];
+      } catch {
+        return [];
+      }
+    }
+    return dshSessions;
+  }, [connectionMode, dshSessions]);
+
+  const disconnectDsh = useCallback(async () => {
+    if (connectionMode === "live") {
+      try {
+        const res = await apiClient.disconnectDsh();
+        setDshBridge(res.dshBridge);
+        setDshSessions([]);
+        pushToast({ tone: "info", title: "已断开 DSH 桌面端桥接" });
+      } catch {
+        pushToast({ tone: "error", title: "断开 DSH 桌面端桥接失败" });
+      }
+      return;
+    }
+    setDshBridge((prev) => ({
+      ...prev,
+      connected: false,
+      state: "waiting",
+      detail: "已断开连接，等待 DSH 桌面端插件重连",
+    }));
+    setDshSessions([]);
+  }, [connectionMode, pushToast]);
 
   const saveConfig = useCallback(
     async (payload: ConfigUpdatePayload) => {
@@ -776,7 +873,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     const newApproval: ApprovalRequest = {
       id,
       taskId: tasks[0]?.id ?? "chaobot",
-      worker: "codex",
+      worker: "dsh",
       category: "merge_branch_or_pr",
       actionLabel: "合并分支 / PR",
       targetPath: config.tools.defaultRepoRoot,
@@ -798,28 +895,30 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     pushToast({
       tone: "warning",
       title: "有新的高风险操作等待审批",
-      description: newApproval.commandPreview,
-      actionLabel: "查看审批",
+      description: `${newApproval.actionLabel} · ${newApproval.commandPreview}`,
+      actionLabel: "立即审批",
       onAction: () => selectSession("chaobot"),
     });
   }, [appendMessage, config.tools.defaultRepoRoot, pushToast, selectSession, tasks]);
 
   const simulateNetworkErrorCard = useCallback(() => {
-    appendMessage(activeSessionId, {
+    const now = new Date().toISOString();
+    appendMessage("chaobot", {
       id: `err-${Date.now()}`,
-      sessionId: activeSessionId,
+      sessionId: "chaobot",
       role: "system",
       content: "",
-      createdAt: new Date().toISOString(),
+      createdAt: now,
       errorCard: {
         id: `ec-${Date.now()}`,
-        title: "主控大模型暂时无法连通",
-        reason: "当前配置的 API Key 已失效或配额不足，导致刚刚的派单指令未能发出。",
-        fixLabel: "一键修复模型配置",
+        title: "主控大模型连接暂不可用",
+        reason: "API Key 鉴权未通过或当前网络代理超时，已保留你的上下文不会丢失。",
+        fixLabel: "前往设置修复模型配置",
         fixTab: "model",
       },
     });
-  }, [activeSessionId, appendMessage]);
+    selectSession("chaobot");
+  }, [appendMessage, selectSession]);
 
   const value = useMemo<ChaoBotContextValue>(
     () => ({
@@ -832,6 +931,8 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       health,
       config,
       toolScans,
+      dshBridge,
+      dshSessions,
       tasks,
       messagesBySession,
       approvals,
@@ -860,6 +961,8 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       testModel,
       testWeCom,
       rescanTools,
+      refreshDshSessions,
+      disconnectDsh,
       saveConfig,
       reconnectDaemon,
       restartDaemon,
@@ -868,46 +971,50 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       simulateNetworkErrorCard,
     }),
     [
-      loading,
-      connectionMode,
-      activeView,
-      activeSessionId,
-      selectSession,
-      health,
-      config,
-      toolScans,
-      tasks,
-      messagesBySession,
-      approvals,
-      routines,
       activities,
-      daemonLogs,
-      pendingApprovals,
-      runningTaskCount,
-      settingsOpen,
-      settingsTab,
-      wizardMode,
-      openSettings,
+      activeSessionId,
+      activeView,
+      approvals,
+      clearActiveChatToEmptyDemo,
       closeSettings,
       commandPaletteOpen,
-      toasts,
-      dismissToast,
-      sendMessage,
-      dispatchQuickTask,
-      decideApproval,
+      config,
+      connectionMode,
       controlTask,
-      toggleRoutine,
-      runRoutineNow,
       createRoutine,
-      testModel,
-      testWeCom,
-      rescanTools,
-      saveConfig,
+      daemonLogs,
+      decideApproval,
+      disconnectDsh,
+      dismissToast,
+      dispatchQuickTask,
+      dshBridge,
+      dshSessions,
+      health,
+      loading,
+      messagesBySession,
+      openSettings,
+      pendingApprovals,
       reconnectDaemon,
+      refreshDshSessions,
+      rescanTools,
       restartDaemon,
-      clearActiveChatToEmptyDemo,
+      routines,
+      runningTaskCount,
+      runRoutineNow,
+      saveConfig,
+      selectSession,
+      sendMessage,
+      settingsOpen,
+      settingsTab,
       simulateApprovalNotification,
       simulateNetworkErrorCard,
+      tasks,
+      testModel,
+      testWeCom,
+      toasts,
+      toggleRoutine,
+      toolScans,
+      wizardMode,
     ]
   );
 
@@ -916,6 +1023,6 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
 
 export function useChaoBot() {
   const ctx = useContext(ChaoBotContext);
-  if (!ctx) throw new Error("useChaoBot must be used within ChaoBotProvider");
+  if (!ctx) throw new Error("useChaoBot must be used inside ChaoBotProvider");
   return ctx;
 }

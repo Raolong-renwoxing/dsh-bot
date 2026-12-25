@@ -70,7 +70,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
   }, [tasks]);
 
   const toolServices = useMemo(
-    () => health.services.filter((s) => s.id === "wecom" || s.id === "claude" || s.id === "codex" || s.id === "dsh"),
+    () => health.services.filter((s) => s.id === "wecom" || s.id === "dsh"),
     [health.services]
   );
 
@@ -142,7 +142,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
               )}
             </div>
             <p className="mt-0.5 truncate text-[12px] text-[var(--on-surface-variant)]">
-              全局调度 · Claude / Codex / DSH
+              全局调度 · DSH 桌面端
             </p>
           </div>
         </button>
@@ -313,7 +313,11 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
               ))}
             </span>
             <span className="truncate font-medium">
-              {firstUnhealthyService ? `${firstUnhealthyService.label} 待登录` : "3 工具就绪"}
+              {firstUnhealthyService
+                ? firstUnhealthyService.id === "dsh"
+                  ? "DSH 待连入"
+                  : `${firstUnhealthyService.label} 待配置`
+                : "DSH 已连接"}
             </span>
           </button>
         </div>
@@ -345,7 +349,7 @@ function WorkerRow({
   highlightAmber?: boolean;
   muted?: boolean;
 }) {
-  const meta = WORKER_META[task.worker];
+  const meta = WORKER_META[task.worker] ?? WORKER_META.dsh;
 
   return (
     <button

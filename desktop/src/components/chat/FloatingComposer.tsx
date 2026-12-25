@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowUp, FolderOpen, GitBranch, Mic, Paperclip, Plus, X } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
+import { StatusDot } from "@/components/ui/StatusDot";
 import { Switch } from "@/components/ui/Switch";
-import { cn, WORKER_META } from "@/lib/utils";
+import { cn, getWorkerMeta } from "@/lib/utils";
 import { useChaoBot } from "@/store/useChaoBotStore";
-import type { WorkerKind } from "@/types/chaobot";
 
 interface FloatingComposerProps {
   externalDispatchOpen: boolean;
@@ -15,11 +15,12 @@ export function FloatingComposer({
   externalDispatchOpen,
   onExternalDispatchHandled,
 }: FloatingComposerProps) {
-  const { activeSessionId, tasks, config, sendMessage, dispatchQuickTask } = useChaoBot();
+  const { activeSessionId, tasks, config, dshBridge, sendMessage, dispatchQuickTask } =
+    useChaoBot();
 
   const [text, setText] = useState("");
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const [selectedWorker, setSelectedWorker] = useState<WorkerKind | null>(null);
+  const [forceDshDispatch, setForceDshDispatch] = useState(false);
   const [dispatchRepo, setDispatchRepo] = useState(config.tools.defaultRepoRoot);
   const [isolateWorktree, setIsolateWorktree] = useState(config.safety.isolateWorktreesByDefault);
   const [attachedFile, setAttachedFile] = useState<string | null>(null);
@@ -27,6 +28,7 @@ export function FloatingComposer({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const submittingRef = useRef(false);
 
   const activeTask =
     activeSessionId === "chaobot" ? undefined : tasks.find((t) => t.id === activeSessionId);
@@ -57,26 +59,32 @@ export function FloatingComposer({
 
   const handleSubmit = async () => {
     const trimmed = text.trim();
-    if (!trimmed) return;
-    const payloadText = attachedFile ? `${trimmed}\n[附件: ${attachedFile}]` : trimmed;
-    setText("");
-    setAttachedFile(null);
-    setPopoverOpen(false);
+    if (!trimmed || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      const payloadText = attachedFile ? `${trimmed}\n[附件: ${attachedFile}]` : trimmed;
+      setText("");
+      setAttachedFile(null);
+      setPopoverOpen(false);
 
-    if (activeSessionId === "chaobot" && selectedWorker) {
-      const worker = selectedWorker;
-      setSelectedWorker(null);
-      await dispatchQuickTask({
-        worker,
-        prompt: payloadText,
-        repoRoot: dispatchRepo || config.tools.defaultRepoRoot,
-        isolateWorktree,
-      });
-      return;
+      if (activeSessionId === "chaobot" && forceDshDispatch) {
+        setForceDshDispatch(false);
+        await dispatchQuickTask({
+          worker: "dsh",
+          prompt: payloadText,
+          repoRoot: dispatchRepo || config.tools.defaultRepoRoot,
+          isolateWorktree,
+        });
+        return;
+      }
+
+      await sendMessage(payloadText);
+    } finally {
+      submittingRef.current = false;
     }
-
-    await sendMessage(payloadText);
   };
+
+  const dshMeta = getWorkerMeta("dsh");
 
   return (
     <div className="pointer-events-none fixed right-0 bottom-0 left-[276px] z-30 flex flex-col items-center px-5 pb-5 max-md:left-0">
@@ -91,11 +99,13 @@ export function FloatingComposer({
       />
 
       <div className="pointer-events-auto relative w-full max-w-[740px]">
-        {/* Quick Dispatch & Attachment Frosted Popover */}
+        {/* Quick Dispatch & Attachment Frosted Popover (DSH Desktop only) */}
         {popoverOpen && (
           <div className="glass-modal animate-modal-enter mb-2.5 rounded-[22px] p-4">
             <div className="mb-3 flex items-center justify-between">
-              <span className="text-[13px] font-medium text-[var(--on-surface)]">快捷派单与附件</span>
+              <span className="text-[13px] font-medium text-[var(--on-surface)]">
+                DSH 桌面端快捷派单与附件
+              </span>
               <button
                 type="button"
                 onClick={() => setPopoverOpen(false)}
@@ -105,34 +115,58 @@ export function FloatingComposer({
               </button>
             </div>
 
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {(["claude", "codex", "dsh"] as const).map((kind) => {
-                const meta = WORKER_META[kind];
-                const active = selectedWorker === kind;
-                return (
+            <button
+              type="button"
+              onClick={() => {
+                setForceDshDispatch((v) => !v);
+                textareaRef.current?.focus();
+              }}
+              className={cn(
+                "flex w-full items-center justify-between gap-3 rounded-[14px] border p-3 text-left transition-all",
+                forceDshDispatch
+                  ? "border-white/25 bg-white/[0.1]"
+                  : "border-[var(--hairline)] bg-[var(--surface-card)] hover:bg-[var(--surface-high)]"
+              )}
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <BotAvatar kind="dsh" size="sm" />
+                <div className="min-w-0">
+                  <p className="text-[13.5px] font-medium text-[var(--on-surface)]">{dshMeta.name}</p>
+                  <p className="truncate text-[11.5px] text-[var(--on-surface-muted)]">
+                    {dshMeta.description}
+                  </p>
+                </div>
+              </div>
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[11.5px] text-[var(--on-surface-variant)]">
+                <StatusDot variant={dshBridge.connected ? "online" : "warning"} />
+                {dshBridge.connected ? "已桥接" : "待连入"}
+              </span>
+            </button>
+
+            {dshBridge.workspaces.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                <span className="text-[11.5px] text-[var(--on-surface-muted)]">DSH 工作区：</span>
+                {dshBridge.workspaces.slice(0, 6).map((ws) => (
                   <button
-                    key={kind}
+                    key={ws.id}
                     type="button"
                     onClick={() => {
-                      setSelectedWorker(active ? null : kind);
-                      textareaRef.current?.focus();
+                      setDispatchRepo(ws.path);
+                      setForceDshDispatch(true);
                     }}
                     className={cn(
-                      "flex items-center gap-2.5 rounded-[14px] border p-2.5 text-left transition-all",
-                      active
-                        ? "border-white/25 bg-white/[0.1]"
-                        : "border-[var(--hairline)] bg-[var(--surface-card)] hover:bg-[var(--surface-high)]"
+                      "rounded-full border px-2.5 py-0.5 text-[11.5px] transition-colors",
+                      dispatchRepo === ws.path
+                        ? "border-[var(--accent)]/60 bg-[var(--accent-bg)] text-[var(--accent)]"
+                        : "border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
                     )}
+                    title={ws.path}
                   >
-                    <BotAvatar kind={kind} size="sm" />
-                    <div className="min-w-0">
-                      <p className="text-[13px] font-medium text-[var(--on-surface)]">{meta.name}</p>
-                      <p className="truncate text-[11px] text-[var(--on-surface-muted)]">{meta.description}</p>
-                    </div>
+                    {ws.name}
                   </button>
-                );
-              })}
-            </div>
+                ))}
+              </div>
+            )}
 
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--hairline)] pt-3 text-[12.5px]">
               <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--hairline)] bg-[var(--surface-input)] px-2.5 py-1.5">
@@ -179,22 +213,22 @@ export function FloatingComposer({
         )}
 
         {/* Active Context Chips inside Composer */}
-        {(selectedWorker || attachedFile) && (
+        {(forceDshDispatch || attachedFile) && (
           <div className="mb-2 flex flex-wrap items-center gap-2 px-3">
-            {selectedWorker && (
+            {forceDshDispatch && (
               <span
                 className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline-strong)] px-2.5 py-1 text-[12px] font-medium"
                 style={{
-                  backgroundColor: WORKER_META[selectedWorker].bg,
-                  color: WORKER_META[selectedWorker].color,
+                  backgroundColor: dshMeta.bg,
+                  color: dshMeta.color,
                 }}
               >
-                指定派单 · {WORKER_META[selectedWorker].name}
+                指定派单 · {dshMeta.name}
                 <button
                   type="button"
-                  onClick={() => setSelectedWorker(null)}
+                  onClick={() => setForceDshDispatch(false)}
                   className="ml-0.5 rounded-full p-0.5 hover:bg-black/20"
-                  aria-label="取消指定工具"
+                  aria-label="取消指定派单"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -223,8 +257,8 @@ export function FloatingComposer({
             id="composer-plus-btn"
             type="button"
             onClick={() => setPopoverOpen((v) => !v)}
-            title="快捷派单或添加附件"
-            aria-label="快捷派单或添加附件"
+            title="DSH 桌面端快捷派单或添加附件"
+            aria-label="DSH 桌面端快捷派单或添加附件"
             className={cn(
               "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface)]/76 transition-all hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]",
               popoverOpen && "rotate-45 bg-white/[0.14] text-[var(--on-surface)]"
@@ -247,10 +281,10 @@ export function FloatingComposer({
             }}
             placeholder={
               activeTask
-                ? `在 ${WORKER_META[activeTask.worker].name} (${activeTask.id}) 原生会话中继续追问…`
-                : selectedWorker
-                ? `向 ${WORKER_META[selectedWorker].name} 下达新任务…`
-                : "给 ChaoBot 发指令（如「让 Claude 补全单测」或直接追问）…"
+                ? `在 ${getWorkerMeta(activeTask.worker).name} (${activeTask.id}) 会话中继续追问…`
+                : forceDshDispatch
+                ? `向 ${dshMeta.name} 下达新任务…`
+                : "给 ChaoBot 发消息（如「我的 dsh 当前有哪些运行的会话」或「让 DSH 补全单测」）…"
             }
             className="my-1.5 max-h-[136px] min-h-[24px] flex-1 resize-none bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
           />
@@ -290,7 +324,7 @@ export function FloatingComposer({
 
         {voiceNotice && (
           <p className="mt-1.5 text-center text-[11.5px] text-[var(--on-surface-muted)]">
-            语音输入通道预留中，当前可直接使用文字或手机企业微信语音转文字派单。
+            语音输入通道预留中，当前可直接使用文字或手机企业微信语音转文字交互。
           </p>
         )}
       </div>

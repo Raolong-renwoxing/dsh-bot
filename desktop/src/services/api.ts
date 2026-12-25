@@ -3,6 +3,8 @@ import type {
   BootstrapResponse,
   ConfigUpdatePayload,
   ConnectivityTestResult,
+  DshBridgeStatus,
+  DshSessionSummary,
   HealthSnapshot,
   MaskedConfig,
   RoutineItem,
@@ -108,6 +110,24 @@ export class ZeroClawApiClient {
 
   async scanTools(): Promise<ToolScanItem[]> {
     return this.request("/api/tools/scan", { method: "POST" }, 15000);
+  }
+
+  async fetchDshStatus(): Promise<DshBridgeStatus> {
+    return this.request("/api/dsh/status", undefined, 5000);
+  }
+
+  async fetchDshSessions(): Promise<{
+    ok: boolean;
+    connected: boolean;
+    sessions: DshSessionSummary[];
+    runningCount: number;
+    error?: string;
+  }> {
+    return this.request("/api/dsh/sessions", undefined, 8000);
+  }
+
+  async disconnectDsh(): Promise<{ ok: boolean; dshBridge: DshBridgeStatus }> {
+    return this.request("/api/dsh/disconnect", { method: "POST" }, 5000);
   }
 
   async restartDaemon(): Promise<{ ok: boolean; message: string }> {

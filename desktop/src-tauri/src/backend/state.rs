@@ -1,9 +1,12 @@
+use crate::backend::dsh_bridge::{
+    read_dsh_bridge_file_config, DshBridgeEvent, DshBridgeStatus, DshDesktopBridge,
+};
 use crate::backend::models::{
     ActivityEvent, ApprovalRequest, BootstrapResponse, ChatMessage, HealthServiceItem,
     HealthSnapshot, PersistedState, RoutineItem, StoredConfig, ToolScanItem, WorkerKind,
     WorkerTask, WsServerEvent,
 };
-use crate::backend::tools::scan_all_tools;
+use crate::backend::tools::scan_dsh_desktop_tool;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,6 +20,7 @@ pub struct BackendState {
     pub config: RwLock<StoredConfig>,
     pub state: RwLock<PersistedState>,
     pub tool_scans: RwLock<Vec<ToolScanItem>>,
+    pub dsh_bridge: Arc<DshDesktopBridge>,
     pub model_latency_ms: RwLock<Option<u64>>,
     pub wecom_latency_ms: RwLock<Option<u64>>,
     pub events_tx: broadcast::Sender<WsServerEvent>,
@@ -27,11 +31,21 @@ impl BackendState {
         let data_dir = resolve_data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
 
-        let cfg = load_json::<StoredConfig>(&data_dir.join("config.json")).unwrap_or_default();
+        let mut cfg = load_json::<StoredConfig>(&data_dir.join("config.json")).unwrap_or_default();
+        cfg.tools.default_worker = WorkerKind::Dsh;
+        if cfg.tools.dsh_bridge_port == 0 {
+            let (port, token) = read_dsh_bridge_file_config();
+            cfg.tools.dsh_bridge_port = port;
+            if cfg.tools.dsh_bridge_token.trim().is_empty() {
+                cfg.tools.dsh_bridge_token = token;
+            }
+        }
+
         let persisted = load_json::<PersistedState>(&data_dir.join("state.json"))
             .unwrap_or_else(|| default_initial_state(&cfg));
 
-        let scans = scan_all_tools(&cfg).await;
+        let dsh_bridge = DshDesktopBridge::new();
+        let scans = scan_dsh_desktop_tool(&dsh_bridge, &cfg).await;
         let (events_tx, _) = broadcast::channel(128);
 
         let app = Arc::new(Self {
@@ -40,6 +54,7 @@ impl BackendState {
             config: RwLock::new(cfg),
             state: RwLock::new(persisted),
             tool_scans: RwLock::new(scans),
+            dsh_bridge,
             model_latency_ms: RwLock::new(None),
             wecom_latency_ms: RwLock::new(None),
             events_tx,
@@ -47,7 +62,62 @@ impl BackendState {
 
         app.push_log("INFO chaobot::backend — 本机回环服务已启动 (127.0.0.1:8787)")
             .await;
+
+        // Subscribe to DSH Desktop Bridge connect/disconnect events to broadcast live status updates
+        let watcher = Arc::clone(&app);
+        let mut rx = watcher.dsh_bridge.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(DshBridgeEvent::Connected {
+                        client_id,
+                        host_home,
+                    }) => {
+                        watcher
+                            .push_log(format!(
+                                "INFO chaobot::dsh_bridge — DSH 桌面端桥接插件已连入 (client={client_id}, home={host_home})"
+                            ))
+                            .await;
+                        watcher.refresh_dsh_status_and_broadcast().await;
+                    }
+                    Ok(DshBridgeEvent::Disconnected { reason }) => {
+                        watcher
+                            .push_log(format!(
+                                "WARN chaobot::dsh_bridge — DSH 桌面端桥接断开：{reason}"
+                            ))
+                            .await;
+                        watcher.refresh_dsh_status_and_broadcast().await;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    _ => {}
+                }
+            }
+        });
+
         app
+    }
+
+    pub async fn refresh_dsh_status_and_broadcast(&self) {
+        let cfg = self.config.read().await.clone();
+        let scans = scan_dsh_desktop_tool(&self.dsh_bridge, &cfg).await;
+        *self.tool_scans.write().await = scans;
+        let health = self.build_health().await;
+        let dsh_bridge = self.build_dsh_bridge_status().await;
+        let _ = self.events_tx.send(WsServerEvent::HealthUpdate { health });
+        let _ = self
+            .events_tx
+            .send(WsServerEvent::DshBridgeUpdate { dsh_bridge });
+    }
+
+    pub async fn build_dsh_bridge_status(&self) -> DshBridgeStatus {
+        let cfg = self.config.read().await.clone();
+        self.dsh_bridge
+            .status_snapshot(
+                cfg.tools.dsh_bridge_port,
+                !cfg.tools.dsh_bridge_token.trim().is_empty(),
+            )
+            .await
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -149,11 +219,11 @@ impl BackendState {
 
     pub async fn build_health(&self) -> HealthSnapshot {
         let cfg = self.config.read().await.clone();
-        let scans = self.tool_scans.read().await.clone();
+        let dsh_status = self.build_dsh_bridge_status().await;
         let model_lat = *self.model_latency_ms.read().await;
         let wecom_lat = *self.wecom_latency_ms.read().await;
 
-        let mut services = vec![
+        let services = vec![
             HealthServiceItem {
                 id: "daemon".into(),
                 label: "ChaoBot 本机后端".into(),
@@ -183,7 +253,8 @@ impl BackendState {
                 label: "企业微信".into(),
                 state: if !cfg.wecom.enabled {
                     "online".into()
-                } else if cfg.wecom.secret.trim().is_empty() || cfg.wecom.corp_id.trim().is_empty() {
+                } else if cfg.wecom.secret.trim().is_empty() || cfg.wecom.corp_id.trim().is_empty()
+                {
                     "warning".into()
                 } else {
                     "online".into()
@@ -198,34 +269,19 @@ impl BackendState {
                 },
                 fix_tab: Some("wecom".into()),
             },
-        ];
-
-        for item in scans {
-            let id = match item.worker {
-                WorkerKind::Claude => "claude",
-                WorkerKind::Codex => "codex",
-                WorkerKind::Dsh => "dsh",
-            };
-            let state = if !item.installed || !item.logged_in {
-                "warning"
-            } else {
-                "online"
-            };
-            let detail = item.hint.unwrap_or_else(|| {
-                format!(
-                    "{} · 已就绪",
-                    item.version.unwrap_or_else(|| "已安装".to_string())
-                )
-            });
-            services.push(HealthServiceItem {
-                id: id.into(),
-                label: item.worker.display_name().into(),
-                state: state.into(),
-                latency_ms: item.latency_ms,
-                detail,
+            HealthServiceItem {
+                id: "dsh".into(),
+                label: "DSH 桌面端".into(),
+                state: if dsh_status.connected {
+                    "online".into()
+                } else {
+                    "warning".into()
+                },
+                latency_ms: if dsh_status.connected { Some(1) } else { None },
+                detail: dsh_status.detail,
                 fix_tab: Some("tools".into()),
-            });
-        }
+            },
+        ];
 
         HealthSnapshot {
             daemon_online: true,
@@ -241,12 +297,14 @@ impl BackendState {
         let health = self.build_health().await;
         let config = self.config.read().await.to_masked();
         let tool_scans = self.tool_scans.read().await.clone();
+        let dsh_bridge = self.build_dsh_bridge_status().await;
         let st = self.state.read().await.clone();
 
         BootstrapResponse {
             health,
             config,
             tool_scans,
+            dsh_bridge,
             tasks: st.tasks,
             messages: st.messages,
             approvals: st.approvals,
@@ -291,25 +349,27 @@ fn default_initial_state(cfg: &StoredConfig) -> PersistedState {
         RoutineItem {
             id: "rt-repo-health".into(),
             name: "晨间仓库健康巡检".into(),
-            description: "检查默认工作区 git 状态、未提交变更与分支整洁度并汇报摘要。".into(),
+            description: "通过 DSH 桌面端检查默认工作区 git 状态、未提交变更与分支整洁度并汇报摘要。"
+                .into(),
             cron: "0 9 * * 1-5".into(),
             cron_label: "工作日 09:00".into(),
-            worker: WorkerKind::Claude,
+            worker: WorkerKind::Dsh,
             repo_root: repo.clone(),
             enabled: true,
             running: false,
             last_status: "idle".into(),
             last_run_at: None,
-            last_summary: "尚未运行，点击「立即执行」可立即在本机仓库执行检查。".into(),
+            last_summary: "尚未运行，点击「立即执行」可立即在 DSH 桌面端执行检查。".into(),
             next_run_label: "工作日 09:00".into(),
         },
         RoutineItem {
-            id: "rt-worktree-check".into(),
-            name: "闲置 Git Worktree 扫描".into(),
-            description: "列出长期未使用的隔离工作区目录，清理前自动发起高风险审批。".into(),
+            id: "rt-dsh-session-audit".into(),
+            name: "工作区日志与会话状态巡检".into(),
+            description: "汇总 DSH 桌面端近期工作区异常日志与未完成改动，清理前自动发起高风险审批。"
+                .into(),
             cron: "30 18 * * 5".into(),
             cron_label: "每周五 18:30".into(),
-            worker: WorkerKind::Codex,
+            worker: WorkerKind::Dsh,
             repo_root: repo,
             enabled: false,
             running: false,
@@ -324,7 +384,8 @@ fn default_initial_state(cfg: &StoredConfig) -> PersistedState {
         id: "act-boot".into(),
         kind: "wecom".into(),
         title: "ChaoBot 本机后端已就绪".into(),
-        detail: "127.0.0.1:8787 回环服务已启动，点击左下角齿轮完成模型与工具配置即可派单。".into(),
+        detail: "127.0.0.1:8787 回环服务与 DSH 桌面端桥接通道已启动，完成配置即可开始协作。"
+            .into(),
         session_id: Some("chaobot".into()),
         worker: None,
         timestamp: now,

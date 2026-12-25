@@ -19,10 +19,11 @@ import { ErrorCard } from "@/components/chat/ErrorCard";
 import { MessageProse } from "@/components/chat/MessageProse";
 import { StepsDisclosure } from "@/components/chat/StepsDisclosure";
 import { TaskDispatchCard } from "@/components/chat/TaskDispatchCard";
+import { ThinkingDisclosure } from "@/components/chat/ThinkingDisclosure";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { ChatSkeleton } from "@/components/ui/SkeletonShimmer";
 import { StatusDot } from "@/components/ui/StatusDot";
-import { cn, formatClockTime, TASK_STATUS_META, WORKER_META } from "@/lib/utils";
+import { cn, formatClockTime, getWorkerMeta, splitThinkingContent, TASK_STATUS_META } from "@/lib/utils";
 import { useChaoBot } from "@/store/useChaoBotStore";
 import type { WorkerTask } from "@/types/chaobot";
 
@@ -30,19 +31,19 @@ type WorkerSubView = "transcript" | "diff" | "terminal";
 
 const STARTER_PROMPTS = [
   {
-    label: "让 Claude 补全缓存层单测",
-    prompt: "让 Claude 帮我给缓存模块补齐边界单元测试，确认全部通过后汇报结果",
-    worker: "claude" as const,
+    label: "查看 DSH 当前运行的会话",
+    prompt: "我的 dsh 当前有哪些运行的会话",
+    forceDispatch: false,
   },
   {
-    label: "让 Codex 排查登录态过期",
-    prompt: "让 Codex 排查下为什么登录态在 15 分钟后会偶发失效，定位并发刷新问题",
-    worker: "codex" as const,
+    label: "让 DSH 补全缓存层单测",
+    prompt: "让 DSH 帮我给缓存模块补齐边界单元测试，确认全部通过后汇报结果",
+    forceDispatch: true,
   },
   {
     label: "让 DSH 分析昨晚 502 日志",
     prompt: "让 DSH 聚合昨晚的网关 502 报错并给出根因与修复建议",
-    worker: "dsh" as const,
+    forceDispatch: true,
   },
 ];
 
@@ -126,8 +127,8 @@ export function ChatCanvas() {
                   </span>
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--on-surface-muted)]">
-                  <span style={{ color: WORKER_META[activeTask.worker].color }}>
-                    {WORKER_META[activeTask.worker].name}
+                  <span style={{ color: getWorkerMeta(activeTask.worker).color }}>
+                    {getWorkerMeta(activeTask.worker).name}
                   </span>
                   <span>·</span>
                   <span className="truncate font-mono">{activeTask.workingDir}</span>
@@ -310,10 +311,10 @@ export function ChatCanvas() {
             <div className="flex min-h-[58vh] flex-col items-center justify-center text-center">
               <BotAvatar kind="chaobot" size="lg" className="mb-4" />
               <h1 className="text-[22px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
-                有什么工程任务要交给 ChaoBot？
+                有什么任务要交给 ChaoBot？
               </h1>
-              <p className="mt-2 max-w-[440px] text-[14px] leading-relaxed text-[var(--on-surface-variant)]">
-                一句话派单给本机 Claude Code、Codex 或 DSH，常规研发自动推进，高风险操作先弹窗审批。
+              <p className="mt-2 max-w-[460px] text-[14px] leading-relaxed text-[var(--on-surface-variant)]">
+                直接询问本机 DSH 桌面端运行中的会话与工作区，或一句话派单后台执行开发任务，高风险操作先弹窗审批。
               </p>
 
               <div className="mt-7 flex flex-wrap items-center justify-center gap-2.5">
@@ -322,13 +323,16 @@ export function ChatCanvas() {
                     key={item.label}
                     type="button"
                     onClick={() =>
-                      void sendMessage(item.prompt, { worker: item.worker, forceDispatch: true })
+                      void sendMessage(item.prompt, {
+                        worker: item.forceDispatch ? "dsh" : undefined,
+                        forceDispatch: item.forceDispatch,
+                      })
                     }
                     className="glass-card glass-card-interactive inline-flex items-center gap-2 rounded-full px-4 py-2 text-[13.5px] text-[var(--on-surface)]/88"
                   >
                     <span
                       className="h-2 w-2 rounded-full"
-                      style={{ backgroundColor: WORKER_META[item.worker].color }}
+                      style={{ backgroundColor: getWorkerMeta("dsh").color }}
                     />
                     {item.label}
                   </button>
@@ -370,6 +374,7 @@ export function ChatCanvas() {
 
                 const linkedTask = msg.dispatchTaskId ? taskMap.get(msg.dispatchTaskId) : undefined;
                 const linkedApproval = msg.approvalId ? approvals[msg.approvalId] : undefined;
+                const parsed = splitThinkingContent(msg.content, msg.thinking);
 
                 return (
                   <div key={msg.id} className="flex items-start gap-3.5">
@@ -381,17 +386,19 @@ export function ChatCanvas() {
                     <div className="min-w-0 flex-1">
                       <div className="mb-1.5 flex items-center gap-2">
                         <span className="text-[13px] font-medium text-[var(--on-surface)]/90">
-                          {activeTask ? WORKER_META[activeTask.worker].name : "ChaoBot"}
+                          {activeTask ? getWorkerMeta(activeTask.worker).name : "ChaoBot"}
                         </span>
                         <span className="tnum text-[11.5px] text-[var(--on-surface-muted)]">
                           {formatClockTime(msg.createdAt)}
                         </span>
                       </div>
 
+                      {parsed.thinking && <ThinkingDisclosure thinking={parsed.thinking} />}
+
                       {msg.steps && msg.steps.length > 0 && <StepsDisclosure steps={msg.steps} />}
 
-                      {(msg.content || msg.streaming) && (
-                        <MessageProse content={msg.content} streaming={msg.streaming} />
+                      {(parsed.content || msg.streaming) && (
+                        <MessageProse content={parsed.content} streaming={msg.streaming} />
                       )}
 
                       {linkedTask && (

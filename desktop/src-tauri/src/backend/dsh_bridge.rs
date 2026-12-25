@@ -1,0 +1,1369 @@
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
+use chrono::DateTime;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DshWorkspaceInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DshSessionSummary {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub is_subagent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_mode: Option<bool>,
+    #[serde(default)]
+    pub plan_pending: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DshBridgeStatus {
+    pub connected: bool,
+    pub state: String, // "connected" | "waiting" | "error"
+    pub bridge_url: String,
+    pub bridge_port: u16,
+    pub has_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_home: Option<String>,
+    pub dsh_home_detected: bool,
+    pub plugin_path_hint: String,
+    pub workspace_count: usize,
+    pub workspaces: Vec<DshWorkspaceInfo>,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DshBridgeEvent {
+    Connected {
+        client_id: String,
+        host_home: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+    StreamItem {
+        stream_id: String,
+        value: Value,
+    },
+    StreamEnded {
+        stream_id: String,
+        error: Option<String>,
+    },
+    #[allow(dead_code)]
+    Waterfall {
+        event: String,
+        event_id: String,
+        agent_id: String,
+        request: Value,
+    },
+    #[allow(dead_code)]
+    CancelWaterfall {
+        event_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum RemoteEventFrame {
+    Ready {
+        #[serde(rename = "clientId")]
+        client_id: String,
+        host: RemoteHostInfo,
+    },
+    Emit {
+        #[allow(dead_code)]
+        event: String,
+        #[allow(dead_code)]
+        #[serde(default)]
+        args: Vec<Value>,
+    },
+    Waterfall {
+        event: String,
+        #[serde(rename = "eventId")]
+        event_id: String,
+        #[serde(rename = "agentId")]
+        agent_id: String,
+        #[serde(default)]
+        request: Value,
+    },
+    Cancel {
+        #[serde(rename = "eventId")]
+        event_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RemoteHostInfo {
+    #[serde(default)]
+    home: String,
+}
+
+struct BridgeSession {
+    id: u64,
+    client_id: Arc<RwLock<String>>,
+    host_home: Arc<RwLock<String>>,
+    tx: mpsc::UnboundedSender<String>,
+    pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>,
+    stop_tx: Option<oneshot::Sender<()>>,
+}
+
+/// Reverse WebSocket bridge host for DeepSeek Harness Desktop (`dsh-bot-desktop-bridge` Cordis plugin).
+/// Mirrors the `taimei` branch protocol so existing DSH Desktop bridge plugins connect seamlessly.
+pub struct DshDesktopBridge {
+    session: Arc<RwLock<Option<BridgeSession>>>,
+    connected: Arc<AtomicBool>,
+    events_tx: broadcast::Sender<DshBridgeEvent>,
+    stream_seq: AtomicU64,
+    bridge_seq: AtomicU64,
+    follow_streams: Arc<Mutex<HashMap<String, String>>>,
+    workspaces_cache: Arc<RwLock<Vec<DshWorkspaceInfo>>>,
+    last_error: Arc<RwLock<Option<String>>>,
+}
+
+impl DshDesktopBridge {
+    pub fn new() -> Arc<Self> {
+        let (events_tx, _) = broadcast::channel(512);
+        Arc::new(Self {
+            session: Arc::new(RwLock::new(None)),
+            connected: Arc::new(AtomicBool::new(false)),
+            events_tx,
+            stream_seq: AtomicU64::new(1),
+            bridge_seq: AtomicU64::new(1),
+            follow_streams: Arc::new(Mutex::new(HashMap::new())),
+            workspaces_cache: Arc::new(RwLock::new(Vec::new())),
+            last_error: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<DshBridgeEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn connection_info(&self) -> Option<(String, String)> {
+        let guard = self.session.read().await;
+        let b = guard.as_ref()?;
+        let cid = b.client_id.read().await.clone();
+        let home = b.host_home.read().await.clone();
+        Some((cid, home))
+    }
+
+    pub async fn workspaces_snapshot(&self) -> Vec<DshWorkspaceInfo> {
+        self.workspaces_cache.read().await.clone()
+    }
+
+    pub async fn status_snapshot(&self, bridge_port: u16, has_token: bool) -> DshBridgeStatus {
+        let connected = self.is_connected();
+        let info = self.connection_info().await;
+        let workspaces = self.workspaces_snapshot().await;
+        let last_error = self.last_error.read().await.clone();
+        let dsh_home = resolve_dsh_home();
+        let dsh_home_detected = dsh_home.exists();
+
+        let (state, detail) = if connected {
+            let home_str = info
+                .as_ref()
+                .map(|(_, h)| h.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("本机");
+            (
+                "connected".to_string(),
+                format!("已桥接 DSH 桌面端（{} · {} 个工作区）", home_str, workspaces.len()),
+            )
+        } else if last_error.is_some() {
+            (
+                "error".to_string(),
+                format!(
+                    "DSH 桌面端桥接断开，等待插件重连 (ws://127.0.0.1:{bridge_port}/bridge)"
+                ),
+            )
+        } else {
+            (
+                "waiting".to_string(),
+                format!("等待 DSH 桌面端桥接插件连入 (127.0.0.1:{bridge_port}/bridge)"),
+            )
+        };
+
+        DshBridgeStatus {
+            connected,
+            state,
+            bridge_url: format!("ws://127.0.0.1:{bridge_port}/bridge"),
+            bridge_port,
+            has_token,
+            client_id: info.as_ref().map(|(c, _)| c.clone()),
+            host_home: info.map(|(_, h)| h),
+            dsh_home_detected,
+            plugin_path_hint: resolve_bridge_plugin_path_hint(),
+            workspace_count: workspaces.len(),
+            workspaces,
+            detail,
+            last_error,
+        }
+    }
+
+    pub async fn disconnect(&self) {
+        self.connected.store(false, Ordering::SeqCst);
+        self.follow_streams.lock().unwrap().clear();
+        if let Some(mut b) = self.session.write().await.take() {
+            if let Some(stop) = b.stop_tx.take() {
+                let _ = stop.send(());
+            }
+            let mut pending = b.pending_rpcs.lock().unwrap();
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err("DSH 桌面端桥接连接已断开".to_string()));
+            }
+        }
+    }
+
+    /// Attach a reverse WebSocket opened by the `dsh-bot-desktop-bridge` Cordis plugin.
+    pub async fn attach_bridge(
+        self: &Arc<Self>,
+        socket: WebSocket,
+    ) -> Result<(String, String), String> {
+        self.disconnect().await;
+        *self.last_error.write().await = None;
+
+        let bridge_id = self.bridge_seq.fetch_add(1, Ordering::Relaxed);
+        let default_home = resolve_dsh_home().to_string_lossy().to_string();
+        let client_id = Arc::new(RwLock::new("desktop-bridge".to_string()));
+        let host_home = Arc::new(RwLock::new(default_home.clone()));
+        let pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let (hello_tx, hello_rx) = oneshot::channel::<(String, String)>();
+        let hello_tx = Arc::new(Mutex::new(Some(hello_tx)));
+
+        *self.session.write().await = Some(BridgeSession {
+            id: bridge_id,
+            client_id: client_id.clone(),
+            host_home: host_home.clone(),
+            tx: out_tx,
+            pending_rpcs: pending_rpcs.clone(),
+            stop_tx: Some(stop_tx),
+        });
+        self.connected.store(true, Ordering::SeqCst);
+
+        let (mut ws_tx, mut ws_rx) = socket.split();
+        let me = Arc::clone(self);
+        let cid_arc = client_id.clone();
+        let home_arc = host_home.clone();
+        let pending_arc = pending_rpcs.clone();
+        let hello_arc = hello_tx.clone();
+
+        tokio::spawn(async move {
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+            ping_interval.tick().await;
+            let disconnect_reason: String;
+
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => {
+                        let _ = ws_tx.close().await;
+                        return;
+                    }
+                    _ = ping_interval.tick() => {
+                        let ping_json = json!({ "type": "ping" }).to_string();
+                        if let Err(err) = ws_tx.send(AxumWsMsg::Text(ping_json.into())).await {
+                            disconnect_reason = format!("bridge ping error: {err}");
+                            break;
+                        }
+                    }
+                    Some(out) = out_rx.recv() => {
+                        if let Err(err) = ws_tx.send(AxumWsMsg::Text(out.into())).await {
+                            disconnect_reason = format!("bridge write error: {err}");
+                            break;
+                        }
+                    }
+                    incoming = ws_rx.next() => {
+                        match incoming {
+                            Some(Ok(AxumWsMsg::Text(text))) => {
+                                let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else {
+                                    continue;
+                                };
+                                match frame["type"].as_str().unwrap_or("") {
+                                    "hello" => {
+                                        let cid = frame["clientId"]
+                                            .as_str()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or("desktop-bridge")
+                                            .to_string();
+                                        let home = frame["hostHome"]
+                                            .as_str()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or(&default_home)
+                                            .to_string();
+                                        *cid_arc.write().await = cid.clone();
+                                        *home_arc.write().await = home.clone();
+                                        let _ = me.events_tx.send(DshBridgeEvent::Connected {
+                                            client_id: cid.clone(),
+                                            host_home: home.clone(),
+                                        });
+                                        if let Some(tx) = hello_arc.lock().unwrap().take() {
+                                            let _ = tx.send((cid, home));
+                                        }
+                                    }
+                                    "rpc-result" => {
+                                        if let Some(id) = frame["id"].as_str() {
+                                            if let Some(tx) = pending_arc.lock().unwrap().remove(id) {
+                                                if frame["ok"].as_bool().unwrap_or(false) {
+                                                    let _ = tx.send(Ok(frame["value"].clone()));
+                                                } else {
+                                                    let msg = frame["error"]
+                                                        .as_str()
+                                                        .or_else(|| frame["error"]["message"].as_str())
+                                                        .unwrap_or("DSH 桌面端 RPC 调用失败")
+                                                        .to_string();
+                                                    let _ = tx.send(Err(msg));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "stream-item" => {
+                                        let stream_id = frame["streamId"].as_str().unwrap_or("");
+                                        let value = frame["value"].clone();
+                                        if stream_id == "$events" {
+                                            if let Ok(ev) = serde_json::from_value::<RemoteEventFrame>(value) {
+                                                match ev {
+                                                    RemoteEventFrame::Ready { client_id: cid, host } => {
+                                                        *cid_arc.write().await = cid.clone();
+                                                        *home_arc.write().await = host.home.clone();
+                                                        let _ = me.events_tx.send(DshBridgeEvent::Connected {
+                                                            client_id: cid.clone(),
+                                                            host_home: host.home.clone(),
+                                                        });
+                                                        if let Some(tx) = hello_arc.lock().unwrap().take() {
+                                                            let _ = tx.send((cid, host.home));
+                                                        }
+                                                    }
+                                                    RemoteEventFrame::Emit { .. } => {}
+                                                    RemoteEventFrame::Waterfall { event, event_id, agent_id, request } => {
+                                                        let _ = me.events_tx.send(DshBridgeEvent::Waterfall {
+                                                            event,
+                                                            event_id,
+                                                            agent_id,
+                                                            request,
+                                                        });
+                                                    }
+                                                    RemoteEventFrame::Cancel { event_id } => {
+                                                        let _ = me.events_tx.send(DshBridgeEvent::CancelWaterfall { event_id });
+                                                    }
+                                                }
+                                            }
+                                        } else if stream_id == "$workspaces" {
+                                            let mut guard = me.workspaces_cache.write().await;
+                                            apply_workspace_follow_frame(&mut guard, &value);
+                                        } else if !stream_id.is_empty() {
+                                            let _ = me.events_tx.send(DshBridgeEvent::StreamItem {
+                                                stream_id: stream_id.to_string(),
+                                                value,
+                                            });
+                                        }
+                                    }
+                                    "stream-end" => {
+                                        if let Some(sid) = frame["streamId"].as_str() {
+                                            let _ = me.events_tx.send(DshBridgeEvent::StreamEnded {
+                                                stream_id: sid.to_string(),
+                                                error: None,
+                                            });
+                                        }
+                                    }
+                                    "stream-error" => {
+                                        if let Some(sid) = frame["streamId"].as_str() {
+                                            let err_msg = frame["error"]
+                                                .as_str()
+                                                .map(str::to_string)
+                                                .unwrap_or_else(|| frame["error"].to_string());
+                                            let _ = me.events_tx.send(DshBridgeEvent::StreamEnded {
+                                                stream_id: sid.to_string(),
+                                                error: Some(err_msg),
+                                            });
+                                        }
+                                    }
+                                    "pong" => {}
+                                    _ => {}
+                                }
+                            }
+                            Some(Ok(AxumWsMsg::Ping(p))) => {
+                                let _ = ws_tx.send(AxumWsMsg::Pong(p)).await;
+                            }
+                            Some(Ok(AxumWsMsg::Close(c))) => {
+                                disconnect_reason = c
+                                    .map(|f| f.reason.to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "bridge closed".into());
+                                break;
+                            }
+                            None => {
+                                disconnect_reason = "bridge stream eof".into();
+                                break;
+                            }
+                            Some(Err(err)) => {
+                                disconnect_reason = format!("bridge ws error: {err}");
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut pending = pending_arc.lock().unwrap();
+                for (_, tx) in pending.drain() {
+                    let _ = tx.send(Err("DSH 桌面端桥接连接已断开".to_string()));
+                }
+            }
+
+            let is_still_active = {
+                let mut guard = me.session.write().await;
+                if matches!(guard.as_ref(), Some(b) if b.id == bridge_id) {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_still_active {
+                me.connected.store(false, Ordering::SeqCst);
+                me.follow_streams.lock().unwrap().clear();
+                *me.last_error.write().await = Some(disconnect_reason.clone());
+                let _ = me.events_tx.send(DshBridgeEvent::Disconnected {
+                    reason: disconnect_reason,
+                });
+            }
+        });
+
+        match tokio::time::timeout(Duration::from_secs(8), hello_rx).await {
+            Ok(Ok(pair)) => Ok(pair),
+            _ => Ok((
+                client_id.read().await.clone(),
+                host_home.read().await.clone(),
+            )),
+        }
+    }
+
+    pub async fn call_unary(&self, endpoint: &str, args: Value) -> Result<Value, String> {
+        let (rpc_id, pending, resp_rx) = {
+            let guard = self.session.read().await;
+            let Some(b) = guard.as_ref() else {
+                return Err(
+                    "DSH 桌面端尚未连接，请在 DSH Desktop 中启用 `dsh-bot-desktop-bridge` 桥接插件（详见「设置 → DSH 桌面端」）。"
+                        .to_string(),
+                );
+            };
+            let rpc_id = Uuid::new_v4().to_string();
+            let (resp_tx, resp_rx) = oneshot::channel();
+            let pending = b.pending_rpcs.clone();
+            pending.lock().unwrap().insert(rpc_id.clone(), resp_tx);
+            let msg = json!({
+                "type": "rpc",
+                "id": rpc_id,
+                "endpoint": endpoint,
+                "args": args,
+            })
+            .to_string();
+            if b.tx.send(msg).is_err() {
+                pending.lock().unwrap().remove(&rpc_id);
+                return Err("DSH 桌面端桥接通道已关闭，请确认 DSH Desktop 正在运行。".to_string());
+            }
+            (rpc_id, pending, resp_rx)
+        };
+
+        match tokio::time::timeout(Duration::from_secs(60), resp_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => {
+                pending.lock().unwrap().remove(&rpc_id);
+                Err(format!("DSH 桌面端 RPC `{endpoint}` 被取消"))
+            }
+            Err(_) => {
+                pending.lock().unwrap().remove(&rpc_id);
+                Err(format!("DSH 桌面端 RPC `{endpoint}` 超时"))
+            }
+        }
+    }
+
+    pub async fn open_stream(&self, endpoint: &str, args: Value) -> Result<String, String> {
+        let stream_id = format!(
+            "s-{}-{}",
+            endpoint.replace('/', "_"),
+            self.stream_seq.fetch_add(1, Ordering::Relaxed)
+        );
+        let guard = self.session.read().await;
+        let Some(b) = guard.as_ref() else {
+            return Err("DSH 桌面端尚未连接。".to_string());
+        };
+        let msg = json!({
+            "type": "stream-open",
+            "streamId": stream_id,
+            "endpoint": endpoint,
+            "args": args,
+        })
+        .to_string();
+        b.tx.send(msg)
+            .map_err(|_| "DSH 桌面端桥接通道已关闭".to_string())?;
+        Ok(stream_id)
+    }
+
+    #[allow(dead_code)]
+    pub async fn cancel_stream(&self, stream_id: &str) {
+        let guard = self.session.read().await;
+        if let Some(b) = guard.as_ref() {
+            let msg = json!({
+                "type": "stream-cancel",
+                "streamId": stream_id,
+            })
+            .to_string();
+            let _ = b.tx.send(msg);
+        }
+    }
+
+    pub async fn ensure_follow_session(&self, session_id: &str) -> Result<String, String> {
+        if let Some(existing) = self.follow_streams.lock().unwrap().get(session_id).cloned() {
+            return Ok(existing);
+        }
+        let stream_id = self
+            .open_stream(
+                "session/follow",
+                json!({
+                    "request": {
+                        "address": { "kind": "session", "sessionId": session_id },
+                        "assistantStream": true,
+                        "maxMessages": 2
+                    }
+                }),
+            )
+            .await?;
+        self.follow_streams
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), stream_id.clone());
+        Ok(stream_id)
+    }
+
+    pub fn forget_follow_session(&self, session_id: &str) {
+        self.follow_streams.lock().unwrap().remove(session_id);
+    }
+
+    pub async fn session_activity(&self) -> Result<Vec<DshSessionSummary>, String> {
+        let val = self
+            .call_unary("session/list", json!({ "_request": {} }))
+            .await?;
+        if !(val.is_array() || val["sessions"].is_array() || val["items"].is_array()) {
+            return Err("DSH 桌面端未返回有效的会话列表".to_string());
+        }
+        Ok(parse_session_list(&val, usize::MAX))
+    }
+
+    pub async fn session_list(&self, limit: usize) -> Result<Vec<DshSessionSummary>, String> {
+        Ok(self
+            .session_activity()
+            .await?
+            .into_iter()
+            .filter(|s| !s.is_subagent)
+            .take(limit)
+            .collect())
+    }
+
+    pub async fn session_create(
+        &self,
+        workspace_id: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<String, String> {
+        let req = if let Some(wid) = workspace_id.filter(|s| !s.trim().is_empty()) {
+            json!({ "workspaceId": wid.trim() })
+        } else if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
+            json!({ "cwd": c.trim() })
+        } else {
+            json!({})
+        };
+        let val = self
+            .call_unary("session/create", json!({ "request": req }))
+            .await?;
+        val["sessionId"]
+            .as_str()
+            .or_else(|| val["id"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("DSH 桌面端 session/create 未返回 sessionId: {val}"))
+    }
+
+    pub async fn session_prompt(&self, session_id: &str, text: &str) -> Result<Value, String> {
+        let request_id = format!("chaobot-{}", Uuid::new_v4().simple());
+        self.call_unary(
+            "session/prompt",
+            json!({
+                "request": {
+                    "requestId": request_id,
+                    "sessionId": session_id,
+                    "mode": "queue",
+                    "content": [{ "type": "text", "text": text }]
+                }
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_cancel(&self, session_id: &str) -> Result<Value, String> {
+        self.call_unary(
+            "session/cancel",
+            json!({ "request": { "sessionId": session_id } }),
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn reply_approval(
+        &self,
+        event_id: &str,
+        approved: bool,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        let client_id = self
+            .connection_info()
+            .await
+            .map(|(cid, _)| cid)
+            .ok_or_else(|| "DSH 桌面端未连接".to_string())?;
+        let outcome = if approved {
+            json!({
+                "kind": "result",
+                "value": { "decision": "allow", "approved": true }
+            })
+        } else {
+            json!({
+                "kind": "rejected",
+                "error": {
+                    "name": "ApprovalDenied",
+                    "message": reason.unwrap_or("用户在 ChaoBot 拒绝了该操作"),
+                    "code": "APPROVAL_DENIED"
+                }
+            })
+        };
+        let _ = self
+            .call_unary(
+                "$events/result",
+                json!({
+                    "clientId": client_id,
+                    "eventId": event_id,
+                    "outcome": outcome,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+pub struct DshTurnOutcome {
+    pub session_id: String,
+    pub reply: String,
+    pub thinking: Option<String>,
+    pub terminal_tail: Vec<String>,
+}
+
+/// Execute a single user turn against the connected DSH Desktop session via reverse WebSocket bridge.
+pub async fn run_dsh_desktop_turn(
+    bridge: &Arc<DshDesktopBridge>,
+    prompt: &str,
+    working_dir: &str,
+    existing_session_id: Option<&str>,
+    timeout_secs: u64,
+) -> Result<DshTurnOutcome, String> {
+    if !bridge.is_connected() {
+        return Err(
+            "DSH 桌面端尚未连接。请先打开 DSH Desktop 并启用 `dsh-bot-desktop-bridge` 桥接插件（详见「设置 → DSH 桌面端」）。"
+                .to_string(),
+        );
+    }
+
+    // Match an existing DSH Desktop workspace when possible so DSH Desktop groups the session cleanly.
+    let workspaces = bridge.workspaces_snapshot().await;
+    let matched_ws_id = workspaces
+        .iter()
+        .find(|w| same_path(&w.path, working_dir))
+        .map(|w| w.id.clone());
+
+    let session_id = match existing_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("dsh_t-"))
+    {
+        Some(existing) => existing.to_string(),
+        None => {
+            let cwd_arg = if !working_dir.trim().is_empty() && Path::new(working_dir).is_dir() {
+                Some(working_dir)
+            } else {
+                None
+            };
+            bridge
+                .session_create(matched_ws_id.as_deref(), cwd_arg)
+                .await?
+        }
+    };
+
+    let follow_stream_id = bridge.ensure_follow_session(&session_id).await?;
+    let mut rx = bridge.subscribe();
+
+    let mut tail = vec![format!(
+        "[{}] 已连接 DSH 桌面端会话 {}",
+        chrono::Local::now().format("%H:%M:%S"),
+        session_id
+    )];
+
+    bridge.session_prompt(&session_id, prompt).await?;
+
+    let dur = if timeout_secs == 0 {
+        Duration::from_secs(1800)
+    } else {
+        Duration::from_secs(timeout_secs)
+    };
+
+    let wait_res = tokio::time::timeout(dur, async {
+        let mut accumulated = String::new();
+        let mut thinking_chunks = Vec::<String>::new();
+        let mut last_final_text = String::new();
+        let mut last_final_thinking: Option<String> = None;
+
+        loop {
+            match rx.recv().await {
+                Ok(DshBridgeEvent::StreamItem { stream_id, value })
+                    if stream_id == follow_stream_id =>
+                {
+                    let rec_type = value["type"].as_str().unwrap_or("");
+                    if matches!(rec_type, "baseline" | "snapshot" | "opening") {
+                        continue;
+                    }
+                    let inner = if rec_type == "event" && value["event"].is_object() {
+                        &value["event"]
+                    } else if value["chunk"].is_object() {
+                        &value["chunk"]
+                    } else {
+                        &value
+                    };
+                    let kind = inner["type"]
+                        .as_str()
+                        .or_else(|| inner["kind"].as_str())
+                        .unwrap_or("");
+
+                    match kind {
+                        "assistant/live-chunk" | "text-delta" => {
+                            if let Some(delta) = extract_delta(inner).or_else(|| extract_delta(&value)) {
+                                accumulated.push_str(&delta);
+                            } else if let Some(snap) = extract_snapshot(inner) {
+                                accumulated = snap;
+                            }
+                        }
+                        "thinking-delta" | "reasoning-delta" => {
+                            if let Some(delta) = inner["delta"]
+                                .as_str()
+                                .or_else(|| inner["text"].as_str())
+                                .or_else(|| inner["thinking"].as_str())
+                            {
+                                thinking_chunks.push(delta.to_string());
+                            }
+                        }
+                        "tool/call" => {
+                            let tool_name = inner["name"]
+                                .as_str()
+                                .or_else(|| inner["toolName"].as_str())
+                                .or_else(|| inner["data"]["name"].as_str())
+                                .unwrap_or("tool");
+                            tail.push(format!(
+                                "[{}] dsh> 调用工具: {tool_name}",
+                                chrono::Local::now().format("%H:%M:%S")
+                            ));
+                        }
+                        "assistant/message" => {
+                            let (txt, thk) = extract_assistant_parts(inner);
+                            if !txt.trim().is_empty() {
+                                last_final_text = txt;
+                            }
+                            if let Some(t) = thk {
+                                last_final_thinking = Some(t);
+                            }
+                        }
+                        "turn/end" => {
+                            let err_msg = inner["reason"]["error"]["message"]
+                                .as_str()
+                                .or_else(|| inner["data"]["reason"]["error"]["message"].as_str());
+                            if let Some(err) = err_msg {
+                                return Err(format!("DSH 桌面端执行中断：{err}"));
+                            }
+                            let raw_reply = if !last_final_text.trim().is_empty() {
+                                last_final_text
+                            } else if !accumulated.trim().is_empty() {
+                                accumulated
+                            } else {
+                                "DSH 桌面端已完成本轮执行。".to_string()
+                            };
+                            let combined_thinking = last_final_thinking.or_else(|| {
+                                let joined = thinking_chunks.join("");
+                                let trimmed = joined.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.to_string())
+                                }
+                            });
+                            tail.push(format!(
+                                "[{}] dsh> 本轮执行完成",
+                                chrono::Local::now().format("%H:%M:%S")
+                            ));
+                            return Ok((raw_reply, combined_thinking));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(DshBridgeEvent::StreamEnded { stream_id, error })
+                    if stream_id == follow_stream_id =>
+                {
+                    bridge.forget_follow_session(&session_id);
+                    if let Some(err) = error {
+                        return Err(format!("DSH 桌面端会话流异常结束：{err}"));
+                    }
+                    let raw_reply = if !last_final_text.trim().is_empty() {
+                        last_final_text
+                    } else if !accumulated.trim().is_empty() {
+                        accumulated
+                    } else {
+                        "DSH 桌面端会话流已结束。".to_string()
+                    };
+                    return Ok((raw_reply, last_final_thinking));
+                }
+                Ok(DshBridgeEvent::Disconnected { reason }) => {
+                    return Err(format!("DSH 桌面端桥接断开：{reason}"));
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err("DSH 桌面端事件流已关闭".to_string());
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    match wait_res {
+        Ok(Ok((raw_reply, raw_thinking))) => {
+            let (clean_reply, extracted_thinking) =
+                crate::backend::llm::split_thinking_and_content(&raw_reply, raw_thinking.as_deref());
+            Ok(DshTurnOutcome {
+                session_id,
+                reply: if clean_reply.trim().is_empty() {
+                    "DSH 桌面端已完成本轮执行。".to_string()
+                } else {
+                    clean_reply
+                },
+                thinking: extracted_thinking,
+                terminal_tail: tail,
+            })
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(format!(
+            "DSH 桌面端执行超时（已超过 {} 秒），可在 DSH Desktop 客户端中查看会话 `{session_id}`。",
+            dur.as_secs()
+        )),
+    }
+}
+
+pub fn resolve_dsh_home() -> PathBuf {
+    if let Ok(env_val) = std::env::var("DSH_HOME") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(base) = directories::BaseDirs::new() {
+        return base.home_dir().join(".dsh");
+    }
+    PathBuf::from(".dsh")
+}
+
+/// Read `$DSH_HOME/dsh-bot/app-config.json` (used by `packages/dsh-desktop-bridge`) if present.
+pub fn read_dsh_bridge_file_config() -> (u16, String) {
+    let cfg_path = resolve_dsh_home().join("dsh-bot").join("app-config.json");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let port = val["mcp"]["port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(3091);
+            let token = val["mcp"]["token"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            return (port, token);
+        }
+    }
+    (3091, String::new())
+}
+
+/// Sync bridge port/token into `$DSH_HOME/dsh-bot/app-config.json` while preserving other fields,
+/// so `dsh-bot-desktop-bridge` inside DSH Desktop connects automatically.
+pub fn sync_dsh_bridge_file_config(port: u16, token: &str) {
+    let dir = resolve_dsh_home().join("dsh-bot");
+    let cfg_path = dir.join("app-config.json");
+    let _ = std::fs::create_dir_all(&dir);
+
+    let mut root = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+
+    if !root["mcp"].is_object() {
+        root["mcp"] = json!({});
+    }
+    root["mcp"]["enabled"] = json!(true);
+    root["mcp"]["port"] = json!(port);
+    root["mcp"]["token"] = json!(token.trim());
+
+    if let Ok(serialized) = serde_json::to_string_pretty(&root) {
+        let tmp = dir.join("app-config.tmp.json");
+        if std::fs::write(&tmp, serialized).is_ok() {
+            let _ = std::fs::rename(&tmp, &cfg_path);
+        }
+    }
+}
+
+pub fn resolve_bridge_plugin_path_hint() -> String {
+    let candidates = [
+        std::env::current_dir().ok().map(|d| d.join("packages").join("dsh-desktop-bridge")),
+        std::env::current_dir()
+            .ok()
+            .and_then(|d| d.parent().map(|p| p.join("packages").join("dsh-desktop-bridge"))),
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.join("packages").join("dsh-desktop-bridge"))),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if cand.join("package.json").is_file() {
+            return cand.to_string_lossy().to_string();
+        }
+    }
+    "<仓库路径>\\packages\\dsh-desktop-bridge".to_string()
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na == nb
+}
+
+fn extract_delta(v: &Value) -> Option<String> {
+    if let Some(s) = v["delta"].as_str() {
+        return Some(s.to_string());
+    }
+    if v["type"].as_str() == Some("text-delta") || v["kind"].as_str() == Some("text-delta") {
+        if let Some(s) = v["text"].as_str() {
+            return Some(s.to_string());
+        }
+    }
+    if v["event"]["type"].as_str() == Some("text-delta") {
+        if let Some(s) = v["event"]["text"].as_str() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_snapshot(v: &Value) -> Option<String> {
+    if let Some(s) = v["text"].as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(s) = v["content"].as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = v["content"].as_array() {
+        let joined: String = arr
+            .iter()
+            .filter_map(|b| {
+                if let Some(s) = b.as_str() {
+                    Some(s)
+                } else if b["type"].as_str() == Some("text") {
+                    b["text"].as_str()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+pub fn extract_assistant_parts(event: &Value) -> (String, Option<String>) {
+    let msg = if event["message"].is_object() {
+        &event["message"]
+    } else if event["data"]["message"].is_object() {
+        &event["data"]["message"]
+    } else {
+        event
+    };
+
+    let mut thinking_parts: Vec<String> = Vec::new();
+    if let Some(r) = msg["reasoning_content"]
+        .as_str()
+        .or_else(|| msg["reasoning"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        thinking_parts.push(r.to_string());
+    }
+
+    if let Some(s) = msg["content"].as_str() {
+        let thinking = if thinking_parts.is_empty() {
+            None
+        } else {
+            Some(thinking_parts.join("\n\n"))
+        };
+        return (s.to_string(), thinking);
+    }
+
+    if let Some(arr) = msg["content"].as_array() {
+        let mut text_parts: Vec<&str> = Vec::new();
+        for b in arr {
+            if let Some(s) = b.as_str() {
+                text_parts.push(s);
+            } else {
+                match b["type"].as_str() {
+                    Some("text") => {
+                        if let Some(s) = b["text"].as_str() {
+                            text_parts.push(s);
+                        }
+                    }
+                    Some("thinking") | Some("reasoning") => {
+                        if let Some(s) = b["thinking"]
+                            .as_str()
+                            .or_else(|| b["reasoning"].as_str())
+                            .or_else(|| b["text"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            thinking_parts.push(s.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let thinking = if thinking_parts.is_empty() {
+            None
+        } else {
+            Some(thinking_parts.join("\n\n"))
+        };
+        return (text_parts.join(""), thinking);
+    }
+
+    let text = event["text"].as_str().unwrap_or("").to_string();
+    let thinking = if thinking_parts.is_empty() {
+        None
+    } else {
+        Some(thinking_parts.join("\n\n"))
+    };
+    (text, thinking)
+}
+
+fn parse_workspace_entry(w: &Value) -> Option<DshWorkspaceInfo> {
+    let path = w["path"]
+        .as_str()
+        .or_else(|| w["cwd"].as_str())
+        .or_else(|| w["root"].as_str())?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    let id = w["workspaceId"]
+        .as_str()
+        .or_else(|| w["id"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(path)
+        .to_string();
+    let name = w["title"]
+        .as_str()
+        .or_else(|| w["name"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path)
+                .to_string()
+        });
+    Some(DshWorkspaceInfo {
+        id,
+        name,
+        path: path.to_string(),
+    })
+}
+
+/// Apply one DSH 0.3.x `workspace/follow` frame (`baseline`/`replace`/`upsert`/`remove`/`order`).
+pub fn apply_workspace_follow_frame(list: &mut Vec<DshWorkspaceInfo>, frame: &Value) {
+    match frame["type"].as_str() {
+        Some("baseline") | Some("replace") => {
+            if let Some(arr) = frame["value"]["items"]
+                .as_array()
+                .or_else(|| frame["value"]["workspaces"].as_array())
+                .or_else(|| frame["items"].as_array())
+                .or_else(|| frame["workspaces"].as_array())
+            {
+                *list = arr.iter().filter_map(parse_workspace_entry).collect();
+            }
+        }
+        Some("upsert") => {
+            if let Some(entry) = parse_workspace_entry(&frame["workspace"]) {
+                if let Some(existing) = list.iter_mut().find(|w| w.id == entry.id) {
+                    *existing = entry;
+                } else {
+                    list.push(entry);
+                }
+            }
+        }
+        Some("remove") => {
+            if let Some(wid) = frame["workspaceId"]
+                .as_str()
+                .or_else(|| frame["id"].as_str())
+            {
+                list.retain(|w| w.id != wid);
+            }
+        }
+        Some("order") => {
+            if let Some(ids) = frame["workspaceIds"].as_array() {
+                let mut remaining = std::mem::take(list);
+                let mut ordered = Vec::with_capacity(remaining.len());
+                for id_val in ids {
+                    if let Some(id) = id_val.as_str() {
+                        if let Some(pos) = remaining.iter().position(|w| w.id == id) {
+                            ordered.push(remaining.remove(pos));
+                        }
+                    }
+                }
+                ordered.extend(remaining);
+                *list = ordered;
+            }
+        }
+        Some("archived") | Some("pinned") => {}
+        None => {
+            if let Some(arr) = frame["value"]["items"]
+                .as_array()
+                .or_else(|| frame["value"]["workspaces"].as_array())
+                .or_else(|| frame["items"].as_array())
+                .or_else(|| frame["workspaces"].as_array())
+            {
+                *list = arr.iter().filter_map(parse_workspace_entry).collect();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn session_id(value: &Value) -> Option<&str> {
+    value["sessionId"]
+        .as_str()
+        .or_else(|| value["id"].as_str())
+        .filter(|id| !id.is_empty())
+}
+
+pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
+    let arr = val["sessions"]
+        .as_array()
+        .or_else(|| val["items"].as_array())
+        .or_else(|| val.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    let mut catalog = HashMap::new();
+    for parent in arr {
+        let Some(parent_id) = session_id(parent) else {
+            continue;
+        };
+        if let Some(items) = parent["projections"]["values"]["subagentCatalog"].as_array() {
+            for child in items {
+                if let Some(id) = session_id(child) {
+                    catalog.insert(id, (parent_id, child["label"].as_str()));
+                }
+            }
+        }
+    }
+
+    arr.iter()
+        .filter_map(|s| {
+            let id = session_id(s)?;
+            let values = &s["projections"]["values"];
+            let parent = catalog.get(id);
+            let is_subagent = match s["origin"].as_str() {
+                Some(origin) => origin == "subagent",
+                None => parent.is_some() || values["subagent"].is_object(),
+            };
+            let parent_session_id = if is_subagent {
+                s["parentSessionId"]
+                    .as_str()
+                    .or_else(|| parent.map(|p| p.0))
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let label = if is_subagent {
+                [parent.and_then(|p| p.1), values["subagent"]["label"].as_str()]
+                    .into_iter()
+                    .flatten()
+                    .find(|v| !v.trim().is_empty())
+            } else {
+                None
+            };
+            let title = [label, values["title"].as_str(), s["title"].as_str()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|v| !matches!(*v, "" | "（无标题）" | "无标题"))
+                .unwrap_or(if is_subagent { "协作任务" } else { "新对话" })
+                .to_string();
+            let updated_at = s["updatedAt"]
+                .as_str()
+                .or_else(|| s["lastActivityAt"].as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    s["updatedAt"]
+                        .as_i64()
+                        .and_then(DateTime::from_timestamp_millis)
+                        .map(|dt| dt.to_rfc3339())
+                });
+            Some(DshSessionSummary {
+                id: id.to_string(),
+                title,
+                is_subagent,
+                parent_session_id,
+                permission_preset: values["permissions"]["currentValue"]
+                    .as_str()
+                    .map(str::to_string),
+                plan_mode: values["plan"]["active"].as_bool(),
+                plan_pending: values["plan"]["pending"].as_bool().unwrap_or(false),
+                cwd: values["workingDirectory"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| s["cwd"].as_str())
+                    .or_else(|| s["projectPath"].as_str())
+                    .map(str::to_string),
+                updated_at,
+                active: s["running"]
+                    .as_bool()
+                    .or_else(|| s["active"].as_bool())
+                    .unwrap_or(false),
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dsh_desktop_session_list_and_subagents() {
+        let sample = json!({
+            "items": [
+                {
+                    "sessionId": "session-abc",
+                    "cwd": "E:\\dsh-bot",
+                    "updatedAt": 1797692631000i64,
+                    "running": true,
+                    "projections": {
+                        "values": {
+                            "title": "修复切换工作目录的 bug",
+                            "subagentCatalog": [{"id": "child-1", "label": "排查子任务"}]
+                        }
+                    }
+                },
+                {
+                    "sessionId": "child-1",
+                    "origin": "subagent",
+                    "parentSessionId": "session-abc",
+                    "running": true
+                }
+            ]
+        });
+        let list = parse_session_list(&sample, 10);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].title, "修复切换工作目录的 bug");
+        assert!(list[0].active);
+        assert!(!list[0].is_subagent);
+        assert_eq!(list[1].title, "排查子任务");
+        assert!(list[1].is_subagent);
+        assert_eq!(list[1].parent_session_id.as_deref(), Some("session-abc"));
+    }
+
+    #[test]
+    fn applies_workspace_follow_frames() {
+        let mut list = Vec::new();
+        apply_workspace_follow_frame(
+            &mut list,
+            &json!({
+                "type": "baseline",
+                "value": {
+                    "items": [
+                        { "workspaceId": "ws-1", "path": "E:\\dsh-bot", "title": "dsh-bot" }
+                    ]
+                }
+            }),
+        );
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "dsh-bot");
+    }
+
+    #[test]
+    fn separates_thinking_and_text_in_dsh_assistant_message() {
+        let ev = json!({
+            "message": {
+                "content": [
+                    { "type": "thinking", "thinking": "internal plan" },
+                    { "type": "text", "text": "最终结果" }
+                ]
+            }
+        });
+        let (text, thinking) = extract_assistant_parts(&ev);
+        assert_eq!(text, "最终结果");
+        assert_eq!(thinking.as_deref(), Some("internal plan"));
+    }
+}

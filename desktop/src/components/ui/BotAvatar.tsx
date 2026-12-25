@@ -11,8 +11,6 @@ interface BotAvatarProps {
 
 const DEFAULT_Q_AVATAR_BY_KIND: Record<"chaobot" | WorkerKind, string> = {
   chaobot: "whale-controller",
-  claude: "pink-whale-engineer",
-  codex: "black-fox-terminal",
   dsh: "penguin-detective",
 };
 
@@ -24,8 +22,8 @@ export function BotAvatar({ kind, avatarId, size = "md", className }: BotAvatarP
       ? "h-9 w-9 rounded-[12px]"
       : "h-7 w-7 rounded-[9px]";
 
-  const avatar = resolveAvatar(avatarId ?? DEFAULT_Q_AVATAR_BY_KIND[kind]);
-  const ringColor = kind === "chaobot" ? "var(--accent)" : WORKER_META[kind].color;
+  const avatar = resolveAvatar(avatarId ?? DEFAULT_Q_AVATAR_BY_KIND[kind] ?? "penguin-detective");
+  const ringColor = kind === "chaobot" ? "var(--accent)" : (WORKER_META[kind] ?? WORKER_META.dsh).color;
 
   return (
     <div
