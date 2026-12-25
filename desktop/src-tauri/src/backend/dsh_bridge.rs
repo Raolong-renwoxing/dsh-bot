@@ -589,6 +589,17 @@ impl DshDesktopBridge {
         Ok(parse_session_list(&val, usize::MAX))
     }
 
+    pub async fn transcript(&self, id: &str) -> Result<String, String> {
+        let request = json!({"request": {
+            "address": {"kind":"session", "sessionId":id}, "maxMessages":32
+        }});
+        let page = match self.call_unary("session/events", request.clone()).await {
+            Ok(page) => page,
+            Err(_) => self.call_unary("session/page", request).await?,
+        };
+        render_transcript(&page)
+    }
+
     pub async fn session_list(&self, limit: usize) -> Result<Vec<DshSessionSummary>, String> {
         Ok(self
             .session_activity()
@@ -961,20 +972,64 @@ pub fn sync_dsh_bridge_file_config(port: u16, token: &str) {
 
 pub fn resolve_bridge_plugin_path_hint() -> String {
     let candidates = [
-        std::env::current_dir().ok().map(|d| d.join("packages").join("dsh-desktop-bridge")),
         std::env::current_dir()
             .ok()
-            .and_then(|d| d.parent().map(|p| p.join("packages").join("dsh-desktop-bridge"))),
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|p| p.join("packages").join("dsh-desktop-bridge"))),
+            .map(|d| d.join("packages").join("dsh-desktop-bridge")),
+        std::env::current_dir().ok().and_then(|d| {
+            d.parent()
+                .map(|p| p.join("packages").join("dsh-desktop-bridge"))
+        }),
+        std::env::current_exe().ok().and_then(|e| {
+            e.parent()
+                .map(|p| p.join("packages").join("dsh-desktop-bridge"))
+        }),
     ];
     for cand in candidates.into_iter().flatten() {
         if cand.join("package.json").is_file() {
             return cand.to_string_lossy().to_string();
         }
     }
-    "<仓库路径>\\packages\\dsh-desktop-bridge".to_string()
+    #[cfg(test)]
+    return "test-plugin".into();
+    #[cfg(not(test))]
+    bundled_plugin()
+}
+
+#[cfg(not(test))]
+fn bundled_plugin() -> String {
+    // Portable builds have no source checkout. Materialize the bundled plugin once.
+    static PLUGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PLUGIN
+        .get_or_init(|| {
+            let dir = super::state::resolve_data_dir().join("chaobot-bridge-0.2.0");
+            let files = [
+                (
+                    "index.js",
+                    include_str!("../../../../packages/dsh-desktop-bridge/index.js"),
+                ),
+                (
+                    "package.json",
+                    include_str!("../../../../packages/dsh-desktop-bridge/package.json"),
+                ),
+                (
+                    "cordis.patch.yml",
+                    include_str!("../../../../packages/dsh-desktop-bridge/cordis.patch.yml"),
+                ),
+            ];
+            if std::fs::create_dir_all(&dir).is_err()
+                || files.iter().any(|(name, content)| {
+                    let path = dir.join(name);
+                    if path.exists() {
+                        return std::fs::read_to_string(path).as_deref().ok() != Some(*content);
+                    }
+                    std::fs::write(path, content).is_err()
+                })
+            {
+                return "无法准备 DSH 插件，请检查本机 ChaoBot 数据目录".into();
+            }
+            dir.to_string_lossy().into_owned()
+        })
+        .clone()
 }
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -1196,6 +1251,61 @@ pub fn apply_workspace_follow_frame(list: &mut Vec<DshWorkspaceInfo>, frame: &Va
         }
         _ => {}
     }
+}
+
+// Only surface text belongs in the supervisor transcript. Never include tool inputs,
+// results, internal reasoning or events replaced by later edits.
+fn render_transcript(page: &Value) -> Result<String, String> {
+    let records = page["records"]
+        .as_array()
+        .ok_or("无法识别 DSH 历史记录格式")?;
+    let mut lines: Vec<(u64, String)> = Vec::new();
+    for record in records {
+        let e = &record["event"];
+        let op = &e["surfaceOp"];
+        if op["op"] == "replace" {
+            if let (Some(a), Some(b)) = (op["startSeq"].as_u64(), op["endSeq"].as_u64()) {
+                lines.retain(|(n, _)| !(a..=b).contains(n));
+            }
+        }
+        let (role, msg) = match e["type"].as_str() {
+            Some("user/message")
+                if e["data"]["source"]["kind"]
+                    .as_str()
+                    .is_none_or(|kind| kind == "user") =>
+            {
+                ("用户", &e["data"])
+            }
+            Some("assistant/message") => ("DSH", e),
+            _ => continue,
+        };
+        let (text, _) = extract_assistant_parts(msg);
+        let text = if role == "DSH" {
+            super::llm::split_thinking_and_content(&text, None).0
+        } else {
+            text
+        };
+        if !text.trim().is_empty() {
+            lines.push((
+                e["seq"].as_u64().unwrap_or_default(),
+                format!("**{role}**\n\n{}", text.trim()),
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return Ok("这段 DSH 历史中没有可显示的文字消息。".into());
+    }
+    let text = lines
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let start = text.ceil_char_boundary(text.len().saturating_sub(24000));
+    Ok(if start > 0 || page["hasMore"] == true {
+        format!("（仅显示最近的对话）\n\n{}", &text[start..])
+    } else {
+        text
+    })
 }
 
 fn session_id(value: &Value) -> Option<&str> {

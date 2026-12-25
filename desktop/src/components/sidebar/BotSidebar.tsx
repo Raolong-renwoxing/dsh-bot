@@ -3,6 +3,7 @@ import {
   Archive,
   ChevronDown,
   Command,
+  RefreshCw,
   Moon,
   Plus,
   Settings,
@@ -15,6 +16,7 @@ import { BotAvatar } from "@/components/ui/BotAvatar";
 import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
 import { useEyeCareTheme } from "@/lib/theme";
 import { cn, formatRelativeTime, WORKER_META } from "@/lib/utils";
+import { apiClient } from "@/services/api";
 import { useChaoBot } from "@/store/useChaoBotStore";
 import type { TaskStatus, WorkerTask } from "@/types/chaobot";
 
@@ -41,6 +43,12 @@ interface BotSidebarProps {
 export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
   const {
     config,
+    dshBridge,
+    dshSessions,
+    dshSessionsError,
+    refreshDshSessions,
+    messagesBySession,
+    connectionMode,
     activeView,
     activeSessionId,
     selectSession,
@@ -80,6 +88,29 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
     [toolServices]
   );
 
+  const [filter, setFilter] = useState("");
+  const [readError, setReadError] = useState("");
+  const [reading, setReading] = useState(false);
+  const sessions = dshSessions.filter((s) => !s.isSubagent &&
+    [s.title, s.id, s.cwd].some((v) => v?.toLowerCase().includes(filter.toLowerCase())));
+  const wecomThreads = Object.entries(messagesBySession)
+    .filter(([id, messages]) => id.startsWith("wecom:") && messages.length)
+    .sort(([, a], [, b]) => b[b.length - 1].createdAt.localeCompare(a[a.length - 1].createdAt));
+  const wecomOnline = health.services.some((s) => s.id === "wecom" && s.latencyMs != null);
+
+  const readSession = async (id: string) => {
+    setReadError("");
+    setReading(true);
+    selectSession("chaobot");
+    try {
+      await apiClient.sendChatMessage("chaobot", "查看 DSH 对话 " + id);
+    } catch {
+      setReadError("读取失败，请检查本机服务");
+    } finally {
+      setReading(false);
+    }
+  };
+
   const isMasterSelected = activeView === "chat" && activeSessionId === "chaobot";
 
   return (
@@ -101,7 +132,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
             </span>
             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--emerald-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--emerald)]">
               <Wifi className="h-2.5 w-2.5" />
-              {config.wecom.enabled ? "企微已启用" : "仅本机"}
+              {config.wecom.enabled ? wecomOnline ? "企微在线" : "企微未连接" : "仅本机"}
             </span>
           </div>
           <button
@@ -173,6 +204,53 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
               ))}
             </div>
           </div>
+        )}
+
+        {connectionMode === "live" && (
+          <section className="my-3 text-[12px] text-[var(--on-surface-variant)]">
+            <div className="flex items-center justify-between px-2">
+              <span>DSH 对话</span>
+              <button title="刷新 DSH 对话" className="rounded-md p-1.5 hover:bg-[var(--surface-high)]"
+                onClick={() => { setReadError(""); dshBridge.connected ? refreshDshSessions() : openSettings("tools"); }}>
+                <RefreshCw size={13} />
+              </button>
+            </div>
+            {!dshBridge.connected ? (
+              <button className="px-2 py-1 text-[var(--accent)]" onClick={() => openSettings("tools")}>连接 DSH 桌面端</button>
+            ) : (
+              <>
+                <input aria-label="搜索 DSH 对话" value={filter} onChange={(e) => setFilter(e.target.value)}
+                  placeholder="搜索标题、目录或会话 ID" className="my-1 w-full rounded-lg bg-[var(--surface-input)] px-2 py-1.5" />
+                <div className="max-h-52 overflow-y-auto">
+                  {sessions.map((s) => (
+                    <button key={s.id} type="button" title={"在主对话中读取最近消息 · " + (s.cwd || s.id)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left hover:bg-[var(--surface-high)]"
+                      disabled={reading} onClick={() => void readSession(s.id)}>
+                      <StatusDot variant={s.active ? "running" : "muted"} />
+                      <span className="truncate">{s.title}</span>
+                    </button>
+                  ))}
+                  {!sessions.length && !dshSessionsError && <p className="p-2">{filter ? "没有匹配的会话" : "暂无会话，可点击刷新"}</p>}
+                </div>
+                {(readError || dshSessionsError) && <p role="alert" className="p-2 text-[var(--amber)]">{readError || dshSessionsError}</p>}
+              </>
+            )}
+          </section>
+        )}
+
+        {wecomThreads.length > 0 && (
+          <section className="my-3 text-xs text-[var(--on-surface-variant)]">
+            <p className="px-2 py-1">企业微信 · 会话记录</p>
+            <div className="max-h-40 overflow-y-auto">
+              {wecomThreads.map(([id, messages]) => (
+                <button key={id} onClick={() => selectSession(id)}
+                  className={cn("block w-full truncate rounded-lg px-2 py-2 text-left hover:bg-[var(--surface-high)]",
+                    id === activeSessionId && "bg-[var(--surface-active)]")}>
+                  {messages[0].content}
+                </button>
+              ))}
+            </div>
+          </section>
         )}
 
         {/* Active Worker Sessions */}

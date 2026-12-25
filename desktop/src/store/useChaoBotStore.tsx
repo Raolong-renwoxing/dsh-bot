@@ -110,7 +110,8 @@ interface ChaoBotContextValue {
     secret?: string;
   }) => Promise<ConnectivityTestResult>;
   rescanTools: () => Promise<ToolScanItem[]>;
-  refreshDshSessions: () => Promise<DshSessionSummary[]>;
+  refreshDshSessions: () => void;
+  dshSessionsError: string;
   disconnectDsh: () => Promise<void>;
   saveConfig: (payload: ConfigUpdatePayload) => Promise<{ ok: boolean; message: string }>;
   reconnectDaemon: () => Promise<void>;
@@ -134,6 +135,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const [config, setConfig] = useState<MaskedConfig>(initial.config);
   const [toolScans, setToolScans] = useState<ToolScanItem[]>(initial.toolScans);
   const [dshBridge, setDshBridge] = useState<DshBridgeStatus>(initial.dshBridge);
+  const [dshSessionsError, setDshSessionsError] = useState("");
   const [dshSessions, setDshSessions] = useState<DshSessionSummary[]>(initial.dshSessions);
   const [tasks, setTasks] = useState<WorkerTask[]>(initial.tasks);
   const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>(
@@ -196,6 +198,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           setHealth({ ...boot.health, mode: "live" });
           setConfig(boot.config);
           setToolScans(boot.toolScans);
+          setDshSessions([]);
           if (boot.dshBridge) {
             setDshBridge(boot.dshBridge);
           }
@@ -206,14 +209,6 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           setActivities(boot.activities);
           setDaemonLogs(boot.daemonLogs);
           setConnectionMode("live");
-
-          if (boot.dshBridge?.connected) {
-            void apiClient.fetchDshSessions().then((res) => {
-              if (res.ok) setDshSessions(res.sessions);
-            }).catch(() => {});
-          } else {
-            setDshSessions([]);
-          }
 
           if (!boot.config.isConfigured) {
             setWizardMode(true);
@@ -291,6 +286,37 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const [refreshIndex, setRefreshIndex] = useState(0);
+  const refreshDshSessions = useCallback(() => setRefreshIndex((i) => i + 1), []);
+  useEffect(() => {
+    if (connectionMode !== "live") return;
+    setDshSessionsError("");
+    if (!dshBridge.connected) {
+      setDshSessions([]);
+      return;
+    }
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await apiClient.fetchDshSessions();
+        if (cancelled) return;
+        if (!res.ok || !Array.isArray(res.sessions)) {
+          setDshSessionsError(res.error || "无法读取会话，请检查桥接插件");
+          return;
+        }
+        setDshSessionsError("");
+        setDshSessions(res.sessions);
+      } catch {
+        if (!cancelled) setDshSessionsError("读取超时，请刷新重试");
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 30000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [connectionMode, dshBridge, refreshIndex]);
+
   // Live WebSocket subscription when connected to embedded Rust backend
   useEffect(() => {
     if (connectionMode !== "live") return;
@@ -302,13 +328,6 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         const bridge = evt.dshBridge ?? (evt as { dsh_bridge?: DshBridgeStatus }).dsh_bridge;
         if (typeof bridge?.connected !== "boolean" || !Array.isArray(bridge.workspaces)) return;
         setDshBridge(bridge);
-        if (bridge.connected) {
-          void apiClient.fetchDshSessions().then((res) => {
-            if (res.ok) setDshSessions(res.sessions);
-          }).catch(() => {});
-        } else {
-          setDshSessions([]);
-        }
       } else if (evt.type === "message_added") {
         appendMessage(evt.message.sessionId, evt.message);
       } else if (evt.type === "task_updated") {
@@ -765,12 +784,6 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       ]);
       setToolScans(scanned);
       setDshBridge(bridgeStatus);
-      if (bridgeStatus.connected) {
-        const sessRes = await apiClient.fetchDshSessions().catch(() => null);
-        if (sessRes?.ok) setDshSessions(sessRes.sessions);
-      } else {
-        setDshSessions([]);
-      }
       pushToast({ tone: "success", title: "DSH 桌面端桥接状态已刷新" });
       return scanned;
     }
@@ -778,23 +791,6 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     pushToast({ tone: "success", title: "DSH 桌面端状态已刷新" });
     return toolScans;
   }, [connectionMode, pushToast, toolScans]);
-
-  const refreshDshSessions = useCallback(async () => {
-    if (connectionMode === "live") {
-      try {
-        const res = await apiClient.fetchDshSessions();
-        if (res.ok) {
-          setDshSessions(res.sessions);
-          return res.sessions;
-        }
-        setDshSessions([]);
-        return [];
-      } catch {
-        return [];
-      }
-    }
-    return dshSessions;
-  }, [connectionMode, dshSessions]);
 
   const disconnectDsh = useCallback(async () => {
     if (connectionMode === "live") {
@@ -958,6 +954,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       testModel,
       testWeCom,
       rescanTools,
+      dshSessionsError,
       refreshDshSessions,
       disconnectDsh,
       saveConfig,
@@ -992,6 +989,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       openSettings,
       pendingApprovals,
       reconnectDaemon,
+      dshSessionsError,
       refreshDshSessions,
       rescanTools,
       restartDaemon,

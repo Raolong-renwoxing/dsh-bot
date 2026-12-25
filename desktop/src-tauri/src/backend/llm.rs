@@ -508,54 +508,6 @@ pub async fn call_router_json(
     }
 }
 
-pub async fn probe_wecom(bot_id: &str, secret: &str) -> ConnectivityTestResult {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{connect_async, tungstenite::Message};
-
-    let start = Instant::now();
-    let probe = async {
-        if bot_id.trim().is_empty() || secret.trim().is_empty() {
-            return Err("请填写 Bot ID 和 Secret ID");
-        }
-        let (mut ws, _) = connect_async("wss://openws.work.weixin.qq.com")
-            .await
-            .map_err(|_| "无法连接企业微信服务器，请检查网络")?;
-        let req_id = uuid::Uuid::new_v4().to_string();
-        let request = json!({
-            "cmd": "aibot_subscribe",
-            "headers": { "req_id": req_id },
-            "body": { "bot_id": bot_id.trim(), "secret": secret.trim() }
-        });
-        ws.send(Message::Text(request.to_string().into()))
-            .await
-            .map_err(|_| "无法发送机器人鉴权请求")?;
-        while let Some(Ok(frame)) = ws.next().await {
-            if let Message::Text(text) = frame {
-                let Ok(reply) = serde_json::from_str::<Value>(&text) else { continue };
-                if reply["headers"]["req_id"] != req_id {
-                    continue;
-                }
-                let _ = ws.close(None).await;
-                return if reply["errcode"] == 0 {
-                    Ok("机器人鉴权成功")
-                } else {
-                    Err("鉴权失败，请检查 Bot ID 和 Secret ID")
-                };
-            }
-        }
-        Err("企业微信连接已断开，请重试")
-    };
-    let result = tokio::time::timeout(Duration::from_secs(12), probe)
-        .await
-        .unwrap_or(Err("企业微信鉴权超时"));
-    ConnectivityTestResult {
-        ok: result.is_ok(),
-        latency_ms: start.elapsed().as_millis() as u64,
-        message: result.unwrap_or_else(|msg| msg).into(),
-        fix_hint: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

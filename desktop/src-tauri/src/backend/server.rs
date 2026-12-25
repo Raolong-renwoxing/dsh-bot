@@ -1,7 +1,7 @@
 use crate::backend::dsh_bridge::{
     run_dsh_desktop_turn, sync_dsh_bridge_file_config, DshSessionSummary,
 };
-use crate::backend::llm::{chat_with_supervisor, probe_model, probe_wecom};
+use crate::backend::llm::{chat_with_supervisor, probe_model};
 use crate::backend::models::{
     ActivityEvent, ApprovalRequest, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
     ExecutionStep, InlineErrorCardData, RoutineItem, StoredConfig, StoredModelConfig,
@@ -14,6 +14,7 @@ use crate::backend::tools::{
     cleanup_worktree, collect_git_diff, prepare_workspace, run_approved_shell_command,
     scan_dsh_desktop_tool,
 };
+use crate::backend::wecom::{probe_wecom, run as run_wecom};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -74,6 +75,7 @@ pub async fn start_loopback_server(state: Arc<BackendState>) {
     let addr = SocketAddr::from(([127, 0, 0, 1], 8787));
     match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
+            tokio::spawn(run_wecom(state.clone()));
             if let Err(err) = axum::serve(listener, app).await {
                 state
                     .push_log(format!("ERROR chaobot::server — 本地服务退出：{err}"))
@@ -130,7 +132,7 @@ async fn get_bridge_health(State(st): State<Arc<BackendState>>) -> impl IntoResp
     }))
 }
 
-async fn ws_dsh_bridge(
+pub(super) async fn ws_dsh_bridge(
     State(st): State<Arc<BackendState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
@@ -434,22 +436,27 @@ async fn post_test_wecom(
     State(st): State<Arc<BackendState>>,
     Json(body): Json<TestWeComBody>,
 ) -> impl IntoResponse {
-    let stored_secret = st.config.read().await.wecom.secret.clone();
+    let saved = st.config.read().await.wecom.clone();
     let effective_secret = body
         .secret
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or(stored_secret);
+        .unwrap_or_else(|| saved.secret.clone());
 
-    let res = probe_wecom(&body.bot_id, &effective_secret).await;
-    if res.ok {
-        *st.wecom_latency_ms.write().await = Some(res.latency_ms);
-        let health = st.build_health().await;
-        let _ = st.events_tx.send(WsServerEvent::HealthUpdate { health });
+    // A second subscription can displace the bot that is already receiving messages.
+    if saved.enabled && saved.bot_id == body.bot_id.trim() && saved.secret == effective_secret {
+        if let Some(latency_ms) = *st.wecom_latency_ms.read().await {
+            return Json(ConnectivityTestResult {
+                ok: true,
+                latency_ms,
+                message: "机器人已连接".into(),
+                fix_hint: None,
+            });
+        }
     }
-    Json(res)
+    Json(probe_wecom(&body.bot_id, &effective_secret).await)
 }
 
 async fn post_scan_tools(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
@@ -516,6 +523,21 @@ async fn post_session_message(
         error_card: None,
     })
     .await;
+
+    // A transcript request is read-only, including when its title contains an action verb.
+    if session_id == "chaobot" && !body.force_dispatch.unwrap_or(false) {
+        if let Some(query) = transcript_query(&content) {
+            tokio::spawn(async move {
+                let reply = match tokio::time::timeout(Duration::from_secs(12), read_transcript(&st, &query)).await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(err)) => format!("读取 DSH 对话失败：{err}"),
+                    Err(_) => "读取 DSH 对话超时，请检查桌面端桥接。".into(),
+                };
+                append_assistant_reply(&st, "chaobot", reply, None).await;
+            });
+            return Json(json!({"ok":true}));
+        }
+    }
 
     let cfg = st.config.read().await.clone();
 
@@ -749,6 +771,84 @@ async fn append_assistant_reply(
     .await;
 }
 
+fn transcript_query(content: &str) -> Option<String> {
+    let lower = content.to_ascii_lowercase();
+    let lower = lower.trim_end_matches(['？', '?', '。']);
+    for prefix in [
+        "查看 dsh 对话",
+        "读取 dsh 对话",
+        "查看 dsh 会话",
+        "打开 dsh 对话",
+        "查看dsh对话",
+        "查看dsh会话",
+    ] {
+        if let Some(query) = lower.strip_prefix(prefix) {
+            let query = query.trim_matches([' ', '：', ':', '《', '》']);
+            if matches!(query, "最近一条" | "最新一条" | "最近" | "最新") {
+                return Some(String::new());
+            }
+            if !query.is_empty() && query != "列表" {
+                return Some(query.to_owned());
+            }
+        }
+    }
+    if lower.contains("dsh")
+        && ["在聊什么", "聊了什么", "说了什么"]
+            .iter()
+            .any(|s| lower.contains(s))
+    {
+        return Some(String::new());
+    }
+    if lower.contains("dsh")
+        && (lower.contains("对话") || lower.contains("会话"))
+        && ["最近一", "最新一", "最后一", "刚才的", "最近的对话内容"]
+            .iter()
+            .any(|s| lower.contains(s))
+        && !lower.contains("运行")
+    {
+        return Some(String::new());
+    }
+    None
+}
+
+pub(super) async fn read_transcript(st: &BackendState, query: &str) -> Result<String, String> {
+    let mut list = st.dsh_bridge.session_list(usize::MAX).await?;
+    list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let selected = if query.is_empty() {
+        list.first()
+    } else if let Some(exact) = list.iter().find(|s| s.id.eq_ignore_ascii_case(query)) {
+        Some(exact)
+    } else {
+        let mut matches = list
+            .iter()
+            .filter(|s| s.title.to_ascii_lowercase().contains(query));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err("匹配到多个会话，请从侧栏选择具体对话。".into());
+        }
+        first
+    }
+    .ok_or("没有找到对应会话，请刷新侧栏中的 DSH 对话。")?;
+    let transcript = st.dsh_bridge.transcript(&selected.id).await?;
+    Ok(format!("### {}\n\n{}", selected.title, transcript))
+}
+
+#[cfg(test)]
+#[test]
+fn transcript_queries_are_distinct_from_lists_and_tasks() {
+    assert_eq!(
+        transcript_query("查看 DSH 对话 ABC").as_deref(),
+        Some("abc")
+    );
+    assert_eq!(
+        transcript_query("DSH 最近一条会话是什么？").as_deref(),
+        Some("")
+    );
+    assert_eq!(transcript_query("查看 DSH 对话列表"), None);
+    assert_eq!(transcript_query("查看 DSH 当前运行的会话"), None);
+    assert_eq!(transcript_query("让 DSH 修复会话列表"), None);
+}
+
 async fn build_running_sessions_reply(st: &Arc<BackendState>) -> String {
     let status = st.build_dsh_bridge_status().await;
     if !status.connected {
@@ -837,6 +937,7 @@ async fn build_all_sessions_reply(st: &Arc<BackendState>) -> String {
                 return "DSH 桌面端当前还没有任何会话记录。".into();
             }
             let mut out = format!("DSH 桌面端最近 **{}** 个会话：\n\n", sessions.len());
+            out.push_str("点击侧栏中的 DSH 对话，或输入「查看 DSH 对话 会话ID」读取正文。\n\n");
             for s in sessions {
                 let badge = if s.active { "🟢 运行中" } else { "⚪ 空闲" };
                 let cwd = s.cwd.as_deref().unwrap_or("未指定目录");

@@ -429,7 +429,7 @@ export function SettingsWizardModal() {
                   <div>
                     <p className="text-[13.5px] font-medium text-[var(--on-surface)]">企业微信智能机器人长连接</p>
                     <p className="text-[12px] text-[var(--on-surface-variant)]">
-                      通过长连接验证机器人凭据，不发送消息
+                      保存后自动连接，私聊和群聊分别保留上下文
                     </p>
                   </div>
                 </div>
@@ -574,7 +574,7 @@ export function SettingsWizardModal() {
                   连接本机 DSH Desktop（Cordis 薄桥接插件）
                 </p>
                 <p className="mt-1 text-[12px] leading-relaxed text-[var(--on-surface-variant)]">
-                  当前仅支持本机 DSH 桌面端。插件会自动读取 <code className="font-mono">$DSH_HOME/dsh-bot/app-config.json</code> 并反向连入下方回环地址，自动同步工作区、运行中的会话与执行流。
+                  连接后，点击侧栏中的 DSH 对话即可在主对话读取最近消息。插件会自动读取 <code className="font-mono">$DSH_HOME/dsh-bot/app-config.json</code> 并反向连入下方回环地址，自动同步工作区、运行中的会话与执行流。
                 </p>
 
                 <div className="mt-3 flex flex-col gap-2.5">

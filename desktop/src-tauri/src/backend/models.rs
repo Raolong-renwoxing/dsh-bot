@@ -108,7 +108,7 @@ pub struct StoredModelConfig {
     pub api_key: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredWeComConfig {
     pub enabled: bool,

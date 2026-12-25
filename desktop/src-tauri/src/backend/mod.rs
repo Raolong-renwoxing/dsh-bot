@@ -6,6 +6,7 @@ pub mod routing;
 pub mod server;
 pub mod state;
 pub mod tools;
+mod wecom;
 
 pub fn spawn_embedded_backend() {
     tauri::async_runtime::spawn(async {
@@ -13,3 +14,6 @@ pub fn spawn_embedded_backend() {
         server::start_loopback_server(app_state).await;
     });
 }
+
+#[cfg(test)]
+mod channel_tests;

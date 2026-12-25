@@ -90,6 +90,14 @@ export function FloatingComposer({
     }
   };
 
+  if (activeSessionId.startsWith("wecom:")) {
+    return (
+      <p className="py-5 text-center text-xs text-[var(--on-surface-muted)]">
+        企业微信会话记录 · 请在企业微信中继续对话
+      </p>
+    );
+  }
+
   const dshMeta = getWorkerMeta("dsh");
 
   return (

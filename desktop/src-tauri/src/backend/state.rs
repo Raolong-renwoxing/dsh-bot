@@ -22,13 +22,18 @@ pub struct BackendState {
     pub tool_scans: RwLock<Vec<ToolScanItem>>,
     pub dsh_bridge: Arc<DshDesktopBridge>,
     pub model_latency_ms: RwLock<Option<u64>>,
+    pub wecom_changed: tokio::sync::Notify,
+    persist_lock: tokio::sync::Mutex<()>,
     pub wecom_latency_ms: RwLock<Option<u64>>,
     pub events_tx: broadcast::Sender<WsServerEvent>,
 }
 
 impl BackendState {
     pub async fn init() -> Arc<Self> {
-        let data_dir = resolve_data_dir();
+        Self::init_at(resolve_data_dir()).await
+    }
+
+    pub(super) async fn init_at(data_dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&data_dir);
 
         let mut cfg = load_json::<StoredConfig>(&data_dir.join("config.json")).unwrap_or_default();
@@ -56,6 +61,8 @@ impl BackendState {
             tool_scans: RwLock::new(scans),
             dsh_bridge,
             model_latency_ms: RwLock::new(None),
+            wecom_changed: Default::default(),
+            persist_lock: Default::default(),
             wecom_latency_ms: RwLock::new(None),
             events_tx,
         });
@@ -155,13 +162,20 @@ impl BackendState {
             return Err(format!("配置生效失败并已自动回滚：{e}"));
         }
 
-        *self.config.write().await = next;
+        let mut config = self.config.write().await;
+        let reconnect = config.wecom != next.wecom;
+        *config = next;
+        drop(config);
+        if reconnect {
+            self.wecom_changed.notify_one();
+        }
         self.push_log("INFO chaobot::config — 配置已通过探活并原子热生效")
             .await;
         Ok(())
     }
 
     pub async fn persist_state(&self) {
+        let _guard = self.persist_lock.lock().await;
         let snapshot = self.state.read().await.clone();
         if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
             let tmp = self.data_dir.join("state.tmp.json");
@@ -253,8 +267,7 @@ impl BackendState {
                 label: "企业微信".into(),
                 state: if !cfg.wecom.enabled {
                     "online".into()
-                } else if cfg.wecom.secret.trim().is_empty() || cfg.wecom.bot_id.trim().is_empty()
-                {
+                } else if wecom_lat.is_none() {
                     "warning".into()
                 } else {
                     "online".into()
@@ -264,8 +277,10 @@ impl BackendState {
                     "未启用（仅桌面端使用）".into()
                 } else if cfg.wecom.secret.trim().is_empty() || cfg.wecom.bot_id.trim().is_empty() {
                     "请补全 Bot ID 和 Secret ID".into()
+                } else if wecom_lat.is_some() {
+                    "机器人已连接".into()
                 } else {
-                    format!("已配置机器人 {}", cfg.wecom.bot_id)
+                    "等待机器人连接，请检查凭据和网络".into()
                 },
                 fix_tab: Some("wecom".into()),
             },
@@ -326,7 +341,7 @@ impl BackendState {
     }
 }
 
-fn resolve_data_dir() -> PathBuf {
+pub(super) fn resolve_data_dir() -> PathBuf {
     if let Some(proj) = directories::ProjectDirs::from("dev", "chaobot", "ChaoBot") {
         return proj.data_local_dir().to_path_buf();
     }
