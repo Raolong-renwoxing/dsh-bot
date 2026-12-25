@@ -21,6 +21,9 @@ import { WeComView } from './views/WeComView'
 import { BotsView } from './views/BotsView'
 import { SecurityLogsView } from './views/SecurityLogsView'
 import './styles/app.css'
+import './styles/agent.css'
+import { AgentModels } from './views/AgentModels'
+import { agent, active, editable, type AgentData } from './lib/agent'
 
 const brandIcon = new URL('../src-tauri/icons/128x128.png', import.meta.url).href
 
@@ -28,14 +31,34 @@ type TabId = 'workspace' | 'overview' | 'wecom' | 'bots' | 'security'
 
 const ASSISTANT = '__assistant__'
 const SETTINGS_ITEMS = [
-  { id: 'overview', label: '主助理设置', subtitle: '理解需求和整理回复，执行模型由连接器单独配置' },
+  { id: 'overview', label: '主控 Agent 设置', subtitle: '主聊天、长期记忆与兼容设置' },
   { id: 'wecom', label: '企业微信', subtitle: '绑定一个企业微信机器人，作为主助理的手机入口' },
   { id: 'bots', label: '执行配置', subtitle: '设置连接器的工作目录、执行模型和权限' },
   { id: 'security', label: '安全与日志', subtitle: '管理运行策略，查看审计记录' },
 ] as const
 
 export default function App() {
-  const [collapsed, setCollapsed] = useState(true)
+  const [collapsed, setCollapsed] = useState(()=>window.innerWidth<1000)
+  const [data,setData]=useState<AgentData>()
+  const [drawer,setDrawer]=useState('')
+  const [modelName,setModelName]=useState('')
+  const taskSeq=useRef(0)
+  const refreshTasks=useCallback(async()=>{
+    if(!isTauri()) return
+    const seq=++taskSeq.current
+    const d=await agent.tasks()
+    if(seq===taskSeq.current)setData(d)
+  },[])
+  const refreshModel=useCallback(()=>{
+    if(isTauri())void agent.models('list').then(list=>setModelName(list.find(x=>x.active)?.model||'')).catch(()=>{})
+  },[])
+
+  useEffect(()=>{
+    const narrow=window.matchMedia('(max-width: 740px)')
+    const onResize=()=>{ if(narrow.matches)setCollapsed(true) }
+    narrow.addEventListener('change',onResize)
+    return ()=>narrow.removeEventListener('change',onResize)
+  },[])
   const [light, setLight] = useState(() => typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light')
   const toggleTheme = () => {
     const theme = light ? 'dark' : 'light'
@@ -47,6 +70,8 @@ export default function App() {
   const [memoryBotId, setMemoryBotId] = useState<string | null>(ASSISTANT)
   const [workspaceTab, setWorkspaceTab] = useState<BotTabId>('chat')
   const [overview, setOverview] = useState<AppOverview | null>(null)
+  const taskData=data && data.chatKey===(overview?.desktopChatKeys?.[ASSISTANT]??'__local__:single:desktop:__assistant__') ? data : undefined
+  const tasks=taskData?.tasks??[]
   const [dshStatus, setDshStatus] = useState<DshStatusSnapshot | null>(null)
   const [mcpStatus, setMcpStatus] = useState<McpStatusSnapshot | null>(null)
   const [dshLogs, setDshLogs] = useState<string[]>([])
@@ -86,6 +111,8 @@ export default function App() {
     if (!isTauri()) return
     const sequence = ++refreshSequence.current
     void refreshTranslator()
+    void refreshTasks().catch(()=>{})
+    refreshModel()
     // Fast local state & audit logs update immediately without waiting for slow DSH catalogs.
     void api.listCatalogs().then(setCatalogs).catch(() => {})
     const results = await Promise.allSettled([
@@ -130,7 +157,11 @@ export default function App() {
         void refreshAll()
       }, 120)
     }
-    void api.onStateChanged(scheduleRefresh).then((u) => { unState = u })
+    void api.onStateChanged(reason=>{
+      if(reason==='task-updated'){void refreshTasks().catch(()=>{});return}
+      if(reason==='agent-models'){refreshModel();return}
+      scheduleRefresh()
+    }).then((u) => { unState = u })
     void api.onDshLog((line) => {
       setDshLogs((prev) => [...prev.slice(-249), line])
     }).then((u) => { unLog = u })
@@ -167,7 +198,7 @@ export default function App() {
     setMemoryBotId(botId ?? ASSISTANT)
     setWorkspaceTab(section)
     setTab('workspace')
-    if (section === 'chat') setCollapsed(true)
+    if (section === 'chat') { setDrawer(''); if(window.innerWidth<1000)setCollapsed(true) }
   }, [])
 
   const paletteItems = useMemo<PaletteItem[]>(() => [
@@ -223,7 +254,11 @@ export default function App() {
             }}>
               <nav aria-label="对话">
                 <button className="nav-link" aria-current={isChatMode ? 'page' : undefined}
-                  onClick={() => openWorkspace('chat')}>主助理对话</button>
+                  onClick={() => openWorkspace('chat')}>主控对话</button>
+                <button className="nav-link" onClick={()=>{openWorkspace('chat');setDrawer('all')}}>任务中心　{tasks.filter(t=>active(t)||editable(t)).length||''}</button>
+                <button className="nav-link" onClick={()=>openWorkspace('memory')}>记忆</button>
+                {tasks.length>0&&<div className="sidebar-section-head">最近任务</div>}
+                {tasks.slice(0,6).map(t=><button className="nav-link ag-recent" key={t.id} title={t.plan.goal} onClick={()=>{openWorkspace('chat');setDrawer(t.id)}}>{active(t)?'● ':''}{t.plan.goal}</button>)}
               </nav>
               <div className="sidebar-section-head">设置</div>
               <nav aria-label="设置">
@@ -268,6 +303,7 @@ export default function App() {
                 <BotWorkspaceView
                   key={overview?.desktopChatKeys?.[ASSISTANT] ?? '__local__:single:desktop:__assistant__'}
                   assistantAvatar={brandIcon}
+                  data={taskData} drawer={drawer} openDrawer={setDrawer} catalogs={catalogs} modelName={modelName} refreshTasks={refreshTasks}
                   memoryBotId={memoryBotId ?? ASSISTANT}
                   bot={executor}
                   session={session}
@@ -289,9 +325,27 @@ export default function App() {
 
             {tab === 'overview' && (
               <div className="db-col">
+                <section className="ag-settings">
+                  <h2>小鲸 · 主聊天</h2>
+                  <p>桌面和企微共用此设置。{data?.rig?'Rig 使用下方主控模型查询和操作 DSH，执行模型仍由 DSH 管理。请选择支持工具调用的模型。':'切换模式会保留原有记录，分别续接各自的上下文。'}</p>
+                  <label>聊天模式　<select value={data?.rig ? 'rig' : data?.native ? 'native' : 'planner'} disabled={!data || data.mainBusy || !!data.activity}
+                    onChange={async e => {
+                      try {
+                        await agent.models<string>('runtime', {mode:e.target.value})
+                        await refreshTasks()
+                      } catch(error) { showToast(String(error),true) }
+                    }}>
+                    <option value="rig">Rig · DSH 主控</option>
+                    <option value="native">DSH 原生聊天</option>
+                    <option value="planner">旧版方案协商</option>
+                  </select></label>
+                  {data?.native && <p>用「/记住 内容」保存偏好，「/项目记住 内容」仅在当前项目生效。切换项目后，回到该项目可续接原主会话。</p>}
+                </section>
+                {(data?.rig || !data?.native) && <AgentModels rig={data?.rig} toast={showToast}/>}
+                <details><summary className="quiet-link">兼容设置 · 原有指令路由及回复润色</summary>
                 <TranslatorSetupCard config={translator} loadError={translatorError}
                   onSaved={cfg => { setTranslator(cfg); setTranslatorError(null) }}
-                  onRetryLoad={() => void refreshTranslator()} onToast={showToast} />
+                  onRetryLoad={() => void refreshTranslator()} onToast={showToast} /></details>
                 <button className="quiet-link" onClick={() => openWorkspace('memory')}>查看主助理记忆</button>
               </div>
             )}

@@ -128,6 +128,7 @@ impl StreamDispatcher {
         &self,
         session_id: &str,
         value: &Value,
+        allow_polish: bool,
         get_channel: F,
     ) -> Option<(String, String, Vec<String>)>
     where
@@ -274,7 +275,7 @@ impl StreamDispatcher {
             };
             // Polish only a clean final reply: aborted/blocked/error
             // turns keep their original text and footer untouched.
-            let body = if footer.is_empty() && !raw_body.trim().is_empty() {
+            let body = if allow_polish && footer.is_empty() && !raw_body.trim().is_empty() {
                 let polisher = self.output_polisher.lock().unwrap().clone();
                 match polisher {
                     Some(polish) => polish(raw_body).await,
@@ -348,7 +349,7 @@ impl StreamDispatcher {
     }
 }
 
-fn extract_delta(v: &Value) -> Option<String> {
+pub(super) fn extract_delta(v: &Value) -> Option<String> {
     if let Some(s) = v["delta"].as_str() {
         return Some(s.to_string());
     }
@@ -365,7 +366,7 @@ fn extract_delta(v: &Value) -> Option<String> {
     None
 }
 
-fn extract_snapshot(v: &Value) -> Option<String> {
+pub(super) fn extract_snapshot(v: &Value) -> Option<String> {
     if let Some(s) = v["text"].as_str() {
         return Some(s.to_string());
     }
@@ -392,7 +393,7 @@ fn extract_snapshot(v: &Value) -> Option<String> {
     None
 }
 
-fn extract_assistant_text(event: &Value) -> String {
+pub(super) fn extract_assistant_text(event: &Value) -> String {
     let msg = if event["message"].is_object() {
         &event["message"]
     } else if event["data"]["message"].is_object() {

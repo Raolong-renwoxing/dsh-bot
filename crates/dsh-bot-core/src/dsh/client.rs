@@ -887,6 +887,16 @@ impl DshWebClient {
 
     // ---- Typed convenience RPCs ----
 
+    /// A root chat must never silently fall back to a coding preset.
+    pub(crate) async fn create_main_chat(&self) -> Result<String> {
+        let request = json!({"agentPreset":"chat"});
+        let val = self.call_unary("session/create", json!({"request":request})).await?;
+        anyhow::ensure!(val["agentPreset"] == "chat", "DSH 未确认 chat 预设，请检查连接器版本和预设。");
+        let id = val["sessionId"].as_str().filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("DSH 未返回主会话 ID"))?;
+        Ok(id.to_owned())
+    }
+
     pub async fn session_create(
         &self,
         workspace_id: Option<&str>,
@@ -909,6 +919,10 @@ impl DshWebClient {
 
     pub async fn session_prompt(&self, session_id: &str, text: &str, time_zone: Option<&str>) -> Result<Value> {
         let request_id = format!("dshbot-{}", Uuid::new_v4().simple());
+        self.session_prompt_with_id(session_id,text,time_zone,&request_id).await
+    }
+
+    pub(crate) async fn session_prompt_with_id(&self, session_id:&str, text:&str, time_zone:Option<&str>,request_id:&str)->Result<Value>{
         let mut req = json!({
             "requestId": request_id,
             "sessionId": session_id,

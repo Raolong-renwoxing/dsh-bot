@@ -795,7 +795,8 @@ pub fn is_running_query(text: &str) -> bool {
         return false;
     }
     let running = ["正在执行", "正在运行", "在跑", "运行中", "执行中", "跑着", "running"];
-    let object = ["任务", "会话", "对话", "session", "task"];
+    if ["端口","进程","服务","部署","服务器"].iter().any(|s|t.contains(s)) {return false;}
+    let object = ["任务", "会话", "对话", "项目", "工作区", "session", "task"];
     t.chars().count() <= 24
         && running.iter().any(|r| t.to_lowercase().contains(r))
         && object.iter().any(|o| t.to_lowercase().contains(o))
@@ -1592,7 +1593,7 @@ mod tests {
 
     #[test]
     fn running_query_phrasings() {
-        for t in ["哪些任务在跑", "正在执行的会话有哪些", "任务起了没", "列出运行中的任务", "现在有什么会话在跑"] {
+        for t in ["帮我看下有哪些运行中的项目", "哪些任务在跑", "正在执行的会话有哪些", "任务起了没", "列出运行中的任务", "现在有什么会话在跑"] {
             assert_eq!(parse_route(t, &[], &[]), RouteDecision::ListRunning, "{t}");
         }
         for t in ["把正在运行的服务重启一下", "修一下运行中的任务调度 bug"] {

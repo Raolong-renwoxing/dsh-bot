@@ -84,8 +84,9 @@ const Message = memo(function Message({ name, avatar, ...entry }: MessageProps) 
 
 export { GuideCard } from './ChoiceCard'
 
-export function ChatTimeline({ entries, name, avatar, executorAvatar, pendingKey, children }: {
+export function ChatTimeline({ entries, cards=[], name, avatar, executorAvatar, pendingKey, children }: {
   entries: AuditEntry[]
+  cards?: {id:string;ts:string;card:ReactNode}[]
   executorAvatar: string
   name: string
   avatar: string
@@ -96,6 +97,12 @@ export function ChatTimeline({ entries, name, avatar, executorAvatar, pendingKey
   const follow = useRef(true)
   const [showJump, setShowJump] = useState(false)
   const last = entries[entries.length - 1]
+  const slots=new Map<number,ReactNode[]>()
+  for(const c of cards){
+    const i=entries.findIndex(e=>Date.parse(e.ts)>Date.parse(c.ts))
+    const slot=i<0?entries.length:i
+    slots.set(slot,[...(slots.get(slot)??[]),c.card])
+  }
 
   const checkPosition = () => {
     const el = scrollRef.current
@@ -132,11 +139,11 @@ export function ChatTimeline({ entries, name, avatar, executorAvatar, pendingKey
     <div className="im-thread">
       <div className="im-chat-scroll" ref={scrollRef} onScroll={checkPosition} role="log" aria-label="对话记录">
         <div className="im-chat">
-          {!entries.length && !pendingKey && (
+          {!entries.length && !cards.length && !pendingKey && (
             <div className="im-empty">
               <img width={92} height={92} src={avatar} alt="" />
               <h2>你好，我是{name}</h2>
-              <p>告诉我你想完成什么。我会先和你确认项目和任务，再交给连接器执行。</p>
+              <p>告诉我目标，我会建议项目、会话和模型。你可以随时调整，点击「开始执行」后再交给 DSH。</p>
             </div>
           )}
           {entries.map((entry, i) => {
@@ -147,6 +154,7 @@ export function ChatTimeline({ entries, name, avatar, executorAvatar, pendingKey
             const newDay = !i || new Date(entries[i - 1].ts).toDateString() !== date.toDateString()
             return (
               <Fragment key={`${entry.ts}-${entry.category}-${i}`}>
+                {slots.get(i)}
                 {newDay && <div className="im-day">{dayLabel(date)}</div>}
                 <Message ts={entry.ts} category={entry.category} level={entry.level}
                   summary={entry.summary} name={entry.category === 'timeline-dsh' ? 'DSH' : name}
@@ -154,6 +162,7 @@ export function ChatTimeline({ entries, name, avatar, executorAvatar, pendingKey
               </Fragment>
             )
           })}
+          {slots.get(entries.length)}
           {children}
         </div>
       </div>

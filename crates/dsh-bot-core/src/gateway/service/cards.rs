@@ -504,7 +504,7 @@ mod tests {
         assert!(gw.desktop_input_for(ASSISTANT,"旧草稿",None,MAIN_CHAT,"stale").await.is_err());
         assert!(gw.test_shared_chat("other").await.is_err());
         assert!(frames.try_recv().is_err());
-        gw.desktop_input_for(ASSISTANT,"菜单",None,key,"draft-1").await.unwrap();
+        gw.desktop_input_for(ASSISTANT,"/legacy 菜单",None,key,"draft-1").await.unwrap();
         let echo = frames.recv().await.unwrap();
         assert_eq!(echo["body"]["chatid"], "alice");
         assert!(echo["body"]["markdown"]["content"].as_str().unwrap().contains("菜单"));
@@ -517,7 +517,7 @@ mod tests {
         gw.handle_card_event(click(&first.id, "cancel")).await;
         assert!(gw.desktop_guides().is_empty());
         assert!(gw.desktop_input(ASSISTANT,"1",Some(&first.id)).await.is_err());
-        let (_, mut inbound) = gw.desktop_message("菜单", "incoming", key).await.unwrap();
+        let (_, mut inbound) = gw.desktop_message("/legacy 菜单", "incoming", key).await.unwrap();
         inbound.raw_msg_type = "text".into();
         gw.handle_inbound_message(inbound).await;
         let guide = gw.desktop_guides().pop().unwrap();

@@ -117,6 +117,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::start_window_drag,
             commands::get_overview,
+            commands::agent_sessions,
+            commands::list_tasks,
+            commands::get_task_detail,
+            commands::task_action,
+            commands::agent_models,
             commands::send_desktop_message,
             commands::desktop_sessions,
             commands::desktop_skills,

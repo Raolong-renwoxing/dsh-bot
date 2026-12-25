@@ -175,6 +175,8 @@ async fn only_assistant_can_dispatch_confirmed_tasks_and_choose_dsh_settings() {
             .unwrap();
     }
     let (calls, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+    let running=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let live=running.clone();
     let bridge = tokio::spawn(async move {
         let mut seq = 0;
         while let Some(Ok(Message::Text(text))) = rx.next().await {
@@ -192,7 +194,8 @@ async fn only_assistant_can_dispatch_confirmed_tasks_and_choose_dsh_settings() {
                     json!({"sessionId":format!("s{seq}")})
                 }
                 "session/list" if seq == 2 => json!({"items":[{
-                    "id":"s2", "title":"模型调研", "cwd":"E:/playground/mock-shop"
+                    "id":"s2", "title":"模型调研", "cwd":"E:/playground/mock-shop",
+                    "running":live.load(std::sync::atomic::Ordering::SeqCst)
                 }]}),
                 "session/list" => json!({"items":[]}),
                 _ => json!({}),
@@ -223,7 +226,7 @@ async fn only_assistant_can_dispatch_confirmed_tasks_and_choose_dsh_settings() {
     .unwrap();
     let assistant = "__assistant__";
     let task = "修复青柠商城的登录按钮";
-    gw.desktop_input(assistant, task, None).await.unwrap();
+    gw.desktop_input(assistant, &format!("/legacy {task}"), None).await.unwrap();
     let step = gw.get_overview().await.desktop_guides.pop().unwrap();
     assert_eq!(step.bot_id, assistant);
     assert_eq!(step.options[1].0, "新建对话");
@@ -250,7 +253,7 @@ async fn only_assistant_can_dispatch_confirmed_tasks_and_choose_dsh_settings() {
 
     let timeline = gw.audit.list_recent(10, Some("timeline-control"));
     assert_eq!(timeline.iter().filter(|e| e.summary.contains("@DSH")).count(), 1);
-    gw.desktop_input(assistant, "@DSH 继续检查登录页面", None).await.unwrap();
+    gw.desktop_input(assistant, "/legacy @DSH 继续检查登录页面", None).await.unwrap();
     let follow_up = gw.pending_route_views().pop().unwrap();
     assert!(follow_up.heading.contains("青柠商城"));
     assert!(follow_up.heading.contains("继续检查登录页面"));
@@ -287,6 +290,18 @@ async fn only_assistant_can_dispatch_confirmed_tasks_and_choose_dsh_settings() {
     assert_eq!(sessions[0].bot_id, assistant);
     assert_eq!(sessions[0].session_id, "s2");
 
+    gw.desktop_input(assistant, "/执行 只检查按钮，不修改", None).await.unwrap();
+    let proposed = gw.pending_route_views().pop().unwrap();
+    assert!(proposed.heading.contains("模型调研"));
+    assert!(proposed.heading.contains("只检查按钮，不修改"));
+    assert!(recorded.try_recv().is_err(), "native handoff ran before confirmation");
+    gw.resolve_route_confirmation(&proposed.confirm_id, true).await.unwrap();
+    let (endpoint, request) = recorded.try_recv().unwrap();
+    assert_eq!(endpoint, "session/prompt");
+    assert_eq!(request["sessionId"], "s2");
+    assert_eq!(request["content"][0]["text"], "只检查按钮，不修改");
+    assert!(recorded.try_recv().is_err());
+
     // A translator that mistakes model news for a local catalog request
     // must not cause a second model picker after the user has selected m21.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -306,7 +321,7 @@ async fn only_assistant_can_dispatch_confirmed_tasks_and_choose_dsh_settings() {
     }
     assert!(gw.translator_client().await.is_ready());
     let news = "看下今天发布了哪些模型";
-    gw.desktop_input(assistant, news, None).await.unwrap();
+    gw.desktop_input(assistant, &format!("/legacy {news}"), None).await.unwrap();
     let overview = gw.get_overview().await;
     assert!(overview.desktop_guides.is_empty(), "unexpected picker: {:?}", overview.desktop_guides);
     assert_eq!(overview.pending_route_confirmations.len(), 1);
@@ -321,6 +336,70 @@ async fn only_assistant_can_dispatch_confirmed_tasks_and_choose_dsh_settings() {
     assert_eq!(request["content"][0]["text"], news);
     assert!(recorded.try_recv().is_err());
     translator.abort();
+    // A short status query should work without a configured model, even when
+    // the DSH session has not yet emitted a final frame.
+    gw.desktop_input(assistant,"帮我看下有哪些运行中的项目",None).await.unwrap();
+    let data=gw.agent_tasks().unwrap();
+    assert_eq!(data["rig"],true);
+    assert!(data["lastReply"].as_str().unwrap().contains("模型调研"),"{data}");
+    assert!(recorded.try_recv().is_err());
+
+    // Exercise Rig's actual Chat Completions adapter and tool-result loop.
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr=listener.local_addr().unwrap();
+    let (seen,mut requests)=tokio::sync::mpsc::unbounded_channel();
+    let app=axum::Router::new().route("/v1/chat/completions",axum::routing::post(
+        move |axum::Json(body):axum::Json<Value>|{
+            let last=body["messages"].as_array().unwrap().last().unwrap();
+            let (message,reason)=if last["role"]=="tool" {
+                (json!({"role":"assistant","content":"已核对实时状态。"}),"stop")
+            }else{
+                let (tool,args)=if last.to_string().contains("停掉第一个") {
+                    ("control",json!({"action":"stop_session","id":"s2"}))
+                }else if last.to_string().contains("检查排版") {
+                    ("control",json!({"action":"send_task","task":"只读检查排版"}))
+                }else{("list_running",json!({}))};
+                (json!({"role":"assistant","content":null,"tool_calls":[{"id":"check","type":"function","function":{"name":tool,"arguments":args.to_string()}}]}),"tool_calls")
+            };
+            seen.send(body).unwrap();
+            async move {axum::Json(json!({"id":"response","object":"chat.completion","created":1,"model":"mock","choices":[{"index":0,"message":message,"finish_reason":reason}]}))}
+        }));
+    let server=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+    let profiles=gw.agent_models("save",json!({"name":"test","baseUrl":format!("http://{addr}/v1"),"key":"local","model":"mock","timeout":10,"tokens":512,"tools":true})).await.unwrap();
+    gw.agent_models("activate",json!({"id":profiles[0]["id"]})).await.unwrap();
+    gw.desktop_input(assistant,"/记住 简短回答",None).await.unwrap();
+    gw.desktop_input(assistant,"第一个现在怎么样了",None).await.unwrap();
+    let first=requests.try_recv().unwrap();
+    assert!(first["messages"].to_string().contains("简短回答"));
+    assert!(first["messages"].to_string().contains("模型调研"));
+    assert!(first["tools"].to_string().contains("list_running"));
+    let second=requests.try_recv().unwrap();
+    let result=second["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["role"],"tool");
+    assert!(result.to_string().contains("模型调研"));
+    assert_eq!(gw.agent_tasks().unwrap()["lastReply"],"已核对实时状态。");
+    gw.desktop_input(assistant,"请帮我检查排版",None).await.unwrap();
+    assert!(recorded.try_recv().is_err());
+    let confirm=gw.pending_route_views().pop().unwrap();
+    assert!(confirm.heading.contains("只读检查排版"));
+    gw.resolve_route_confirmation(&confirm.confirm_id,false).await.unwrap();
+    assert!(recorded.try_recv().is_err());
+    for still_active in [false,true] {
+        running.store(true,std::sync::atomic::Ordering::SeqCst);
+        gw.desktop_input(assistant,"停掉第一个",None).await.unwrap();
+        let confirm=gw.pending_route_views().pop().unwrap();
+        assert!(confirm.heading.contains("模型调研"));
+        assert!(recorded.try_recv().is_err());
+        running.store(still_active,std::sync::atomic::Ordering::SeqCst);
+        gw.resolve_route_confirmation(&confirm.confirm_id,true).await.unwrap();
+        if still_active {
+            let (endpoint,request)=recorded.try_recv().unwrap();
+            assert_eq!(endpoint,"session/cancel");
+            assert_eq!(request["sessionId"],"s2");
+        }
+        assert!(recorded.try_recv().is_err());
+    }
+    server.abort();
     bridge.abort();
     gw.stop().await;
 }

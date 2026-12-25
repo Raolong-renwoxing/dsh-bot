@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Loader2, Square, TriangleAlert, X } from 'lucide-react'
+import { agent,active,editable,type Task,type Plan,type AgentData } from '../lib/agent'
+import type { CatalogsView } from '../lib/types'
+import { TaskCard,AgentDrawer } from './AgentTasks'
 import { TaskProgress } from './components/SessionTools'
 import { api } from '../lib/api'
 import { resolveAvatar } from '../lib/avatars'
@@ -20,9 +23,15 @@ import { handleWindowDragMouseDown } from './components/TitleBar'
 
 export type BotTabId = 'chat' | 'memory' | 'executor'
 
-const assistantActions = ['选择项目', '历史对话', '任务进度', '停止任务', '菜单']
+const assistantActions = ['我有哪些项目？', '可以新建项目吗？', '哪些任务在执行？']
 
 export function BotWorkspaceView(props: {
+  data?:AgentData
+  drawer:string
+  openDrawer:(id:string)=>void
+  modelName:string
+  refreshTasks:()=>Promise<void>
+  catalogs:CatalogsView|null
   bot?: BotProfile
   memoryBotId: string
   assistantAvatar: string
@@ -43,7 +52,23 @@ export function BotWorkspaceView(props: {
 }) {
   const { bot, tab, onSelectTab: setTab, drafts, session } = props
   const surfaceId = '__assistant__'
-  const name = '主助理'
+  const native = props.data?.native === true
+  const rig = props.data?.rig === true
+  const [expanded,setExpanded]=useState(false)
+  const name = native ? '小鲸' : 'DSH Bot'
+  const tasks=props.data?.tasks??[]
+  const proposal=tasks.find(editable)
+  const [acting,setActing]=useState(false)
+  const act=async(t:Task,a:string,p?:Plan)=>{
+    if(acting)return
+    setActing(true)
+    try{
+      await agent.act(t,a,p)
+      if(['update','cancel','resume'].includes(a))props.openDrawer('')
+      await props.refreshTasks()
+    }catch(e){props.onToast(String(e),true)}
+    finally{setActing(false)}
+  }
   const localKey = '__local__:single:desktop:__assistant__'
   const chatKey = props.overview?.desktopChatKeys?.[surfaceId] ?? localKey
   const questions = props.overview?.pendingQuestions?.filter(q => q.chatKey === chatKey) ?? []
@@ -61,7 +86,7 @@ export function BotWorkspaceView(props: {
     setOutbox(prev => prev.length ? prev.filter(item =>
       !props.logs.some(entry => entry.detail?.messageId === item.detail?.messageId)) : prev)
   }, [props.logs])
-  const timeline = activity
+  const recent = activity
     .filter(
       (l) =>
         l.category === 'timeline-user' ||
@@ -70,6 +95,11 @@ export function BotWorkspaceView(props: {
     )
     .reverse()
     .concat(outbox.filter(item => !received.has(item.detail?.messageId)))
+  const oldest = recent.length ? Date.parse(recent[0].ts) : Infinity
+  const history:AuditEntry[]=(props.data?.messages??[]).filter(m=>Date.parse(m.ts)<oldest-2000 && !received.has(m.id)).map(m=>({
+    ts:m.ts, actor:m.role,category:m.role==='user'?'timeline-user':'timeline-control',level:'info',summary:m.text,detail:{chatKey,messageId:m.id}
+  }))
+  const timeline=history.concat(recent)
   const guide = props.overview?.desktopGuides?.find(g => g.botId === surfaceId)
   const routePending = (props.overview?.pendingRouteConfirmations ?? []).filter(
     (p) => p.botId === surfaceId,
@@ -167,14 +197,6 @@ export function BotWorkspaceView(props: {
     }
   }
 
-  const openMenu = (text: string) => {
-    if (guide || pending.length || routePending.length || questions.length) {
-      props.onToast('请先处理对话中待选的卡片')
-      return
-    }
-    void send(text)
-  }
-
   const parseConfirmCard = (heading: string): { intent?: string; command?: string; note?: string } | null => {
     let intent: string | undefined
     let command: string | undefined
@@ -190,14 +212,18 @@ export function BotWorkspaceView(props: {
   }
 
   return (
+    <div className={chat?'ag-layout':undefined}>
     <div className={`bot-workspace ${chat ? 'is-flow' : ''}`}>
       <header className="bot-header" onMouseDown={handleWindowDragMouseDown}>
         {chat ? (
-          !!(timeline.length || guide || questions.length || pending.length || routePending.length) &&
-          <div className="chat-profile">
-            <img width={48} height={48} src={avatar.src} alt="" draggable={false} />
-            <span>{name}</span>
-          </div>
+          <>
+          <button className="ag-profile" onClick={()=>props.onJump('overview')} title="主控模型设置">
+            <img width={34} height={34} src={avatar.src} alt="" draggable={false} />
+            <span><strong>{name}</strong><small>{rig ? 'Rig · '+(props.modelName||'设置主控模型') : native ? (props.data?.mainBusy ? '正在回复…' : props.dshStatus?.state==='connected' ? 'DSH 原生会话' : 'DSH 未连接') : props.modelName||'尚未启用模型 · 前往设置'}</small></span>
+          </button>
+          {native && <button className="header-detail" onClick={()=>setTab('memory')}>记忆</button>}
+          <button className="header-detail" onClick={()=>props.openDrawer('all')}>任务中心 {tasks.filter(active).length||''}</button>
+          </>
         ) : <>
           <strong>{tab === 'executor' ? 'DSH 连接器' : '记忆'}</strong>
           <div className="header-actions">
@@ -210,8 +236,9 @@ export function BotWorkspaceView(props: {
       <section className="bot-panel">
         {chat && (
           <>
-            <ChatTimeline entries={timeline} avatar={avatar.src} name={name} executorAvatar={resolveAvatar(bot?.avatar.avatarId ?? "penguin-detective").src}
-              pendingKey={questions[0]?.id ?? pending[0]?.id ?? guide?.id ?? routePending[routePending.length - 1]?.confirmId}>
+            <ChatTimeline entries={timeline}
+              cards={tasks.filter((t,i)=>i<16||active(t)||editable(t)).reverse().map(t=>({id:t.id,ts:editable(t)?t.updated:t.created,card:<TaskCard key={t.id} t={t} act={act} busy={acting||sending||(editable(t)&&props.drawer===t.id)} open={props.openDrawer}/>}))} avatar={avatar.src} name={name} executorAvatar={resolveAvatar(bot?.avatar.avatarId ?? "penguin-detective").src}
+              pendingKey={questions[0]?.id ?? pending[0]?.id ?? guide?.id ?? routePending[routePending.length - 1]?.confirmId ?? (tasks[0] && tasks[0].id+tasks[0].state)}>
               {guide && <GuideCard key={guide.id} guide={guide} onReply={choice => void send(choice, guide.id)} busy={sending} />}
               {questions.map(q => <GuideCard key={q.id.replace(/-\d+$/, '')} guide={{ ...q, botId: surfaceId, canBack: false }}
                 onReply={choice => void send(choice,q.id)} busy={sending} />)}
@@ -309,9 +336,22 @@ export function BotWorkspaceView(props: {
                 onWheel={e => {
                   if (!e.deltaX && !e.ctrlKey) e.currentTarget.scrollLeft += e.deltaY
                 }}>
-                {assistantActions.map(action => (
+                {rig && <button aria-expanded={expanded} onClick={()=>setExpanded(v=>!v)}>{expanded?'收起':'＋ 工具'}</button>}
+                {rig && !expanded && <button onClick={()=>void send('当前会话')} disabled={sending} title={session?.cwd || undefined}>{session?.title || '当前项目'}</button>}
+                {rig && !expanded ? null : native ? <>
+                  {props.data?.mainBusy && <button disabled={sending} onClick={()=>void send('/停止主会话')}>停止回复</button>}
+                  {props.data?.lastReply && !props.data.mainBusy && !draft && <button onClick={()=>{
+                    updateDraft('/执行 '+props.data?.lastReply)
+                    textareaRef.current?.focus()
+                  }}>用上条回复拟任务</button>}
+                  {['菜单','项目列表','会话列表','当前会话'].map(action=>
+                    <button key={action} disabled={sending || !!resolving} onClick={()=>void send(action)}>{action}</button>)}
+                  {['执行','记住','项目记住','回忆'].map(action=>
+                    <button key={action} onClick={()=>{updateDraft('/'+action+' '+draft.replace(/^\/(执行|记住|项目记住|回忆)\s+/,''));textareaRef.current?.focus()}}>{action}</button>)}
+                  <button disabled={sending||props.data?.mainBusy} onClick={()=>void send('/新主会话')}>新主会话</button>
+                </> : proposal?<button onClick={()=>props.openDrawer(proposal.id)}>{proposal.plan.newProject?'查看新建目录':'调整当前方案'}</button>:assistantActions.map(action => (
                   <button type="button" key={action} disabled={sending || !!resolving}
-                    onClick={() => openMenu(action)}>{action}</button>
+                    onClick={() => void send(action)}>{action}</button>
                 ))}
               </div>
               <div className={`im-composer-card ${sending ? 'is-sending' : ''}`}>
@@ -325,7 +365,7 @@ export function BotWorkspaceView(props: {
                       void send()
                     }
                   }}
-                  placeholder={questions.length ? '回复问题，或在上方选择…' : '告诉主助理你想完成什么…'}
+                  placeholder={questions.length ? '回复问题，或在上方选择…' : rig?'问小鲸，或直接说要操作哪个项目…':native?'和小鲸聊聊，或用 /执行 任务 交给工作会话…':proposal?'直接告诉我想调整的地方…':'告诉我你想完成什么…'}
                   rows={1}
                   aria-label="输入指令"
                 />
@@ -354,13 +394,23 @@ export function BotWorkspaceView(props: {
                 {sending && (
                   <span className="im-sending-status" role="status">
                     <Loader2 size={13} className="db-spin" />
-                    {sendSlow ? '正在等待响应…' : '正在发送…'}
+                    {props.data?.activity || (sendSlow ? '正在等待主控回复…' : '正在理解需求…')}
                   </span>
                 )}
             </div>
           </>
         )}
 
+        {tab === 'memory' && native && <section className="ag-settings">
+          <h2>小鲸的长期记忆</h2>
+          <p>显示本对话及当前项目最近 200 条。最新条目优先常驻，超过 8 KiB 的条目可用「/记忆 关键词」查找。删除后相关主会话重新开始，原聊天记录保留。</p>
+          {!props.data?.memories.length && <p>还没有记忆。回到聊天发送「/记住 内容」或「/项目记住 内容」。</p>}
+          {props.data?.memories.map(note=><div key={note.id} className="ag-note">
+            <div><small>#{note.id} · {note.project || '本对话'} · {note.essential?'常驻':'可检索'}</small>
+              <div>{note.body}</div></div>
+            <button className="db-btn" disabled={sending||props.data?.mainBusy} onClick={()=>void send('/忘记 '+note.id)}>忘记</button>
+          </div>)}
+        </section>}
         {tab === 'memory' && (
           <MemoryView
             key={props.memoryBotId}
@@ -383,6 +433,8 @@ export function BotWorkspaceView(props: {
         )}
 
       </section>
+    </div>
+    {chat&&props.drawer&&<AgentDrawer selected={props.drawer} tasks={tasks} catalogs={props.catalogs} act={act} open={props.openDrawer} busy={acting||sending} close={()=>props.openDrawer('')}/>}
     </div>
   )
 }

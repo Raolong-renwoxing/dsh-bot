@@ -513,7 +513,7 @@ mod tests {
         assert!(gw.list_channel_statuses().await.is_empty());
         gw.desktop_input(ASSISTANT, "你好", None).await.unwrap();
         assert!(gw.desktop_binding("main").is_none());
-        gw.desktop_input(ASSISTANT, "菜单", None).await.unwrap();
+        gw.desktop_input(ASSISTANT, "/legacy 菜单", None).await.unwrap();
         assert!(gw.desktop_input("main", "菜单", None).await.is_err());
         let views = gw.desktop_guides();
         assert_eq!(views.len(), 1);
@@ -541,7 +541,7 @@ mod tests {
     async fn explicit_unavailable_connector_does_not_start_dsh() {
         let dir = tempfile::tempdir().unwrap();
         let gw = GatewayService::new(Some(dir.path().into())).unwrap();
-        gw.desktop_input(ASSISTANT, "帮我用 Codex 修复登录", None)
+        gw.desktop_input(ASSISTANT, "/legacy 帮我用 Codex 修复登录", None)
             .await
             .unwrap();
         assert!(gw.audit.list_recent(1, None)[0]

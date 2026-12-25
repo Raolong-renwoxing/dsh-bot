@@ -141,6 +141,13 @@ async fn live_mcp_and_dsh_web_smoke() {
             println!("[smoke] raw permissionPresets/catalog: {raw:?}");
         }
 
+        if std::env::var_os("DSH_SMOKE_USE_REAL_HOME").is_none() {
+            let chat = gw.dsh.call_unary("session/create", json!({"request":{"agentPreset":"chat"}})).await?;
+            anyhow::ensure!(chat["agentPreset"] == "chat", "DSH did not acknowledge chat preset");
+            let sid = chat["sessionId"].as_str().ok_or_else(|| anyhow::anyhow!("missing session ID"))?;
+            gw.dsh.ensure_follow_session(sid).await?;
+            println!("[smoke] native chat create + follow OK");
+        }
         let sessions = gw.dsh.session_list(5).await?;
         println!("[smoke] session_list(5): {} sessions", sessions.len());
         if sessions.is_empty() {

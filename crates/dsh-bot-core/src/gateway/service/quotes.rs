@@ -485,7 +485,8 @@ mod tests {
         gw.bots.lock().unwrap().upsert_binding(b).unwrap();
         gw.audit.record("info","timeline-dsh","dsh","原项目的登录页面已检查，准备修改。",
             Some(json!({"chatKey":key,"sessionId":"older","workspacePath":cwd,"messageIds":["m1"]}))).await;
-        gw.handle_inbound_message(msg.clone()).await;
+        let legacy = |mut m: WeComInboundMessage| {m.text=format!("/legacy {}",m.text);m};
+        gw.handle_inbound_message(legacy(msg.clone())).await;
         let b = gw.desktop_binding(ASSISTANT).unwrap();
         assert_eq!(b.session_id.as_deref(), Some("older"));
         assert_eq!(b.workspace_path.as_ref(), Some(&cwd));
@@ -500,7 +501,7 @@ mod tests {
         assert!(recorded.try_recv().is_err());
         msg.quote_text = None;
         msg.quote_msg_id = Some("m1".into());
-        gw.handle_inbound_message(msg.clone()).await;
+        gw.handle_inbound_message(legacy(msg.clone())).await;
         let p = gw.pending_route_views().pop().unwrap();
         gone.store(true, Ordering::SeqCst);
         gw.handle_card_event(click(&p.confirm_id, "approve")).await;
@@ -528,7 +529,7 @@ mod tests {
             .contains("已确认"));
         assert_eq!(receipts.last().unwrap()["task_id"], recovery.confirm_id);
         assert_eq!(receipts.last().unwrap()["main_title"]["title"], "已取消");
-        gw.handle_inbound_message(msg.clone()).await;
+        gw.handle_inbound_message(legacy(msg.clone())).await;
         let recovery = gw.pending_route_views().pop().unwrap();
         gw.handle_card_event(click(&recovery.confirm_id, "approve"))
             .await;
@@ -539,13 +540,13 @@ mod tests {
         gw.audit.record("info","timeline-dsh","dsh","已删除的目录",
             Some(json!({"chatKey":key,"sessionId":"gone","workspacePath":dir.path().join("missing"),"messageIds":["missing"]}))).await;
         msg.quote_msg_id = Some("missing".into());
-        gw.handle_inbound_message(msg.clone()).await;
+        gw.handle_inbound_message(legacy(msg.clone())).await;
         assert!(gw.pending_route_views().is_empty());
         assert!(gw.audit.list_recent(1, Some("timeline-control"))[0]
             .summary
             .contains("原目录也不可用"));
         msg.quote_msg_id = Some("unknown".into());
-        gw.handle_inbound_message(msg).await;
+        gw.handle_inbound_message(legacy(msg)).await;
         assert!(gw.pending_route_views().is_empty());
         assert_eq!(
             gw.desktop_binding(ASSISTANT).unwrap().session_id.as_deref(),

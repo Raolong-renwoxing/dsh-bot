@@ -162,6 +162,9 @@ fn parse_scope(raw: &str) -> Result<MemoryScope> {
 pub async fn call_mcp_tool(gw: &Arc<GatewayService>, name: &str, args: &Value) -> Result<Value> {
     let sid_opt = gw.resolve_active_session_id(args["session_id"].as_str());
     let sid = sid_opt.as_deref();
+    if sid.into_iter().chain(args["target_session_id"].as_str()).any(|id| gw.is_main_chat(id.trim())) {
+        bail!("主聊天不接受执行会话操作");
+    }
     let meta = gw.get_session_meta(sid);
     let bot = gw.get_bot_for_session(sid);
     let actor = BotActor::Bot {
@@ -324,12 +327,24 @@ pub async fn call_mcp_tool(gw: &Arc<GatewayService>, name: &str, args: &Value) -
         "dsh_list_sessions" => {
             ensure_group(gw, sid, ToolGroupKey::Control)?;
             let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 30) as usize;
-            Ok(json!({ "sessions": gw.dsh.session_list(limit).await? }))
+            let mut sessions=gw.dsh.session_list(limit).await?;
+            sessions.retain(|s| !gw.is_main_chat(&s.id));
+            Ok(json!({ "sessions": sessions }))
         }
         "dsh_search_sessions" => {
             ensure_group(gw, sid, ToolGroupKey::Control)?;
             let q = args["query"].as_str().unwrap_or("");
-            Ok(gw.dsh.session_search(q).await?)
+            let mut result=gw.dsh.session_search(q).await?;
+            let keep = |item: &Value| item["sessionId"].as_str().or_else(||item["id"].as_str())
+                .is_some_and(|id|!gw.is_main_chat(id));
+            if let Some(rows)=result.as_array_mut() {
+                rows.retain(keep);
+            } else {
+                for field in ["results","sessions","items"] {
+                    if let Some(rows)=result.get_mut(field).and_then(Value::as_array_mut) { rows.retain(keep); }
+                }
+            }
+            Ok(result)
         }
         "dsh_switch_session" => {
             ensure_group(gw, sid, ToolGroupKey::Control)?;
@@ -343,6 +358,7 @@ pub async fn call_mcp_tool(gw: &Arc<GatewayService>, name: &str, args: &Value) -
             let Some(ck) = m.chat_key.as_deref() else {
                 return Ok(json!({ "ok": false, "error": "当前不是企微聊天会话" }));
             };
+            if !gw.session_available(ck,target_sid) { bail!("不能切换到其他对话的会话"); }
             let target_info = gw
                 .dsh
                 .session_list(50)

@@ -14,6 +14,34 @@ use dsh_bot_core::schedule::{MergedScheduleEntry, ScheduleCreateInput, ScheduleP
 use dsh_bot_core::wecom::{ChannelStatusSnapshot, WeComQrState};
 
 use crate::AppState;
+use dsh_bot_core::gateway::service::agent::{Plan, Task};
+
+#[tauri::command]
+pub async fn agent_sessions(state: State<'_, AppState>) -> Result<Value, String> {
+    Ok(state.gw.agent_sessions().await)
+}
+#[tauri::command]
+pub fn list_tasks(state: State<'_, AppState>) -> Result<Value, String> {
+    state.gw.agent_tasks().map_err(err_str)
+}
+#[tauri::command]
+pub fn get_task_detail(state: State<'_, AppState>, id: String) -> Result<Task, String> {
+    state.gw.task_detail(&id).map_err(err_str)
+}
+#[tauri::command]
+pub async fn task_action(
+    state: State<'_, AppState>,
+    id: String,
+    version: i64,
+    action: String,
+    plan: Option<Plan>,
+) -> Result<(), String> {
+    state.gw.task_action(&id, version, &action, plan).await.map_err(err_str)
+}
+#[tauri::command]
+pub async fn agent_models(state: State<'_, AppState>, action: String, input: Value) -> Result<Value, String> {
+    state.gw.agent_models(&action, input).await.map_err(err_str)
+}
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
