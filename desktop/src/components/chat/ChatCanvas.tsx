@@ -98,9 +98,9 @@ export function ChatCanvas() {
       {/* Drilled-in Worker Session Header (Alma-inspired Transcript / Diff / Terminal toggle + task controls) */}
       {activeTask && (
         <div
-          className="z-20 mt-[62px] border-b border-white/[0.07] px-5 py-2.5"
+          className="z-20 mt-[62px] border-b border-[var(--hairline)] px-5 py-2.5"
           style={{
-            background: "rgba(14, 14, 16, 0.78)",
+            background: "var(--surface-glass)",
             backdropFilter: "blur(18px)",
             WebkitBackdropFilter: "blur(18px)",
           }}
@@ -111,28 +111,28 @@ export function ChatCanvas() {
                 type="button"
                 onClick={() => selectSession("chaobot")}
                 title="返回 ChaoBot 主管家"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-[#f4f4f6]/70 transition-colors hover:bg-white/[0.1] hover:text-[#f4f4f6]"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
               >
                 <ArrowLeft className="h-4 w-4" />
               </button>
               <BotAvatar kind={activeTask.worker} size="sm" />
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h2 className="truncate text-[14.5px] font-medium text-[#f4f4f6]">
+                  <h2 className="truncate text-[14.5px] font-medium text-[var(--on-surface)]">
                     {activeTask.title}
                   </h2>
-                  <span className="rounded-full bg-white/[0.07] px-2 py-0.5 font-mono text-[11px] text-[#f4f4f6]/70">
+                  <span className="rounded-full bg-[var(--surface-high)] px-2 py-0.5 font-mono text-[11px] text-[var(--on-surface-variant)]">
                     {activeTask.id}
                   </span>
                 </div>
-                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[#f4f4f6]/50">
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--on-surface-muted)]">
                   <span style={{ color: WORKER_META[activeTask.worker].color }}>
                     {WORKER_META[activeTask.worker].name}
                   </span>
                   <span>·</span>
                   <span className="truncate font-mono">{activeTask.workingDir}</span>
                   {activeTask.branchName && (
-                    <span className="inline-flex items-center gap-1 font-mono text-[#f4f4f6]/58">
+                    <span className="inline-flex items-center gap-1 font-mono text-[var(--on-surface-variant)]">
                       <GitBranch className="h-3 w-3" />
                       {activeTask.branchName}
                     </span>
@@ -143,7 +143,7 @@ export function ChatCanvas() {
 
             <div className="flex items-center gap-2">
               {/* Alma View Switch: Transcript | Diff | Terminal */}
-              <div className="inline-flex items-center rounded-full border border-white/[0.08] bg-white/[0.04] p-0.5 text-[12px]">
+              <div className="inline-flex items-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] p-0.5 text-[12px]">
                 {(
                   [
                     { id: "transcript", label: "对话流", icon: MessageSquare },
@@ -159,8 +159,8 @@ export function ChatCanvas() {
                     className={cn(
                       "inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition-colors",
                       workerSubView === id
-                        ? "bg-white/[0.12] text-[#f4f4f6]"
-                        : "text-[#f4f4f6]/52 hover:text-[#f4f4f6]"
+                        ? "bg-[var(--surface-active)] text-[var(--on-surface)]"
+                        : "text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]"
                     )}
                   >
                     <Icon className="h-3 w-3" />
@@ -195,7 +195,7 @@ export function ChatCanvas() {
                   <IconActionButton
                     title="取消任务"
                     onClick={() => void controlTask(activeTask.id, "cancel")}
-                    icon={<XCircle className="h-3.5 w-3.5 text-[#f87171]" />}
+                    icon={<XCircle className="h-3.5 w-3.5 text-[var(--coral)]" />}
                   />
                 )}
 
@@ -238,10 +238,10 @@ export function ChatCanvas() {
           {/* Diff View for Worker Session */}
           {activeTask && workerSubView === "diff" ? (
             <div className="glass-card rounded-[20px] p-5">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-3">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] pb-3">
                 <div>
-                  <h3 className="text-[14.5px] font-medium text-[#f4f4f6]">工作区代码变更摘要</h3>
-                  <p className="mt-0.5 font-mono text-[12px] text-[#f4f4f6]/52">
+                  <h3 className="text-[14.5px] font-medium text-[var(--on-surface)]">工作区代码变更摘要</h3>
+                  <p className="mt-0.5 font-mono text-[12px] text-[var(--on-surface-variant)]">
                     {activeTask.diffSummary ?? "当前暂无代码文件变更"}
                   </p>
                 </div>
@@ -249,15 +249,15 @@ export function ChatCanvas() {
                   className={cn(
                     "rounded-full px-2.5 py-1 font-mono text-[11.5px] font-medium",
                     TASK_STATUS_META[activeTask.status].tone === "amber" &&
-                      "bg-[#f59e0b]/15 text-[#fbbf24]",
+                      "bg-[var(--amber-bg)] text-[var(--amber)]",
                     TASK_STATUS_META[activeTask.status].tone === "emerald" &&
-                      "bg-[#10b981]/12 text-[#34d399]",
+                      "bg-[var(--emerald-bg)] text-[var(--emerald)]",
                     TASK_STATUS_META[activeTask.status].tone === "coral" &&
-                      "bg-[#ef4444]/14 text-[#f87171]",
+                      "bg-[var(--coral-bg)] text-[var(--coral)]",
                     TASK_STATUS_META[activeTask.status].tone === "accent" &&
-                      "bg-[#7cc4ff]/14 text-[#7cc4ff]",
+                      "bg-[var(--accent-bg)] text-[var(--accent)]",
                     TASK_STATUS_META[activeTask.status].tone === "muted" &&
-                      "bg-white/[0.06] text-[#f4f4f6]/58"
+                      "bg-[var(--surface-high)] text-[var(--on-surface-variant)]"
                   )}
                 >
                   {TASK_STATUS_META[activeTask.status].label}
@@ -265,16 +265,16 @@ export function ChatCanvas() {
               </div>
 
               {activeTask.diffPatch ? (
-                <pre className="overflow-x-auto rounded-[14px] border border-white/[0.07] bg-[#0a0a0c] p-4 font-mono text-[12px] leading-[1.65] whitespace-pre-wrap break-words">
+                <pre className="overflow-x-auto rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-code)] p-4 font-mono text-[12px] leading-[1.65] whitespace-pre-wrap break-words">
                   {activeTask.diffPatch.split("\n").map((line, i) => (
                     <div
                       key={i}
                       className={cn(
                         "px-2",
-                        line.startsWith("+") && !line.startsWith("+++") && "bg-[#10b981]/14 text-[#6ee7b7]",
-                        line.startsWith("-") && !line.startsWith("---") && "bg-[#ef4444]/14 text-[#fca5a5]",
-                        line.startsWith("@@") && "text-[#7cc4ff]",
-                        !line.startsWith("+") && !line.startsWith("-") && !line.startsWith("@@") && "text-[#f4f4f6]/68"
+                        line.startsWith("+") && !line.startsWith("+++") && "bg-[var(--emerald-bg)] text-[var(--emerald)]",
+                        line.startsWith("-") && !line.startsWith("---") && "bg-[var(--coral-bg)] text-[var(--coral)]",
+                        line.startsWith("@@") && "text-[var(--accent)]",
+                        !line.startsWith("+") && !line.startsWith("-") && !line.startsWith("@@") && "text-[var(--on-surface-variant)]"
                       )}
                     >
                       {line || " "}
@@ -282,7 +282,7 @@ export function ChatCanvas() {
                   ))}
                 </pre>
               ) : (
-                <p className="py-10 text-center text-[13.5px] text-[#f4f4f6]/48">
+                <p className="py-10 text-center text-[13.5px] text-[var(--on-surface-muted)]">
                   该任务为只读分析或尚未生成 diff 补丁。
                 </p>
               )}
@@ -290,18 +290,18 @@ export function ChatCanvas() {
           ) : activeTask && workerSubView === "terminal" ? (
             /* Live Terminal Tail View (Alma's "The terminal is still there") */
             <div className="glass-card rounded-[20px] p-5">
-              <div className="mb-3 flex items-center justify-between border-b border-white/[0.07] pb-3">
+              <div className="mb-3 flex items-center justify-between border-b border-[var(--hairline)] pb-3">
                 <div className="flex items-center gap-2">
                   <StatusDot variant={activeTask.status === "running" ? "running" : "online"} />
-                  <span className="font-mono text-[12.5px] text-[#f4f4f6]/80">
+                  <span className="font-mono text-[12.5px] text-[var(--on-surface)]/82">
                     native_session: {activeTask.nativeSessionId ?? "pending"}
                   </span>
                 </div>
-                <span className="font-mono text-[11.5px] text-[#f4f4f6]/44">
+                <span className="font-mono text-[11.5px] text-[var(--on-surface-muted)]">
                   只读实时输出流
                 </span>
               </div>
-              <pre className="overflow-x-auto rounded-[14px] border border-white/[0.07] bg-[#09090b] p-4 font-mono text-[12.5px] leading-[1.7] text-[#f4f4f6]/78">
+              <pre className="overflow-x-auto rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-code)] p-4 font-mono text-[12.5px] leading-[1.7] text-[var(--on-surface)]/80">
                 {(activeTask.terminalTail ?? ["等待本机 CLI 输出…"]).join("\n")}
               </pre>
             </div>
@@ -309,10 +309,10 @@ export function ChatCanvas() {
             /* PRD First-run Empty State: Centered ChaoBot emblem + 3 quick starter instruction pills */
             <div className="flex min-h-[58vh] flex-col items-center justify-center text-center">
               <BotAvatar kind="chaobot" size="lg" className="mb-4" />
-              <h1 className="text-[22px] font-medium tracking-[-0.015em] text-[#f4f4f6]">
+              <h1 className="text-[22px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
                 有什么工程任务要交给 ChaoBot？
               </h1>
-              <p className="mt-2 max-w-[440px] text-[14px] leading-relaxed text-[#f4f4f6]/56">
+              <p className="mt-2 max-w-[440px] text-[14px] leading-relaxed text-[var(--on-surface-variant)]">
                 一句话派单给本机 Claude Code、Codex 或 DSH，常规研发自动推进，高风险操作先弹窗审批。
               </p>
 
@@ -324,7 +324,7 @@ export function ChatCanvas() {
                     onClick={() =>
                       void sendMessage(item.prompt, { worker: item.worker, forceDispatch: true })
                     }
-                    className="glass-card glass-card-interactive inline-flex items-center gap-2 rounded-full px-4 py-2 text-[13.5px] text-[#f4f4f6]/86"
+                    className="glass-card glass-card-interactive inline-flex items-center gap-2 rounded-full px-4 py-2 text-[13.5px] text-[var(--on-surface)]/88"
                   >
                     <span
                       className="h-2 w-2 rounded-full"
@@ -352,12 +352,12 @@ export function ChatCanvas() {
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="flex flex-col items-end">
-                      <div className="max-w-[82%] rounded-[20px] rounded-tr-[6px] border border-white/[0.1] bg-white/[0.085] px-4 py-2.5 text-[14.5px] leading-[1.58] text-[#f4f4f6] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
+                      <div className="max-w-[82%] rounded-[20px] rounded-tr-[6px] border border-[var(--hairline)] bg-[var(--surface-bubble-user)] px-4 py-2.5 text-[14.5px] leading-[1.58] text-[var(--on-surface)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
                         {msg.content}
                       </div>
-                      <div className="mt-1.5 flex items-center gap-2 px-1 text-[11.5px] text-[#f4f4f6]/44">
+                      <div className="mt-1.5 flex items-center gap-2 px-1 text-[11.5px] text-[var(--on-surface-muted)]">
                         {msg.source === "wecom" && (
-                          <span className="inline-flex items-center gap-1 text-[#34d399]/80">
+                          <span className="inline-flex items-center gap-1 text-[var(--emerald)]/80">
                             <Smartphone className="h-3 w-3" />
                             来自手机企微
                           </span>
@@ -380,10 +380,10 @@ export function ChatCanvas() {
                     />
                     <div className="min-w-0 flex-1">
                       <div className="mb-1.5 flex items-center gap-2">
-                        <span className="text-[13px] font-medium text-[#f4f4f6]/88">
+                        <span className="text-[13px] font-medium text-[var(--on-surface)]/90">
                           {activeTask ? WORKER_META[activeTask.worker].name : "ChaoBot"}
                         </span>
-                        <span className="tnum text-[11.5px] text-[#f4f4f6]/44">
+                        <span className="tnum text-[11.5px] text-[var(--on-surface-muted)]">
                           {formatClockTime(msg.createdAt)}
                         </span>
                       </div>
@@ -433,7 +433,7 @@ function IconActionButton({
       title={title}
       aria-label={title}
       onClick={onClick}
-      className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-[#f4f4f6]/70 transition-colors hover:bg-white/[0.1] hover:text-[#f4f4f6]"
+      className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
     >
       {icon}
     </button>

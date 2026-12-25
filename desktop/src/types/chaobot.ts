@@ -227,10 +227,25 @@ export interface ActivityEvent {
   timestamp: string;
 }
 
+export interface BootstrapResponse {
+  health: HealthSnapshot;
+  config: MaskedConfig;
+  toolScans: ToolScanItem[];
+  tasks: WorkerTask[];
+  messages: Record<string, ChatMessage[]>;
+  approvals: Record<string, ApprovalRequest>;
+  routines: RoutineItem[];
+  activities: ActivityEvent[];
+  daemonLogs: string[];
+}
+
 export type WsServerEvent =
   | { type: "health_update"; health: HealthSnapshot }
   | { type: "message_chunk"; sessionId: string; messageId: string; delta: string; done?: boolean }
+  | { type: "message_added"; message: ChatMessage }
   | { type: "task_updated"; task: WorkerTask }
   | { type: "approval_requested"; approval: ApprovalRequest }
   | { type: "approval_resolved"; approval: ApprovalRequest }
+  | { type: "activity_added"; activity: ActivityEvent }
+  | { type: "routine_updated"; routine: RoutineItem }
   | { type: "alert"; title: string; message: string; sessionId?: string };

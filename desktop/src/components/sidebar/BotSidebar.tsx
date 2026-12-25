@@ -3,14 +3,17 @@ import {
   Archive,
   ChevronDown,
   Command,
+  Moon,
   Plus,
   Settings,
   ShieldAlert,
   Sparkles,
+  Sun,
   Wifi,
 } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
+import { useEyeCareTheme } from "@/lib/theme";
 import { cn, formatRelativeTime, WORKER_META } from "@/lib/utils";
 import { useChaoBot } from "@/store/useChaoBotStore";
 import type { TaskStatus, WorkerTask } from "@/types/chaobot";
@@ -48,6 +51,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
   } = useChaoBot();
 
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const { theme, toggleTheme } = useEyeCareTheme();
 
   const { needsAttention, activeWorkers, archivedWorkers } = useMemo(() => {
     const attention: WorkerTask[] = [];
@@ -79,7 +83,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
 
   return (
     <aside
-      className="flex h-full w-[276px] shrink-0 flex-col border-r border-white/[0.07] select-none"
+      className="flex h-full w-[276px] shrink-0 flex-col border-r border-[var(--hairline)] select-none"
       style={{
         background: "var(--surface-sidebar)",
         backdropFilter: "blur(24px)",
@@ -91,10 +95,10 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
       <div className="px-3 pt-3.5 pb-2.5">
         <div className="mb-2.5 flex items-center justify-between px-1.5">
           <div className="flex items-center gap-2">
-            <span className="text-[12px] font-medium tracking-[0.04em] text-[#f4f4f6]/44 uppercase">
+            <span className="text-[12px] font-medium tracking-[0.04em] text-[var(--on-surface-muted)] uppercase">
               ChaoBot
             </span>
-            <span className="inline-flex items-center gap-1 rounded-full bg-[#10b981]/12 px-2 py-0.5 text-[11px] font-medium text-[#34d399]">
+            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--emerald-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--emerald)]">
               <Wifi className="h-2.5 w-2.5" />
               企微同步
             </span>
@@ -104,7 +108,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
             title="快捷切换会话 (⌘K)"
-            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-[#f4f4f6]/62 transition-colors hover:bg-white/[0.09] hover:text-[#f4f4f6]"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--hairline)] bg-[var(--surface-dim)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
           >
             <Command className="h-2.5 w-2.5" />K
           </button>
@@ -117,27 +121,27 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
           className={cn(
             "group relative flex w-full items-center gap-3 rounded-[16px] p-2.5 text-left transition-all duration-150",
             isMasterSelected
-              ? "bg-white/[0.095] shadow-[inset_0_1px_0_rgba(255,255,255,0.09),inset_0_0_0_1px_rgba(255,255,255,0.10)]"
-              : "hover:bg-white/[0.05]"
+              ? "bg-[var(--surface-active)] shadow-[inset_0_1px_0_rgba(255,255,255,0.09),inset_0_0_0_1px_rgba(255,255,255,0.10)]"
+              : "hover:bg-[var(--surface-dim)]"
           )}
         >
           <div className="relative">
             <BotAvatar kind="chaobot" size="md" />
             <StatusDot
               variant={pendingApprovals.length > 0 ? "approval" : "online"}
-              className="absolute -right-0.5 -bottom-0.5 ring-2 ring-[#111114]"
+              className="absolute -right-0.5 -bottom-0.5 ring-2 ring-[var(--surface-ring)]"
             />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1.5">
-              <span className="truncate text-[14px] font-medium text-[#f4f4f6]">ChaoBot 主管家</span>
+              <span className="truncate text-[14px] font-medium text-[var(--on-surface)]">ChaoBot 主管家</span>
               {pendingApprovals.length > 0 && (
-                <span className="tnum inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#f59e0b]/20 px-1.5 text-[11px] font-medium text-[#fbbf24]">
+                <span className="tnum inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--amber-bg)] px-1.5 text-[11px] font-medium text-[var(--amber)]">
                   {pendingApprovals.length}
                 </span>
               )}
             </div>
-            <p className="mt-0.5 truncate text-[12px] text-[#f4f4f6]/52">
+            <p className="mt-0.5 truncate text-[12px] text-[var(--on-surface-variant)]">
               全局调度 · Claude / Codex / DSH
             </p>
           </div>
@@ -150,11 +154,11 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
         {needsAttention.length > 0 && (
           <div className="mt-2 mb-3.5">
             <div className="mb-1.5 flex items-center justify-between px-2">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#fbbf24]">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--amber)]">
                 <ShieldAlert className="h-3.5 w-3.5" />
                 需要你确认
               </span>
-              <span className="tnum text-[11px] text-[#fbbf24]/80">{needsAttention.length}</span>
+              <span className="tnum text-[11px] text-[var(--amber)]/80">{needsAttention.length}</span>
             </div>
             <div className="flex flex-col gap-1">
               {needsAttention.map((task) => (
@@ -173,13 +177,13 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
         {/* Active Worker Sessions */}
         <div className="mt-1">
           <div className="mb-1.5 flex items-center justify-between px-2">
-            <span className="text-[11.5px] font-medium text-[#f4f4f6]/44">Worker 会话</span>
+            <span className="text-[11.5px] font-medium text-[var(--on-surface-muted)]">Worker 会话</span>
             <button
               id="sidebar-new-task-btn"
               type="button"
               onClick={onQuickDispatchOpen}
               title="快速派发新任务"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[#f4f4f6]/55 transition-colors hover:bg-white/[0.07] hover:text-[#f4f4f6]"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
             >
               <Plus className="h-3 w-3" />
               派单
@@ -200,17 +204,17 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
 
         {/* Collapsible Archived Sessions */}
         {archivedWorkers.length > 0 && (
-          <div className="mt-4 border-t border-white/[0.06] pt-2.5">
+          <div className="mt-4 border-t border-[var(--hairline)] pt-2.5">
             <button
               id="toggle-archived-btn"
               type="button"
               onClick={() => setArchivedOpen((v) => !v)}
-              className="flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-[12px] text-[#f4f4f6]/48 transition-colors hover:bg-white/[0.04] hover:text-[#f4f4f6]/75"
+              className="flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-[12px] text-[var(--on-surface-muted)] transition-colors hover:bg-[var(--surface-dim)] hover:text-[var(--on-surface)]/76"
             >
               <span className="inline-flex items-center gap-1.5">
                 <Archive className="h-3.5 w-3.5" />
                 已归档会话
-                <span className="tnum text-[11px] text-[#f4f4f6]/40">({archivedWorkers.length})</span>
+                <span className="tnum text-[11px] text-[var(--on-surface-muted)]">({archivedWorkers.length})</span>
               </span>
               <ChevronDown
                 className={cn(
@@ -237,11 +241,11 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
       </div>
 
       {/* Bottom Utility Rail: Avatar / Settings Gear / Tool Status Quick Capsule */}
-      <div className="border-t border-white/[0.07] p-3">
+      <div className="border-t border-[var(--hairline)] p-3">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             <div
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/[0.12] bg-white/[0.07] text-[12px] font-medium text-[#f4f4f6]"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--hairline-strong)] bg-[var(--surface-high)] text-[12px] font-medium text-[var(--on-surface)]"
               title="本机唯一控制者（企业微信白名单已验证）"
             >
               R
@@ -251,10 +255,24 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
               type="button"
               onClick={() => openSettings("model", false)}
               title="打开设置（大模型 / 企业微信 / 本机工具 / 安全审批）"
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-[#f4f4f6]/68 transition-all hover:bg-white/[0.1] hover:text-[#f4f4f6]"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-all hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
               aria-label="打开设置"
             >
               <Settings className="h-[15px] w-[15px]" />
+            </button>
+            <button
+              id="toggle-eyecare-theme-btn"
+              type="button"
+              onClick={toggleTheme}
+              title={theme === "warm-dark" ? "切换为暖纸护眼浅色" : "切换为暖墨护眼深色"}
+              aria-label="切换护眼配色主题"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-all hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+            >
+              {theme === "warm-dark" ? (
+                <Sun className="h-[15px] w-[15px]" />
+              ) : (
+                <Moon className="h-[15px] w-[15px]" />
+              )}
             </button>
           </div>
 
@@ -273,8 +291,8 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
             className={cn(
               "inline-flex items-center gap-2 rounded-full border px-2.5 py-1.5 text-[11.5px] transition-all",
               firstUnhealthyService
-                ? "border-[#fbbf24]/30 bg-[#f59e0b]/12 text-[#fbbf24] hover:bg-[#f59e0b]/18"
-                : "border-white/[0.08] bg-white/[0.04] text-[#f4f4f6]/68 hover:bg-white/[0.09] hover:text-[#f4f4f6]"
+                ? "border-[var(--amber-border)] bg-[var(--amber-bg)] text-[var(--amber)] hover:bg-[var(--amber-bg)]"
+                : "border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
             )}
           >
             <span className="flex items-center gap-1.5">
@@ -304,9 +322,9 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
           id="open-onboarding-btn"
           type="button"
           onClick={() => openSettings("model", true)}
-          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/[0.06] bg-white/[0.025] py-1.5 text-[11.5px] text-[#f4f4f6]/52 transition-colors hover:bg-white/[0.06] hover:text-[#f4f4f6]/82"
+          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--hairline)] bg-[var(--surface-card)] py-1.5 text-[11.5px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]/84"
         >
-          <Sparkles className="h-3 w-3 text-[#7cc4ff]" />
+          <Sparkles className="h-3 w-3 text-[var(--accent)]" />
           打开 4 步开箱配置向导
         </button>
       </div>
@@ -337,10 +355,10 @@ function WorkerRow({
       className={cn(
         "group flex w-full items-center gap-2.5 rounded-[14px] px-2.5 py-2 text-left transition-all duration-150",
         selected
-          ? "bg-white/[0.095] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.09)]"
+          ? "bg-[var(--surface-active)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.09)]"
           : highlightAmber
-          ? "bg-[#f59e0b]/[0.07] shadow-[inset_0_0_0_1px_rgba(251,191,36,0.18)] hover:bg-[#f59e0b]/[0.12]"
-          : "hover:bg-white/[0.045]",
+          ? "bg-[var(--amber-bg)] shadow-[inset_0_0_0_1px_rgba(251,191,36,0.18)] hover:bg-[var(--amber-solid)]/[0.12]"
+          : "hover:bg-[var(--surface-dim)]",
         muted && "opacity-65 hover:opacity-95"
       )}
     >
@@ -348,14 +366,14 @@ function WorkerRow({
         <BotAvatar kind={task.worker} size="sm" />
         <StatusDot
           variant={taskStatusToDot(task.status)}
-          className="absolute -right-0.5 -bottom-0.5 ring-2 ring-[#111114]"
+          className="absolute -right-0.5 -bottom-0.5 ring-2 ring-[var(--surface-ring)]"
         />
       </div>
 
       <div className="min-w-0 flex-1">
         <div className="flex items-center justify-between gap-1.5">
-          <span className="truncate text-[13.5px] font-medium text-[#f4f4f6]">{task.title}</span>
-          <span className="tnum shrink-0 text-[11px] text-[#f4f4f6]/44">
+          <span className="truncate text-[13.5px] font-medium text-[var(--on-surface)]">{task.title}</span>
+          <span className="tnum shrink-0 text-[11px] text-[var(--on-surface-muted)]">
             {formatRelativeTime(task.updatedAt)}
           </span>
         </div>
@@ -366,15 +384,15 @@ function WorkerRow({
           >
             {meta.name}
           </span>
-          <span className="text-[#f4f4f6]/25">·</span>
-          <span className="truncate font-mono text-[11px] text-[#f4f4f6]/46">
+          <span className="text-[var(--on-surface-muted)]">·</span>
+          <span className="truncate font-mono text-[11px] text-[var(--on-surface-muted)]">
             {task.branchName ?? task.projectName}
           </span>
         </div>
       </div>
 
       {task.unread && !selected && (
-        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#7cc4ff]" aria-hidden="true" />
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" aria-hidden="true" />
       )}
     </button>
   );

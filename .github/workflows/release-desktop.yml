@@ -70,13 +70,15 @@ jobs:
           面向本地 ZeroClaw（Rust）工程主管的深色毛玻璃桌面客户端与同源静态 Web 产物。
 
           ### 下载说明
-          - **Windows 免安装绿色版（推荐直接双击运行）**：下载 `ChaoBot_0.1.0_x64-portable.exe`
+          - **Windows 一体化免安装绿色版（推荐，内置后端双击即用）**：下载 `ChaoBot_{tag}_x64-portable.exe`
           - **Windows 安装版 (x64)**：下载 `.exe`（NSIS 安装包）或 `.msi`
           - **macOS (Apple Silicon)**：下载 `.dmg` 拖入应用程序目录
-          - **Linux (x64)**：下载 `.AppImage` 或 `.deb`
-          - **纯静态 Web 产物**：下载 `chaobot-web-static-{tag}.zip` 可直接托管到 ZeroClaw 网关
+          - **Linux (x64)**：下载 `.AppImage`、`.deb` 或 `.rpm`
+          - **纯静态 Web 产物**：下载 `chaobot-web-static-{tag}.zip`
 
-          > 本机未启动 ZeroClaw 守护进程（`127.0.0.1:8787`）时，应用会自动进入离线交互预览模式，可直接测试全部视图、任务派单、高风险审批、`⌘K` 命令面板与 4 步开箱向导。
+          ### 本版本亮点
+          - **前后端一体化单文件**：内置本机回环 Rust 后端（`127.0.0.1:8787`），双击直接运行，支持真实大模型 API 测活/对话、企业微信推送测试、本机 Claude Code / Codex / DSH 扫描与调用、`git worktree` 隔离、高风险审批拦截与本地配置原子保存回滚。
+          - **低蓝光护眼配色**：默认「暖墨护眼」低蓝光深色主题，并支持左下角一键切换「暖纸护眼」浅色模式。
           """)
           with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
               f.write(notes)
@@ -157,7 +159,7 @@ jobs:
         shell: pwsh
         run: |
           $src = "desktop/src-tauri/target/release/chaobot-desktop.exe"
-          $dst = "desktop/ChaoBot_0.1.0_x64-portable.exe"
+          $dst = "desktop/ChaoBot_$($env:TAG)_x64-portable.exe"
           if (-not (Test-Path $src)) {
             throw "Expected standalone binary not found at $src"
           }

@@ -88,7 +88,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "新建 Worker 任务派单",
         subtitle: "选择 Claude Code / Codex / DSH 与隔离工作区",
         keywords: "new task dispatch claude codex dsh paidan",
-        icon: <Plus className="h-4 w-4 text-[#7cc4ff]" />,
+        icon: <Plus className="h-4 w-4 text-[var(--accent)]" />,
         run: () => {
           selectSession("chaobot");
           onQuickDispatchOpen();
@@ -101,7 +101,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "切换到「今日」总览",
         subtitle: "查看待审批项、今日交付与时间线",
         keywords: "today jinri overview",
-        icon: <Sun className="h-4 w-4 text-[#fbbf24]" />,
+        icon: <Sun className="h-4 w-4 text-[var(--amber)]" />,
         run: () => {
           setActiveView("today");
           close();
@@ -113,7 +113,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "切换到「例行」维护",
         subtitle: "管理定时巡检与自动化维护任务",
         keywords: "routines lixing cron schedule",
-        icon: <CalendarClock className="h-4 w-4 text-[#34d399]" />,
+        icon: <CalendarClock className="h-4 w-4 text-[var(--emerald)]" />,
         run: () => {
           setActiveView("routines");
           close();
@@ -125,7 +125,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "打开设置浮层",
         subtitle: "大模型 / 企业微信 / 本机工具 / 安全审批",
         keywords: "settings config model wecom tools safety",
-        icon: <Settings className="h-4 w-4 text-[#f4f4f6]/75" />,
+        icon: <Settings className="h-4 w-4 text-[var(--on-surface)]/76" />,
         run: () => {
           openSettings("model", false);
           close();
@@ -137,7 +137,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "打开 4 步开箱配置向导",
         subtitle: "从大模型到安全审批一次跑通",
         keywords: "wizard onboarding guide",
-        icon: <Sparkles className="h-4 w-4 text-[#7cc4ff]" />,
+        icon: <Sparkles className="h-4 w-4 text-[var(--accent)]" />,
         run: () => {
           openSettings("model", true);
           close();
@@ -149,7 +149,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "重启 ZeroClaw 后台守护进程",
         subtitle: "平滑重启并恢复企微 WebSocket 长连接",
         keywords: "restart daemon zeroclaw",
-        icon: <RotateCw className="h-4 w-4 text-[#f4f4f6]/75" />,
+        icon: <RotateCw className="h-4 w-4 text-[var(--on-surface)]/76" />,
         run: () => {
           void restartDaemon();
           close();
@@ -161,7 +161,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "模拟高风险审批与原生通知",
         subtitle: "验证琥珀色审批卡与点击通知直达会话",
         keywords: "demo approval notification test",
-        icon: <Bell className="h-4 w-4 text-[#fbbf24]" />,
+        icon: <Bell className="h-4 w-4 text-[var(--amber)]" />,
         run: () => {
           simulateApprovalNotification();
           close();
@@ -173,7 +173,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "模拟网络/Key 异常大白话报错卡",
         subtitle: "验证柔和珊瑚红报错卡与一键跳设置修复",
         keywords: "demo error card coral test",
-        icon: <AlertTriangle className="h-4 w-4 text-[#f87171]" />,
+        icon: <AlertTriangle className="h-4 w-4 text-[var(--coral)]" />,
         run: () => {
           simulateNetworkErrorCard();
           close();
@@ -185,7 +185,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         title: "预览首次空状态与 3 快捷胶囊",
         subtitle: "清空主对话流查看首次开箱空态",
         keywords: "demo empty state starter",
-        icon: <MessageSquare className="h-4 w-4 text-[#f4f4f6]/68" />,
+        icon: <MessageSquare className="h-4 w-4 text-[var(--on-surface-variant)]" />,
         run: () => {
           clearActiveChatToEmptyDemo();
           close();
@@ -234,8 +234,8 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
       }}
     >
       <div className="glass-modal animate-modal-enter w-full max-w-[560px] overflow-hidden rounded-[22px]">
-        <div className="flex items-center gap-3 border-b border-white/[0.08] px-4 py-3.5">
-          <Search className="h-4 w-4 shrink-0 text-[#f4f4f6]/48" />
+        <div className="flex items-center gap-3 border-b border-[var(--hairline)] px-4 py-3.5">
+          <Search className="h-4 w-4 shrink-0 text-[var(--on-surface-muted)]" />
           <input
             ref={inputRef}
             id="cmdk-search-input"
@@ -256,16 +256,16 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
               }
             }}
             placeholder="模糊搜索会话、新建派单或跳转设置…"
-            className="flex-1 bg-transparent text-[14.5px] text-[#f4f4f6] placeholder:text-[#f4f4f6]/40 focus:outline-none"
+            className="flex-1 bg-transparent text-[14.5px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
           />
-          <kbd className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-[#f4f4f6]/50">
+          <kbd className="rounded-md border border-[var(--hairline)] bg-[var(--surface-dim)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--on-surface-muted)]">
             ESC
           </kbd>
         </div>
 
         <div className="max-h-[380px] overflow-y-auto p-2">
           {filtered.length === 0 ? (
-            <div className="py-10 text-center text-[13.5px] text-[#f4f4f6]/46">
+            <div className="py-10 text-center text-[13.5px] text-[var(--on-surface-muted)]">
               没有匹配的会话或命令
             </div>
           ) : (
@@ -275,7 +275,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
               return (
                 <div key={item.id}>
                   {showGroup && (
-                    <div className="px-2.5 pt-2.5 pb-1 text-[11px] font-medium text-[#f4f4f6]/42">
+                    <div className="px-2.5 pt-2.5 pb-1 text-[11px] font-medium text-[var(--on-surface-muted)]">
                       {item.group}
                     </div>
                   )}
@@ -285,18 +285,18 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
                     onClick={item.run}
                     className={cn(
                       "flex w-full items-center gap-3 rounded-[13px] px-2.5 py-2 text-left transition-colors",
-                      isSelected ? "bg-white/[0.1]" : "hover:bg-white/[0.06]"
+                      isSelected ? "bg-white/[0.1]" : "hover:bg-[var(--surface-high)]"
                     )}
                   >
-                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/[0.05]">
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-dim)]">
                       {item.icon}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-[13.5px] font-medium text-[#f4f4f6]">
+                      <p className="truncate text-[13.5px] font-medium text-[var(--on-surface)]">
                         {item.title}
                       </p>
                       {item.subtitle && (
-                        <p className="truncate text-[12px] text-[#f4f4f6]/48">{item.subtitle}</p>
+                        <p className="truncate text-[12px] text-[var(--on-surface-muted)]">{item.subtitle}</p>
                       )}
                     </div>
                   </button>

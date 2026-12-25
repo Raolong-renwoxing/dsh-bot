@@ -86,7 +86,7 @@ export function FloatingComposer({
         className="pointer-events-none fixed right-0 bottom-0 left-[276px] -z-10 h-28 max-md:left-0"
         style={{
           background:
-            "linear-gradient(to top, rgba(14,14,16,0.96) 28%, rgba(14,14,16,0.55) 70%, transparent)",
+            "linear-gradient(to top, rgba(var(--surface-veil-rgb), 0.96) 28%, rgba(var(--surface-veil-rgb), 0.55) 70%, transparent)",
         }}
       />
 
@@ -95,11 +95,11 @@ export function FloatingComposer({
         {popoverOpen && (
           <div className="glass-modal animate-modal-enter mb-2.5 rounded-[22px] p-4">
             <div className="mb-3 flex items-center justify-between">
-              <span className="text-[13px] font-medium text-[#f4f4f6]">快捷派单与附件</span>
+              <span className="text-[13px] font-medium text-[var(--on-surface)]">快捷派单与附件</span>
               <button
                 type="button"
                 onClick={() => setPopoverOpen(false)}
-                className="rounded-lg p-1 text-[#f4f4f6]/45 hover:bg-white/[0.08] hover:text-[#f4f4f6]"
+                className="rounded-lg p-1 text-[var(--on-surface-muted)] hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -121,34 +121,34 @@ export function FloatingComposer({
                       "flex items-center gap-2.5 rounded-[14px] border p-2.5 text-left transition-all",
                       active
                         ? "border-white/25 bg-white/[0.1]"
-                        : "border-white/[0.07] bg-white/[0.03] hover:bg-white/[0.06]"
+                        : "border-[var(--hairline)] bg-[var(--surface-card)] hover:bg-[var(--surface-high)]"
                     )}
                   >
                     <BotAvatar kind={kind} size="sm" />
                     <div className="min-w-0">
-                      <p className="text-[13px] font-medium text-[#f4f4f6]">{meta.name}</p>
-                      <p className="truncate text-[11px] text-[#f4f4f6]/48">{meta.description}</p>
+                      <p className="text-[13px] font-medium text-[var(--on-surface)]">{meta.name}</p>
+                      <p className="truncate text-[11px] text-[var(--on-surface-muted)]">{meta.description}</p>
                     </div>
                   </button>
                 );
               })}
             </div>
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-3 text-[12.5px]">
-              <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-white/[0.08] bg-[#0e0e10]/65 px-2.5 py-1.5">
-                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#f4f4f6]/45" />
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--hairline)] pt-3 text-[12.5px]">
+              <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--hairline)] bg-[var(--surface-input)] px-2.5 py-1.5">
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--on-surface-muted)]" />
                 <input
                   type="text"
                   value={dispatchRepo}
                   onChange={(e) => setDispatchRepo(e.target.value)}
                   placeholder="工作区仓库路径"
-                  className="w-full bg-transparent font-mono text-[12px] text-[#f4f4f6]/88 focus:outline-none"
+                  className="w-full bg-transparent font-mono text-[12px] text-[var(--on-surface)]/90 focus:outline-none"
                 />
               </div>
 
               <div className="flex items-center gap-3">
-                <label className="flex items-center gap-2 text-[#f4f4f6]/70">
-                  <GitBranch className="h-3.5 w-3.5 text-[#f4f4f6]/48" />
+                <label className="flex items-center gap-2 text-[var(--on-surface-variant)]">
+                  <GitBranch className="h-3.5 w-3.5 text-[var(--on-surface-muted)]" />
                   <span>worktree 隔离</span>
                   <Switch checked={isolateWorktree} onCheckedChange={setIsolateWorktree} />
                 </label>
@@ -156,7 +156,7 @@ export function FloatingComposer({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-3 py-1.5 text-[12px] text-[#f4f4f6]/82 transition-colors hover:bg-white/[0.1]"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-3 py-1.5 text-[12px] text-[var(--on-surface)]/84 transition-colors hover:bg-[var(--surface-active)]"
                 >
                   <Paperclip className="h-3.5 w-3.5" />
                   添加附件
@@ -183,7 +183,7 @@ export function FloatingComposer({
           <div className="mb-2 flex flex-wrap items-center gap-2 px-3">
             {selectedWorker && (
               <span
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.12] px-2.5 py-1 text-[12px] font-medium"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline-strong)] px-2.5 py-1 text-[12px] font-medium"
                 style={{
                   backgroundColor: WORKER_META[selectedWorker].bg,
                   color: WORKER_META[selectedWorker].color,
@@ -201,7 +201,7 @@ export function FloatingComposer({
               </span>
             )}
             {attachedFile && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.08] px-2.5 py-1 font-mono text-[12px] text-[#f4f4f6]/82">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-white/[0.08] px-2.5 py-1 font-mono text-[12px] text-[var(--on-surface)]/84">
                 <Paperclip className="h-3 w-3" />
                 {attachedFile}
                 <button
@@ -226,8 +226,8 @@ export function FloatingComposer({
             title="快捷派单或添加附件"
             aria-label="快捷派单或添加附件"
             className={cn(
-              "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.05] text-[#f4f4f6]/75 transition-all hover:bg-white/[0.12] hover:text-[#f4f4f6]",
-              popoverOpen && "rotate-45 bg-white/[0.14] text-[#f4f4f6]"
+              "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface)]/76 transition-all hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]",
+              popoverOpen && "rotate-45 bg-white/[0.14] text-[var(--on-surface)]"
             )}
           >
             <Plus className="h-4 w-4" />
@@ -252,7 +252,7 @@ export function FloatingComposer({
                 ? `向 ${WORKER_META[selectedWorker].name} 下达新任务…`
                 : "给 ChaoBot 发指令（如「让 Claude 补全单测」或直接追问）…"
             }
-            className="my-1.5 max-h-[136px] min-h-[24px] flex-1 resize-none bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[#f4f4f6] placeholder:text-[#f4f4f6]/48 focus:outline-none"
+            className="my-1.5 max-h-[136px] min-h-[24px] flex-1 resize-none bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
           />
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -265,7 +265,7 @@ export function FloatingComposer({
               }}
               title="语音输入（占位，即将支持本地转写）"
               aria-label="语音输入"
-              className="flex h-9 w-9 items-center justify-center rounded-full text-[#f4f4f6]/52 transition-colors hover:bg-white/[0.08] hover:text-[#f4f4f6]"
+              className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
             >
               <Mic className="h-[17px] w-[17px]" />
             </button>
@@ -279,8 +279,8 @@ export function FloatingComposer({
               className={cn(
                 "flex h-9 w-9 items-center justify-center rounded-full transition-all duration-150",
                 text.trim()
-                  ? "bg-[#f4f4f6] text-[#0e0e10] shadow-[0_4px_16px_rgba(244,244,246,0.22)] hover:scale-[1.03] active:scale-[0.97]"
-                  : "bg-white/[0.07] text-[#f4f4f6]/30"
+                  ? "bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] shadow-[0_4px_16px_rgba(244,244,246,0.22)] hover:scale-[1.03] active:scale-[0.97]"
+                  : "bg-[var(--surface-high)] text-[var(--on-surface-muted)]"
               )}
             >
               <ArrowUp className="h-[18px] w-[18px] stroke-[2.2]" />
@@ -289,7 +289,7 @@ export function FloatingComposer({
         </div>
 
         {voiceNotice && (
-          <p className="mt-1.5 text-center text-[11.5px] text-[#f4f4f6]/50">
+          <p className="mt-1.5 text-center text-[11.5px] text-[var(--on-surface-muted)]">
             语音输入通道预留中，当前可直接使用文字或手机企业微信语音转文字派单。
           </p>
         )}

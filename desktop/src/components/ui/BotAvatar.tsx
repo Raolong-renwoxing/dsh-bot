@@ -25,9 +25,9 @@ export function BotAvatar({ kind, size = "md", className }: BotAvatarProps) {
         )}
         style={{
           background:
-            "radial-gradient(circle at 30% 25%, rgba(124,196,255,0.32), rgba(24,24,30,0.96) 72%)",
+            "radial-gradient(circle at 30% 25%, rgba(127,182,150,0.34), rgba(26,31,26,0.96) 72%)",
           boxShadow:
-            "inset 0 1px 0 rgba(255,255,255,0.22), inset 0 0 0 1px rgba(124,196,255,0.32), 0 6px 16px -6px rgba(0,0,0,0.65)",
+            "inset 0 1px 0 rgba(235,232,220,0.22), inset 0 0 0 1px rgba(127,182,150,0.38), 0 6px 16px -6px rgba(0,0,0,0.45)",
         }}
         aria-hidden="true"
       >
@@ -38,13 +38,13 @@ export function BotAvatar({ kind, size = "md", className }: BotAvatarProps) {
         >
           <path
             d="M12 3.2L14.4 9.6L20.8 12L14.4 14.4L12 20.8L9.6 14.4L3.2 12L9.6 9.6L12 3.2Z"
-            fill="url(#chaobot-star)"
+            fill="url(#chaobot-sage-star)"
           />
-          <circle cx="12" cy="12" r="2.2" fill="#0E0E10" />
+          <circle cx="12" cy="12" r="2.2" fill="#161815" />
           <defs>
-            <linearGradient id="chaobot-star" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-              <stop stopColor="#E6F4FF" />
-              <stop offset="1" stopColor="#7CC4FF" />
+            <linearGradient id="chaobot-sage-star" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+              <stop stopColor="#E6F2EA" />
+              <stop offset="1" stopColor="#7FB696" />
             </linearGradient>
           </defs>
         </svg>
@@ -64,7 +64,7 @@ export function BotAvatar({ kind, size = "md", className }: BotAvatarProps) {
       style={{
         backgroundColor: meta.bg,
         color: meta.color,
-        boxShadow: `inset 0 1px 0 rgba(255,255,255,0.12), inset 0 0 0 1px ${meta.color}40`,
+        boxShadow: "inset 0 1px 0 var(--specular-top), inset 0 0 0 1px var(--hairline-strong)",
       }}
       aria-hidden="true"
     >

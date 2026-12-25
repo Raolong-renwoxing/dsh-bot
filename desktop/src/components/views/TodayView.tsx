@@ -26,17 +26,17 @@ export function TodayView() {
         {/* Header */}
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h1 className="text-[22px] font-medium tracking-[-0.015em] text-[#f4f4f6]">今日总览</h1>
-            <p className="mt-1 text-[13.5px] text-[#f4f4f6]/56">
+            <h1 className="text-[22px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">今日总览</h1>
+            <p className="mt-1 text-[13.5px] text-[var(--on-surface-variant)]">
               所有 Worker 进展、待你确认的高风险拦截与例行巡检，一页看清。
             </p>
           </div>
           <button
             type="button"
             onClick={() => openSettings("tools", false)}
-            className="glass-card glass-card-interactive inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12.5px] text-[#f4f4f6]/76"
+            className="glass-card glass-card-interactive inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12.5px] text-[var(--on-surface)]/78"
           >
-            <Terminal className="h-3.5 w-3.5 text-[#7cc4ff]" />
+            <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
             查看守护进程与日志
           </button>
         </div>
@@ -56,11 +56,11 @@ export function TodayView() {
         {/* Pinned Pending Approvals ("Needs you, first") */}
         <section aria-label="等待审批">
           <div className="mb-2.5 flex items-center justify-between">
-            <h2 className="inline-flex items-center gap-2 text-[15px] font-medium text-[#f4f4f6]">
-              <ShieldAlert className="h-4 w-4 text-[#fbbf24]" />
+            <h2 className="inline-flex items-center gap-2 text-[15px] font-medium text-[var(--on-surface)]">
+              <ShieldAlert className="h-4 w-4 text-[var(--amber)]" />
               等待你审批
             </h2>
-            <span className="tnum text-[12px] text-[#f4f4f6]/48">
+            <span className="tnum text-[12px] text-[var(--on-surface-muted)]">
               {pendingApprovals.length > 0
                 ? `${pendingApprovals.length} 项高风险操作等待决策`
                 : "暂无待审批项"}
@@ -79,8 +79,8 @@ export function TodayView() {
               ))}
             </div>
           ) : (
-            <div className="glass-card flex items-center gap-3 rounded-[18px] px-4 py-4 text-[13.5px] text-[#f4f4f6]/60">
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34d399]" />
+            <div className="glass-card flex items-center gap-3 rounded-[18px] px-4 py-4 text-[13.5px] text-[var(--on-surface-variant)]">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--emerald)]" />
               当前没有挂起的高风险操作，所有常规任务均在安全沙箱内平稳运行。
             </div>
           )}
@@ -89,11 +89,11 @@ export function TodayView() {
         {/* Active Tasks */}
         <section aria-label="今日任务进度">
           <div className="mb-2 flex items-center justify-between">
-            <h2 className="inline-flex items-center gap-2 text-[15px] font-medium text-[#f4f4f6]">
-              <Sparkles className="h-4 w-4 text-[#7cc4ff]" />
+            <h2 className="inline-flex items-center gap-2 text-[15px] font-medium text-[var(--on-surface)]">
+              <Sparkles className="h-4 w-4 text-[var(--accent)]" />
               今日任务卡片
             </h2>
-            <span className="text-[12px] text-[#f4f4f6]/46">点击任意卡片直达会话</span>
+            <span className="text-[12px] text-[var(--on-surface-muted)]">点击任意卡片直达会话</span>
           </div>
           <div className="flex flex-col">
             {activeTasks.map((task) => (
@@ -104,11 +104,11 @@ export function TodayView() {
 
         {/* Chronological Feed */}
         <section aria-label="今日动态时间线">
-          <h2 className="mb-3 inline-flex items-center gap-2 text-[15px] font-medium text-[#f4f4f6]">
-            <Clock className="h-4 w-4 text-[#f4f4f6]/58" />
+          <h2 className="mb-3 inline-flex items-center gap-2 text-[15px] font-medium text-[var(--on-surface)]">
+            <Clock className="h-4 w-4 text-[var(--on-surface-variant)]" />
             动态时间线
           </h2>
-          <div className="glass-card divide-y divide-white/[0.06] rounded-[20px] px-4">
+          <div className="glass-card divide-y divide-[var(--hairline)] rounded-[20px] px-4">
             {activities.map((evt) => (
               <div
                 key={evt.id}
@@ -117,8 +117,8 @@ export function TodayView() {
                 <div className="flex min-w-0 items-start gap-3">
                   <BotAvatar kind={evt.worker ?? "chaobot"} size="sm" className="mt-0.5" />
                   <div className="min-w-0">
-                    <p className="font-medium text-[#f4f4f6]">{evt.title}</p>
-                    <p className="mt-0.5 truncate text-[12.5px] text-[#f4f4f6]/58">{evt.detail}</p>
+                    <p className="font-medium text-[var(--on-surface)]">{evt.title}</p>
+                    <p className="mt-0.5 truncate text-[12.5px] text-[var(--on-surface-variant)]">{evt.detail}</p>
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-3">
@@ -126,12 +126,12 @@ export function TodayView() {
                     <button
                       type="button"
                       onClick={() => selectSession(evt.sessionId!)}
-                      className="text-[12px] text-[#7cc4ff] hover:underline"
+                      className="text-[12px] text-[var(--accent)] hover:underline"
                     >
                       查看
                     </button>
                   )}
-                  <span className="tnum font-mono text-[12px] text-[#f4f4f6]/44">
+                  <span className="tnum font-mono text-[12px] text-[var(--on-surface-muted)]">
                     {formatClockTime(evt.timestamp)}
                   </span>
                 </div>
@@ -162,15 +162,15 @@ function KpiTile({
           mono ? "font-mono text-[20px]" : ""
         } ${
           tone === "amber"
-            ? "text-[#fbbf24]"
+            ? "text-[var(--amber)]"
             : tone === "emerald"
-            ? "text-[#34d399]"
-            : "text-[#f4f4f6]"
+            ? "text-[var(--emerald)]"
+            : "text-[var(--on-surface)]"
         }`}
       >
         {value}
       </div>
-      <div className="mt-0.5 text-[12.5px] text-[#f4f4f6]/54">{label}</div>
+      <div className="mt-0.5 text-[12.5px] text-[var(--on-surface-variant)]">{label}</div>
     </div>
   );
 }

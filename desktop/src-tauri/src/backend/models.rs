@@ -1,0 +1,459 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerKind {
+    Claude,
+    Codex,
+    Dsh,
+}
+
+impl WorkerKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Dsh => "DSH",
+        }
+    }
+
+    pub fn detect_from_prompt(prompt: &str, fallback: Self) -> Self {
+        let lower = prompt.to_ascii_lowercase();
+        if lower.contains("codex") {
+            Self::Codex
+        } else if lower.contains("dsh") || lower.contains("deepseek") {
+            Self::Dsh
+        } else if lower.contains("claude") {
+            Self::Claude
+        } else {
+            fallback
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    WaitingApproval,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HighRiskCategory {
+    GitPush,
+    DeleteBranchOrTag,
+    DeleteFiles,
+    MergeBranchOrPr,
+    DestructiveGitReset,
+}
+
+impl HighRiskCategory {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::GitPush => "推送远端 (git push)",
+            Self::DeleteBranchOrTag => "删除分支/标签",
+            Self::DeleteFiles => "删除文件/目录",
+            Self::MergeBranchOrPr => "合并分支 / PR",
+            Self::DestructiveGitReset => "破坏性 Git 重置/清理",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthServiceItem {
+    pub id: String,
+    pub label: String,
+    pub state: String,
+    pub latency_ms: Option<u64>,
+    pub detail: String,
+    pub fix_tab: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthSnapshot {
+    pub daemon_online: bool,
+    pub mode: String,
+    pub endpoint: String,
+    pub uptime_secs: u64,
+    pub services: Vec<HealthServiceItem>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolScanItem {
+    pub worker: WorkerKind,
+    pub name: String,
+    pub bin_path: String,
+    pub installed: bool,
+    pub logged_in: bool,
+    pub version: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredModelConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub model_name: String,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredWeComConfig {
+    pub enabled: bool,
+    pub corp_id: String,
+    pub agent_id: String,
+    pub bot_id: String,
+    pub secret: String,
+    pub allowed_user_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolsConfig {
+    pub default_worker: WorkerKind,
+    pub default_repo_root: String,
+    pub claude_bin: String,
+    pub codex_bin: String,
+    pub dsh_bin: String,
+    pub dsh_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafetyConfig {
+    pub require_high_risk_approval: bool,
+    pub isolate_worktrees_by_default: bool,
+    pub stall_timeout_secs: u64,
+    pub turn_timeout_secs: u64,
+    pub max_concurrent_tasks: u32,
+    pub high_risk_actions: Vec<HighRiskCategory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredConfig {
+    pub is_configured: bool,
+    pub model: StoredModelConfig,
+    pub wecom: StoredWeComConfig,
+    pub tools: ToolsConfig,
+    pub safety: SafetyConfig,
+}
+
+impl Default for StoredConfig {
+    fn default() -> Self {
+        let default_repo = std::env::current_dir()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| ".".to_string());
+        Self {
+            is_configured: false,
+            model: StoredModelConfig {
+                provider: "openai-compatible".into(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                model_name: "deepseek-chat".into(),
+                api_key: String::new(),
+            },
+            wecom: StoredWeComConfig {
+                enabled: false,
+                corp_id: String::new(),
+                agent_id: String::new(),
+                bot_id: String::new(),
+                secret: String::new(),
+                allowed_user_id: String::new(),
+            },
+            tools: ToolsConfig {
+                default_worker: WorkerKind::Claude,
+                default_repo_root: default_repo,
+                claude_bin: "claude".into(),
+                codex_bin: "codex".into(),
+                dsh_bin: "dsh".into(),
+                dsh_port: 39180,
+            },
+            safety: SafetyConfig {
+                require_high_risk_approval: true,
+                isolate_worktrees_by_default: true,
+                stall_timeout_secs: 180,
+                turn_timeout_secs: 1800,
+                max_concurrent_tasks: 3,
+                high_risk_actions: vec![
+                    HighRiskCategory::GitPush,
+                    HighRiskCategory::DeleteBranchOrTag,
+                    HighRiskCategory::DeleteFiles,
+                    HighRiskCategory::MergeBranchOrPr,
+                    HighRiskCategory::DestructiveGitReset,
+                ],
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskedModelConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub model_name: String,
+    pub has_api_key: bool,
+    pub masked_api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskedWeComConfig {
+    pub enabled: bool,
+    pub corp_id: String,
+    pub agent_id: String,
+    pub bot_id: String,
+    pub has_secret: bool,
+    pub masked_secret: String,
+    pub allowed_user_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskedConfig {
+    pub is_configured: bool,
+    pub model: MaskedModelConfig,
+    pub wecom: MaskedWeComConfig,
+    pub tools: ToolsConfig,
+    pub safety: SafetyConfig,
+}
+
+impl StoredConfig {
+    pub fn to_masked(&self) -> MaskedConfig {
+        MaskedConfig {
+            is_configured: self.is_configured,
+            model: MaskedModelConfig {
+                provider: self.model.provider.clone(),
+                base_url: self.model.base_url.clone(),
+                model_name: self.model.model_name.clone(),
+                has_api_key: !self.model.api_key.trim().is_empty(),
+                masked_api_key: mask_secret(&self.model.api_key),
+            },
+            wecom: MaskedWeComConfig {
+                enabled: self.wecom.enabled,
+                corp_id: self.wecom.corp_id.clone(),
+                agent_id: self.wecom.agent_id.clone(),
+                bot_id: self.wecom.bot_id.clone(),
+                has_secret: !self.wecom.secret.trim().is_empty(),
+                masked_secret: mask_secret(&self.wecom.secret),
+                allowed_user_id: self.wecom.allowed_user_id.clone(),
+            },
+            tools: self.tools.clone(),
+            safety: self.safety.clone(),
+        }
+    }
+}
+
+pub fn mask_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".into();
+    }
+    let prefix: String = chars[..3].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}••••••••••••••••{suffix}")
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUpdateInput {
+    pub provider: String,
+    pub base_url: String,
+    pub model_name: String,
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeComUpdateInput {
+    pub enabled: bool,
+    pub corp_id: String,
+    pub agent_id: String,
+    pub bot_id: String,
+    pub secret: Option<String>,
+    pub allowed_user_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigUpdatePayload {
+    pub model: ModelUpdateInput,
+    pub wecom: WeComUpdateInput,
+    pub tools: ToolsConfig,
+    pub safety: SafetyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectivityTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+    pub fix_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionStep {
+    pub id: String,
+    pub tool: String,
+    pub summary: String,
+    pub duration_ms: u64,
+    pub status: String,
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub task_id: String,
+    pub worker: WorkerKind,
+    pub category: HighRiskCategory,
+    pub action_label: String,
+    pub target_path: String,
+    pub branch_name: Option<String>,
+    pub command_preview: String,
+    pub impact_summary: String,
+    pub status: String,
+    pub decided_at: Option<String>,
+    pub note: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineErrorCardData {
+    pub id: String,
+    pub title: String,
+    pub reason: String,
+    pub fix_label: String,
+    pub fix_tab: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub source: Option<String>,
+    pub content: String,
+    pub created_at: String,
+    pub streaming: Option<bool>,
+    pub steps: Option<Vec<ExecutionStep>>,
+    pub dispatch_task_id: Option<String>,
+    pub approval_id: Option<String>,
+    pub error_card: Option<InlineErrorCardData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerTask {
+    pub id: String,
+    pub title: String,
+    pub worker: WorkerKind,
+    pub project_name: String,
+    pub repo_root: String,
+    pub working_dir: String,
+    pub worktree_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub native_session_id: Option<String>,
+    pub status: TaskStatus,
+    pub archived: bool,
+    pub unread: bool,
+    pub last_prompt: String,
+    pub last_output_preview: String,
+    pub diff_summary: Option<String>,
+    pub diff_patch: Option<String>,
+    pub terminal_tail: Option<Vec<String>>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub cron: String,
+    pub cron_label: String,
+    pub worker: WorkerKind,
+    pub repo_root: String,
+    pub enabled: bool,
+    pub running: bool,
+    pub last_status: String,
+    pub last_run_at: Option<String>,
+    pub last_summary: String,
+    pub next_run_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityEvent {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub session_id: Option<String>,
+    pub worker: Option<WorkerKind>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedState {
+    pub task_counter: u64,
+    pub tasks: Vec<WorkerTask>,
+    pub messages: HashMap<String, Vec<ChatMessage>>,
+    pub approvals: HashMap<String, ApprovalRequest>,
+    pub routines: Vec<RoutineItem>,
+    pub activities: Vec<ActivityEvent>,
+    pub daemon_logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapResponse {
+    pub health: HealthSnapshot,
+    pub config: MaskedConfig,
+    pub tool_scans: Vec<ToolScanItem>,
+    pub tasks: Vec<WorkerTask>,
+    pub messages: HashMap<String, Vec<ChatMessage>>,
+    pub approvals: HashMap<String, ApprovalRequest>,
+    pub routines: Vec<RoutineItem>,
+    pub activities: Vec<ActivityEvent>,
+    pub daemon_logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsServerEvent {
+    HealthUpdate { health: HealthSnapshot },
+    TaskUpdated { task: WorkerTask },
+    MessageAdded { message: ChatMessage },
+    ApprovalRequested { approval: ApprovalRequest },
+    ApprovalResolved { approval: ApprovalRequest },
+    ActivityAdded { activity: ActivityEvent },
+    RoutineUpdated { routine: RoutineItem },
+}

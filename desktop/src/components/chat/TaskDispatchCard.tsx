@@ -34,7 +34,7 @@ export function TaskDispatchCard({ task, onDrillIn }: TaskDispatchCardProps) {
         <BotAvatar kind={task.worker} size="sm" />
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="truncate text-[14px] font-medium text-[#f4f4f6]">{task.title}</span>
+            <span className="truncate text-[14px] font-medium text-[var(--on-surface)]">{task.title}</span>
             <span
               className="rounded-full px-2 py-0.5 font-mono text-[11px] font-medium"
               style={{ color: workerMeta.color, backgroundColor: workerMeta.bg }}
@@ -42,10 +42,10 @@ export function TaskDispatchCard({ task, onDrillIn }: TaskDispatchCardProps) {
               {task.id} · {workerMeta.name}
             </span>
           </div>
-          <div className="mt-1 flex items-center gap-2 text-[12px] text-[#f4f4f6]/52">
+          <div className="mt-1 flex items-center gap-2 text-[12px] text-[var(--on-surface-variant)]">
             <span className="truncate font-mono">{task.workingDir}</span>
             {task.branchName && (
-              <span className="hidden shrink-0 items-center gap-1 font-mono text-[#f4f4f6]/44 sm:inline-flex">
+              <span className="hidden shrink-0 items-center gap-1 font-mono text-[var(--on-surface-muted)] sm:inline-flex">
                 <GitBranch className="h-3 w-3" />
                 {task.branchName}
               </span>
@@ -58,17 +58,17 @@ export function TaskDispatchCard({ task, onDrillIn }: TaskDispatchCardProps) {
         <span
           className={cn(
             "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium",
-            statusMeta.tone === "amber" && "bg-[#f59e0b]/15 text-[#fbbf24]",
-            statusMeta.tone === "emerald" && "bg-[#10b981]/12 text-[#34d399]",
-            statusMeta.tone === "coral" && "bg-[#ef4444]/14 text-[#f87171]",
-            statusMeta.tone === "accent" && "bg-[#7cc4ff]/14 text-[#7cc4ff]",
-            statusMeta.tone === "muted" && "bg-white/[0.06] text-[#f4f4f6]/58"
+            statusMeta.tone === "amber" && "bg-[var(--amber-bg)] text-[var(--amber)]",
+            statusMeta.tone === "emerald" && "bg-[var(--emerald-bg)] text-[var(--emerald)]",
+            statusMeta.tone === "coral" && "bg-[var(--coral-bg)] text-[var(--coral)]",
+            statusMeta.tone === "accent" && "bg-[var(--accent-bg)] text-[var(--accent)]",
+            statusMeta.tone === "muted" && "bg-[var(--surface-high)] text-[var(--on-surface-variant)]"
           )}
         >
           <StatusDot variant={dotForStatus(task.status)} />
           {statusMeta.label}
         </span>
-        <ChevronRight className="h-4 w-4 text-[#f4f4f6]/40 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-[#f4f4f6]" />
+        <ChevronRight className="h-4 w-4 text-[var(--on-surface-muted)] transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--on-surface)]" />
       </div>
     </button>
   );

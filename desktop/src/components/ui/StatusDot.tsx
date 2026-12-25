@@ -10,12 +10,12 @@ interface StatusDotProps {
 
 export function StatusDot({ variant, className, title }: StatusDotProps) {
   const styles: Record<DotVariant, string> = {
-    online: "bg-[#34d399] shadow-[0_0_8px_rgba(52,211,153,0.48)]",
-    running: "bg-[#34d399] animate-dot-breathe",
-    approval: "bg-[#fbbf24] animate-dot-amber",
-    warning: "bg-[#fbbf24] shadow-[0_0_8px_rgba(251,191,36,0.42)]",
-    error: "bg-[#f87171] shadow-[0_0_8px_rgba(248,113,113,0.45)]",
-    muted: "bg-white/25",
+    online: "bg-[var(--emerald)] shadow-[0_0_8px_rgba(110,194,148,0.42)]",
+    running: "bg-[var(--emerald)] animate-dot-breathe",
+    approval: "bg-[var(--amber)] animate-dot-amber",
+    warning: "bg-[var(--amber)] shadow-[0_0_8px_rgba(223,178,98,0.38)]",
+    error: "bg-[var(--coral)] shadow-[0_0_8px_rgba(223,125,119,0.40)]",
+    muted: "bg-[var(--on-surface-muted)]/45",
   };
 
   return (

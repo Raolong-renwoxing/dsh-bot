@@ -28,7 +28,7 @@ function ChaoBotShell() {
         type="button"
         onClick={() => setMobileDrawerOpen(true)}
         aria-label="打开会话列表"
-        className="glass-surface fixed top-3.5 left-4 z-40 flex h-[36px] w-[36px] items-center justify-center rounded-full text-[#f4f4f6] md:hidden"
+        className="glass-surface fixed top-3.5 left-4 z-40 flex h-[36px] w-[36px] items-center justify-center rounded-full text-[var(--on-surface)] md:hidden"
       >
         <Menu className="h-4 w-4" />
       </button>
@@ -51,7 +51,7 @@ function ChaoBotShell() {
               type="button"
               onClick={() => setMobileDrawerOpen(false)}
               aria-label="关闭会话列表"
-              className="absolute top-3 right-3 rounded-full bg-white/10 p-1.5 text-[#f4f4f6]"
+              className="absolute top-3 right-3 rounded-full bg-white/10 p-1.5 text-[var(--on-surface)]"
             >
               <X className="h-4 w-4" />
             </button>

@@ -1,3 +1,5 @@
+mod backend;
+
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -38,7 +40,6 @@ fn notify_user(
         .show()
         .map_err(|e| e.to_string())?;
 
-    // Store the most recent notification target so clicking the tray can also jump directly there.
     if let Some(sid) = session_id {
         if let Some(window) = app.get_webview_window("main") {
             if let Ok(encoded) = serde_json::to_string(&sid) {
@@ -74,6 +75,9 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![notify_user, update_tray_summary])
         .setup(|app| {
+            // Boot embedded loopback backend (127.0.0.1:8787) automatically in-process
+            backend::spawn_embedded_backend();
+
             let show_item = MenuItem::with_id(app, "show", "打开 ChaoBot 主窗口", true, None::<&str>)?;
             let approvals_item =
                 MenuItem::with_id(app, "approvals", "直达待审批会话", true, None::<&str>)?;

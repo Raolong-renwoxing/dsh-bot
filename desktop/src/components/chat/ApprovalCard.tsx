@@ -31,8 +31,8 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
         isPending
           ? "approval-card-surface"
           : approval.status === "approved"
-          ? "border border-[#34d399]/25 bg-[#10b981]/[0.09]"
-          : "border border-white/[0.1] bg-white/[0.04]"
+          ? "border border-[var(--emerald-border)] bg-[var(--emerald-bg)]"
+          : "border border-[var(--hairline)] bg-[var(--surface-dim)]"
       )}
     >
       {/* Header */}
@@ -42,10 +42,10 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
             className={cn(
               "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium",
               isPending
-                ? "bg-[#f59e0b]/22 text-[#fbbf24]"
+                ? "bg-[var(--amber-bg)] text-[var(--amber)]"
                 : approval.status === "approved"
-                ? "bg-[#10b981]/20 text-[#34d399]"
-                : "bg-white/[0.08] text-[#f4f4f6]/68"
+                ? "bg-[var(--emerald-bg)] text-[var(--emerald)]"
+                : "bg-white/[0.08] text-[var(--on-surface-variant)]"
             )}
           >
             {isPending ? (
@@ -75,38 +75,38 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
             <button
               type="button"
               onClick={() => onJumpSession(approval.taskId)}
-              className="text-[12px] text-[#f4f4f6]/60 underline decoration-dotted underline-offset-4 transition-colors hover:text-[#f4f4f6]"
+              className="text-[12px] text-[var(--on-surface-variant)] underline decoration-dotted underline-offset-4 transition-colors hover:text-[var(--on-surface)]"
             >
               进入会话
             </button>
           )}
-          <span className="tnum text-[11.5px] text-[#f4f4f6]/44">
+          <span className="tnum text-[11.5px] text-[var(--on-surface-muted)]">
             {formatClockTime(approval.decidedAt ?? approval.createdAt)}
           </span>
         </div>
       </div>
 
       {/* Target Path & Command Preview */}
-      <div className="mt-3 flex flex-col gap-2 rounded-[14px] border border-white/[0.08] bg-[#0e0e10]/65 p-3">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#f4f4f6]/62">
+      <div className="mt-3 flex flex-col gap-2 rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-input)] p-3">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--on-surface-variant)]">
           <span className="inline-flex items-center gap-1.5 font-mono">
-            <FolderGit2 className="h-3.5 w-3.5 text-[#f4f4f6]/45" />
+            <FolderGit2 className="h-3.5 w-3.5 text-[var(--on-surface-muted)]" />
             {approval.targetPath}
           </span>
           {approval.branchName && (
-            <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11.5px] text-[#f4f4f6]/82">
+            <span className="rounded-md bg-[var(--surface-high)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--on-surface)]/84">
               {approval.branchName}
             </span>
           )}
         </div>
-        <div className="flex items-start gap-2 font-mono text-[12.5px] text-[#f4f4f6]">
-          <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#fbbf24]" />
-          <code className="break-all bg-transparent p-0 text-[#f4f4f6]">{approval.commandPreview}</code>
+        <div className="flex items-start gap-2 font-mono text-[12.5px] text-[var(--on-surface)]">
+          <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--amber)]" />
+          <code className="break-all bg-transparent p-0 text-[var(--on-surface)]">{approval.commandPreview}</code>
         </div>
       </div>
 
       {/* Impact Summary */}
-      <p className="mt-2.5 text-[13.5px] leading-[1.55] text-[#f4f4f6]/78">{approval.impactSummary}</p>
+      <p className="mt-2.5 text-[13.5px] leading-[1.55] text-[var(--on-surface)]/80">{approval.impactSummary}</p>
 
       {/* Action Area: In-place transition on decision */}
       {isPending ? (
@@ -116,7 +116,7 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
             value={note}
             onChange={(e) => setNote(e.target.value)}
             placeholder="可选备注（记入本地审计日志，留空直接决定）"
-            className="w-full rounded-[12px] border border-white/[0.08] bg-[#0e0e10]/55 px-3 py-2 text-[13px] text-[#f4f4f6] placeholder:text-[#f4f4f6]/38 focus:border-[#fbbf24]/45 focus:outline-none"
+            className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 text-[13px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:border-[#fbbf24]/45 focus:outline-none"
           />
           <div className="grid grid-cols-2 gap-2.5">
             <button
@@ -124,7 +124,7 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
               type="button"
               disabled={submitting !== null}
               onClick={() => void handleAction("rejected")}
-              className="flex h-[42px] items-center justify-center gap-1.5 rounded-[13px] border border-white/[0.16] bg-white/[0.04] text-[14px] font-medium text-[#f4f4f6]/88 transition-all hover:bg-white/[0.1] active:scale-[0.99] disabled:opacity-50"
+              className="flex h-[42px] items-center justify-center gap-1.5 rounded-[13px] border border-[var(--hairline-strong)] bg-[var(--surface-dim)] text-[14px] font-medium text-[var(--on-surface)]/90 transition-all hover:bg-[var(--surface-active)] active:scale-[0.99] disabled:opacity-50"
             >
               <X className="h-4 w-4" />
               {submitting === "rejected" ? "处理中…" : "拒绝"}
@@ -134,7 +134,7 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
               type="button"
               disabled={submitting !== null}
               onClick={() => void handleAction("approved")}
-              className="flex h-[42px] items-center justify-center gap-1.5 rounded-[13px] bg-[#f59e0b] text-[14px] font-semibold text-[#12100b] shadow-[0_6px_20px_-6px_rgba(245,158,11,0.65)] transition-all hover:bg-[#fbbf24] active:scale-[0.99] disabled:opacity-50"
+              className="flex h-[42px] items-center justify-center gap-1.5 rounded-[13px] bg-[var(--amber-solid)] text-[14px] font-semibold text-[#12100b] shadow-[0_6px_20px_-6px_rgba(245,158,11,0.65)] transition-all hover:opacity-92 active:scale-[0.99] disabled:opacity-50"
             >
               <Check className="h-4 w-4 stroke-[2.4]" />
               {submitting === "approved" ? "放行中…" : "同意执行"}
@@ -142,11 +142,11 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
           </div>
         </div>
       ) : (
-        <div className="mt-3 flex items-center justify-between border-t border-white/[0.08] pt-2.5 text-[12.5px]">
+        <div className="mt-3 flex items-center justify-between border-t border-[var(--hairline)] pt-2.5 text-[12.5px]">
           <span
             className={cn(
               "inline-flex items-center gap-1.5 font-medium",
-              approval.status === "approved" ? "text-[#34d399]" : "text-[#f4f4f6]/62"
+              approval.status === "approved" ? "text-[var(--emerald)]" : "text-[var(--on-surface-variant)]"
             )}
           >
             {approval.status === "approved" ? (
@@ -162,7 +162,7 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
             )}
           </span>
           {approval.note && (
-            <span className="text-[#f4f4f6]/48">备注：{approval.note}</span>
+            <span className="text-[var(--on-surface-muted)]">备注：{approval.note}</span>
           )}
         </div>
       )}

@@ -38,22 +38,22 @@ export const WORKER_META: Record<
   claude: {
     name: "Claude Code",
     short: "CC",
-    color: "#d97757",
-    bg: "rgba(217, 119, 87, 0.15)",
+    color: "var(--bot-claude)",
+    bg: "var(--bot-claude-bg)",
     description: "深度重构、架构分析与复杂单测",
   },
   codex: {
     name: "Codex",
     short: "CX",
-    color: "#60a5fa",
-    bg: "rgba(96, 165, 250, 0.15)",
+    color: "var(--bot-codex)",
+    bg: "var(--bot-codex-bg)",
     description: "快速 Bug 排查、补丁修复与 CLI 执行",
   },
   dsh: {
     name: "DSH",
     short: "DS",
-    color: "#a78bfa",
-    bg: "rgba(167, 139, 250, 0.15)",
+    color: "var(--bot-dsh)",
+    bg: "var(--bot-dsh-bg)",
     description: "DeepSeek Harness 日志洞察与工程分析",
   },
 };
