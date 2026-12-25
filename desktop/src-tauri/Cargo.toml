@@ -2,7 +2,7 @@
 
 [package]
 name = "chaobot-desktop"
-version = "0.2.3"
+version = "0.2.4"
 description = "ChaoBot Desktop — All-in-one Tauri 2 GUI and embedded local engineering supervisor backend"
 authors = ["ChaoBot"]
 edition = "2021"
