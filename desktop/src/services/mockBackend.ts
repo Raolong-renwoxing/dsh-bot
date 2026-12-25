@@ -6,6 +6,7 @@ import type {
   ConnectivityTestResult,
   DshBridgeStatus,
   DshSessionSummary,
+  DshTranscriptResponse,
   HealthSnapshot,
   MaskedConfig,
   RoutineItem,
@@ -68,6 +69,15 @@ export function createInitialMockSnapshot(): MockSnapshot {
   };
 
   const dshSessions: DshSessionSummary[] = [
+    {
+      id: "dsh_sess_4403",
+      title: "梳理 Workspace Worker 多会话切换交互",
+      cwd: "D:/code/dsh-bot",
+      updatedAt: minsAgo(8),
+      active: true,
+      isSubagent: false,
+      planPending: false,
+    },
     {
       id: "dsh_sess_4402",
       title: "分析昨晚网关 502 抖动与慢查询日志",
@@ -506,4 +516,58 @@ export async function mockSaveConfigAtomic(
 
 export function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const MOCK_DSH_TRANSCRIPTS: Record<
+  string,
+  { title: string; cwd: string; transcript: string }
+> = {
+  dsh_sess_4403: {
+    title: "梳理 Workspace Worker 多会话切换交互",
+    cwd: "D:/code/dsh-bot",
+    transcript: [
+      "**用户**\n\n帮我检查一下当前 DSH 工作区下多会话切换时，侧边栏和顶部标签怎么组织最清晰。",
+      "**DSH**\n\n建议按 **1 个工作区 = 1 个 Worker Bot** 组织，侧边栏只展示工作区聚合行与汇总状态（如 `2 个会话 · 1 待审批`），避免长任务列表拥挤。",
+      "**用户**\n\n切换进工作区后呢？未纳入 ChaoBot 任务的原生 DSH 会话怎么处理？",
+      "**DSH**\n\n顶部保留横向会话切换条，把受管 `WorkerTask` 与未绑定的原生 DSH 会话统一列出；点原生会话直接只读查看最近记录，在底部输入框发送消息即可续接该会话。",
+    ].join("\n\n"),
+  },
+  dsh_sess_4402: {
+    title: "分析昨晚网关 502 抖动与慢查询日志",
+    cwd: "D:/code/gateway-ops",
+    transcript: [
+      "**用户**\n\n汇总昨晚 23:00-02:00 的 502 报错与 SQLite 锁等待尖刺。",
+      "**DSH**\n\n已扫描 142,890 行日志，定位到 19 次 502 集中在 `01:14:22` 左右，根因是定时索引重建引发 WAL checkpoint 阻塞约 4.8s。",
+    ].join("\n\n"),
+  },
+  dsh_sess_4401: {
+    title: "补全缓存层单元测试并验证并发穿透",
+    cwd: "D:/code/dsh-bot",
+    transcript: [
+      "**用户**\n\n把缓存层单测补全，顺便验证并发穿透，测试全绿后推送分支。",
+      "**DSH**\n\n已补充 `singleflight` 并发防击穿逻辑及 18 项边界单测，结果全部通过。推送命令已交由风险门控等待确认。",
+    ].join("\n\n"),
+  },
+};
+
+export async function mockFetchDshTranscript(
+  sessionId: string
+): Promise<DshTranscriptResponse> {
+  await delay(240);
+  const hit = MOCK_DSH_TRANSCRIPTS[sessionId];
+  if (!hit) {
+    return {
+      ok: true,
+      sessionId,
+      title: sessionId,
+      transcript: "**DSH**\n\n这段 DSH 历史中暂无可显示的文字消息（离线预览模式）。",
+    };
+  }
+  return {
+    ok: true,
+    sessionId,
+    title: hit.title,
+    cwd: hit.cwd,
+    transcript: hit.transcript,
+  };
 }

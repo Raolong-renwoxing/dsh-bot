@@ -5,6 +5,7 @@ import type {
   ConnectivityTestResult,
   DshBridgeStatus,
   DshSessionSummary,
+  DshTranscriptResponse,
   HealthSnapshot,
   MaskedConfig,
   RoutineItem,
@@ -123,6 +124,14 @@ export class ZeroClawApiClient {
     return this.request("/api/dsh/sessions", undefined, 8000);
   }
 
+  async fetchDshTranscript(sessionId: string): Promise<DshTranscriptResponse> {
+    return this.request<DshTranscriptResponse>(
+      `/api/dsh/sessions/${encodeURIComponent(sessionId)}/transcript`,
+      undefined,
+      12000
+    );
+  }
+
   async disconnectDsh(): Promise<{ ok: boolean; dshBridge: DshBridgeStatus }> {
     return this.request("/api/dsh/disconnect", { method: "POST" }, 5000);
   }
@@ -156,6 +165,7 @@ export class ZeroClawApiClient {
     prompt: string;
     repoRoot?: string;
     isolateWorktree?: boolean;
+    nativeSessionId?: string;
   }): Promise<WorkerTask> {
     return this.request("/api/tasks", {
       method: "POST",

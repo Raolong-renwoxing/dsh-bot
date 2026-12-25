@@ -59,6 +59,15 @@ export interface DshSessionSummary {
   planPending: boolean;
 }
 
+export interface DshTranscriptResponse {
+  ok: boolean;
+  sessionId: string;
+  title?: string;
+  cwd?: string;
+  transcript?: string;
+  error?: string;
+}
+
 export interface DshBridgeStatus {
   connected: boolean;
   state: "connected" | "waiting" | "error";

@@ -3,9 +3,9 @@ import {
   Archive,
   ChevronDown,
   Command,
-  RefreshCw,
   Moon,
   Plus,
+  RefreshCw,
   Settings,
   ShieldAlert,
   Sparkles,
@@ -16,7 +16,11 @@ import { BotAvatar } from "@/components/ui/BotAvatar";
 import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
 import { useEyeCareTheme } from "@/lib/theme";
 import { cn, formatRelativeTime, WORKER_META } from "@/lib/utils";
-import { apiClient } from "@/services/api";
+import {
+  getPreferredWorkspaceSessionId,
+  resolveWorkspaceContext,
+  type WorkspaceWorker,
+} from "@/lib/workspaceWorkers";
 import { useChaoBot } from "@/store/useChaoBotStore";
 import type { TaskStatus, WorkerTask } from "@/types/chaobot";
 
@@ -36,6 +40,25 @@ function taskStatusToDot(status: TaskStatus): DotVariant {
   }
 }
 
+function workspaceStatusToDot(workspace: WorkspaceWorker): DotVariant {
+  if (workspace.waitingApprovalCount > 0) return "approval";
+  if (workspace.runningCount > 0) return "running";
+  if (workspace.sessions.length > 0) return "online";
+  return "muted";
+}
+
+function formatWorkspaceSummary(workspace: WorkspaceWorker): string {
+  const count = workspace.sessions.length;
+  if (count === 0) return "空闲";
+  if (workspace.waitingApprovalCount > 0) {
+    return `${count} 个会话 · ${workspace.waitingApprovalCount} 待审批`;
+  }
+  if (workspace.runningCount > 0) {
+    return `${count} 个会话 · ${workspace.runningCount} 运行中`;
+  }
+  return `${count} 个会话`;
+}
+
 interface BotSidebarProps {
   onQuickDispatchOpen: () => void;
 }
@@ -44,15 +67,14 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
   const {
     config,
     dshBridge,
-    dshSessions,
     dshSessionsError,
     refreshDshSessions,
-    messagesBySession,
     connectionMode,
     activeView,
     activeSessionId,
     selectSession,
     tasks,
+    workspaceWorkers,
     health,
     pendingApprovals,
     openSettings,
@@ -62,21 +84,23 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const { theme, toggleTheme } = useEyeCareTheme();
 
-  const { needsAttention, activeWorkers, archivedWorkers } = useMemo(() => {
+  const { needsAttention, archivedWorkers } = useMemo(() => {
     const attention: WorkerTask[] = [];
-    const active: WorkerTask[] = [];
     const archived: WorkerTask[] = [];
     for (const task of tasks) {
       if (task.archived) {
         archived.push(task);
       } else if (task.status === "waiting_approval") {
         attention.push(task);
-      } else {
-        active.push(task);
       }
     }
-    return { needsAttention: attention, activeWorkers: active, archivedWorkers: archived };
+    return { needsAttention: attention, archivedWorkers: archived };
   }, [tasks]);
+
+  const activeWorkspaceKey = useMemo(
+    () => resolveWorkspaceContext(activeSessionId, workspaceWorkers).workspace?.key,
+    [activeSessionId, workspaceWorkers]
+  );
 
   const toolServices = useMemo(
     () => health.services.filter((s) => s.id === "wecom" || s.id === "dsh"),
@@ -88,29 +112,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
     [toolServices]
   );
 
-  const [filter, setFilter] = useState("");
-  const [readError, setReadError] = useState("");
-  const [reading, setReading] = useState(false);
-  const sessions = dshSessions.filter((s) => !s.isSubagent &&
-    [s.title, s.id, s.cwd].some((v) => v?.toLowerCase().includes(filter.toLowerCase())));
-  const wecomThreads = Object.entries(messagesBySession)
-    .filter(([id, messages]) => id.startsWith("wecom:") && messages.length)
-    .sort(([, a], [, b]) => b[b.length - 1].createdAt.localeCompare(a[a.length - 1].createdAt));
   const wecomOnline = health.services.some((s) => s.id === "wecom" && s.latencyMs != null);
-
-  const readSession = async (id: string) => {
-    setReadError("");
-    setReading(true);
-    selectSession("chaobot");
-    try {
-      await apiClient.sendChatMessage("chaobot", "查看 DSH 对话 " + id);
-    } catch {
-      setReadError("读取失败，请检查本机服务");
-    } finally {
-      setReading(false);
-    }
-  };
-
   const isMasterSelected = activeView === "chat" && activeSessionId === "chaobot";
 
   return (
@@ -132,7 +134,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
             </span>
             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--emerald-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--emerald)]">
               <Wifi className="h-2.5 w-2.5" />
-              {config.wecom.enabled ? wecomOnline ? "企微在线" : "企微未连接" : "仅本机"}
+              {config.wecom.enabled ? (wecomOnline ? "企微在线" : "企微未连接") : "仅本机"}
             </span>
           </div>
           <button
@@ -174,7 +176,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
               )}
             </div>
             <p className="mt-0.5 truncate text-[12px] text-[var(--on-surface-variant)]">
-              全局调度 · DSH 桌面端
+              统一调度 · 企微/桌面同步
             </p>
           </div>
         </button>
@@ -182,7 +184,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
 
       {/* Scrollable Worker Contacts */}
       <div className="flex-1 overflow-y-auto px-3 pb-3">
-        {/* Alma-inspired: Needs You First */}
+        {/* Needs You First */}
         {needsAttention.length > 0 && (
           <div className="mt-2 mb-3.5">
             <div className="mb-1.5 flex items-center justify-between px-2">
@@ -206,79 +208,66 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
           </div>
         )}
 
-        {connectionMode === "live" && (
-          <section className="my-3 text-[12px] text-[var(--on-surface-variant)]">
-            <div className="flex items-center justify-between px-2">
-              <span>DSH 对话</span>
-              <button title="刷新 DSH 对话" className="rounded-md p-1.5 hover:bg-[var(--surface-high)]"
-                onClick={() => { setReadError(""); dshBridge.connected ? refreshDshSessions() : openSettings("tools"); }}>
-                <RefreshCw size={13} />
-              </button>
-            </div>
-            {!dshBridge.connected ? (
-              <button className="px-2 py-1 text-[var(--accent)]" onClick={() => openSettings("tools")}>连接 DSH 桌面端</button>
-            ) : (
-              <>
-                <input aria-label="搜索 DSH 对话" value={filter} onChange={(e) => setFilter(e.target.value)}
-                  placeholder="搜索标题、目录或会话 ID" className="my-1 w-full rounded-lg bg-[var(--surface-input)] px-2 py-1.5" />
-                <div className="max-h-52 overflow-y-auto">
-                  {sessions.map((s) => (
-                    <button key={s.id} type="button" title={"在主对话中读取最近消息 · " + (s.cwd || s.id)}
-                      className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left hover:bg-[var(--surface-high)]"
-                      disabled={reading} onClick={() => void readSession(s.id)}>
-                      <StatusDot variant={s.active ? "running" : "muted"} />
-                      <span className="truncate">{s.title}</span>
-                    </button>
-                  ))}
-                  {!sessions.length && !dshSessionsError && <p className="p-2">{filter ? "没有匹配的会话" : "暂无会话，可点击刷新"}</p>}
-                </div>
-                {(readError || dshSessionsError) && <p role="alert" className="p-2 text-[var(--amber)]">{readError || dshSessionsError}</p>}
-              </>
-            )}
-          </section>
-        )}
-
-        {wecomThreads.length > 0 && (
-          <section className="my-3 text-xs text-[var(--on-surface-variant)]">
-            <p className="px-2 py-1">企业微信 · 会话记录</p>
-            <div className="max-h-40 overflow-y-auto">
-              {wecomThreads.map(([id, messages]) => (
-                <button key={id} onClick={() => selectSession(id)}
-                  className={cn("block w-full truncate rounded-lg px-2 py-2 text-left hover:bg-[var(--surface-high)]",
-                    id === activeSessionId && "bg-[var(--surface-active)]")}>
-                  {messages[0].content}
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {/* Active Worker Sessions */}
+        {/* Workspace Workers: 1 Worker Bot = 1 DSH Workspace */}
         <div className="mt-1">
           <div className="mb-1.5 flex items-center justify-between px-2">
-            <span className="text-[11.5px] font-medium text-[var(--on-surface-muted)]">Worker 会话</span>
-            <button
-              id="sidebar-new-task-btn"
-              type="button"
-              onClick={onQuickDispatchOpen}
-              title="快速派发新任务"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
-            >
-              <Plus className="h-3 w-3" />
-              派单
-            </button>
+            <span className="text-[11.5px] font-medium text-[var(--on-surface-muted)]">工作区 Worker</span>
+            <div className="flex items-center gap-0.5">
+              {connectionMode === "live" && (
+                <button
+                  type="button"
+                  title={dshBridge.connected ? "刷新 DSH 工作区与会话" : "连接 DSH 桌面端"}
+                  aria-label={dshBridge.connected ? "刷新 DSH 工作区与会话" : "连接 DSH 桌面端"}
+                  onClick={() => (dshBridge.connected ? refreshDshSessions() : openSettings("tools"))}
+                  className="inline-flex items-center justify-center rounded-md p-1 text-[var(--on-surface-muted)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                </button>
+              )}
+              <button
+                id="sidebar-new-task-btn"
+                type="button"
+                onClick={onQuickDispatchOpen}
+                title="快速派发新任务"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
+              >
+                <Plus className="h-3 w-3" />
+                派单
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-col gap-1">
-            {activeWorkers.map((task) => (
-              <WorkerRow
-                key={task.id}
-                task={task}
-                selected={activeView === "chat" && activeSessionId === task.id}
-                onSelect={() => selectSession(task.id)}
+            {workspaceWorkers.map((workspace) => (
+              <WorkspaceWorkerRow
+                key={workspace.key}
+                workspace={workspace}
+                selected={activeView === "chat" && activeWorkspaceKey === workspace.key}
+                onSelect={() => selectSession(getPreferredWorkspaceSessionId(workspace))}
               />
             ))}
+            {workspaceWorkers.length === 0 && (
+              <div className="rounded-[14px] border border-dashed border-[var(--hairline)] px-3 py-3 text-[12px] text-[var(--on-surface-muted)]">
+                {connectionMode === "live" && !dshBridge.connected ? (
+                  <button
+                    type="button"
+                    onClick={() => openSettings("tools")}
+                    className="text-[var(--accent)] hover:underline"
+                  >
+                    连接 DSH 桌面端以同步工作区
+                  </button>
+                ) : (
+                  <span>暂无工作区，点击右上「派单」开始</span>
+                )}
+              </div>
+            )}
           </div>
+
+          {connectionMode === "live" && dshSessionsError && (
+            <p role="alert" className="mt-1.5 px-2 text-[11.5px] text-[var(--amber)]">
+              {dshSessionsError}
+            </p>
+          )}
         </div>
 
         {/* Collapsible Archived Sessions */}
@@ -322,7 +311,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
       {/* Bottom Utility Rail: Avatar / Settings Gear / Tool Status Quick Capsule */}
       <div className="border-t border-[var(--hairline)] p-3">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex min-w-0 items-center gap-1.5">
             <div
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--hairline-strong)] bg-[var(--surface-high)] text-[12px] font-medium text-[var(--on-surface)]"
               title="本机用户"
@@ -412,6 +401,73 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
         </button>
       </div>
     </aside>
+  );
+}
+
+function WorkspaceWorkerRow({
+  workspace,
+  selected,
+  onSelect,
+}: {
+  workspace: WorkspaceWorker;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const dotVariant = workspaceStatusToDot(workspace);
+  const summary = formatWorkspaceSummary(workspace);
+
+  return (
+    <button
+      id={`nav-workspace-${workspace.name.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
+      type="button"
+      title={workspace.path}
+      onClick={onSelect}
+      className={cn(
+        "group flex w-full items-center gap-2.5 rounded-[14px] px-2.5 py-2 text-left transition-all duration-150",
+        selected
+          ? "bg-[var(--surface-active)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.09)]"
+          : "hover:bg-[var(--surface-dim)]"
+      )}
+    >
+      <div className="relative">
+        <BotAvatar kind="dsh" size="sm" />
+        <StatusDot
+          variant={dotVariant}
+          className="absolute -right-0.5 -bottom-0.5 ring-2 ring-[var(--surface-ring)]"
+        />
+      </div>
+
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center justify-between gap-1.5">
+          <span className="truncate text-[13.5px] font-medium text-[var(--on-surface)]">
+            {workspace.name}
+          </span>
+          {workspace.latestUpdatedAt && (
+            <span className="tnum shrink-0 text-[11px] text-[var(--on-surface-muted)]">
+              {formatRelativeTime(workspace.latestUpdatedAt)}
+            </span>
+          )}
+        </div>
+        <div className="mt-0.5 flex items-center gap-1.5">
+          <span
+            className={cn(
+              "truncate text-[11.5px]",
+              workspace.waitingApprovalCount > 0
+                ? "text-[var(--amber)]"
+                : workspace.runningCount > 0
+                ? "text-[var(--emerald)]"
+                : "text-[var(--on-surface-muted)]"
+            )}
+          >
+            {summary}
+          </span>
+        </div>
+      </div>
+
+      {workspace.unread && !selected && (
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" aria-hidden="true" />
+      )}
+    </button>
   );
 }
 

@@ -1,7 +1,6 @@
-use super::llm::chat_with_supervisor;
-use super::models::{ChatMessage, ConnectivityTestResult, StoredWeComConfig, WsServerEvent};
+use super::models::{ConnectivityTestResult, StoredWeComConfig, WsServerEvent};
+use super::server::{handle_master_message, MasterMessageInput};
 use super::state::BackendState;
-use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -90,7 +89,6 @@ pub async fn probe_wecom(bot: &str, secret: &str) -> ConnectivityTestResult {
 struct Incoming {
     req: String,
     id: String,
-    session: String,
     content: String,
 }
 
@@ -128,7 +126,6 @@ fn incoming(frame: &Value, cfg: &StoredWeComConfig) -> Option<Incoming> {
             .filter(|s| !s.is_empty())
             .unwrap_or(req)
             .into(),
-        session: format!("wecom:{}", json!([cfg.bot_id, chat, user])),
         content: content.trim().into(),
     })
 }
@@ -143,50 +140,21 @@ fn response(req: &str, stream: &str, content: &str, finish: bool) -> Value {
            "body":{"msgtype":"stream","stream":{"id":stream,"content":bounded,"finish":finish}}})
 }
 
-async fn answer(st: &BackendState, msg: &Incoming) -> String {
+async fn answer(st: Arc<BackendState>, msg: &Incoming) -> String {
     if msg.content.is_empty() {
         return "请发送文字消息。".into();
     }
-    let cfg = st.config.read().await.clone();
-    let history = {
-        let state = st.state.read().await;
-        state
-            .messages
-            .get(&msg.session)
-            .map(|items| items[items.len().saturating_sub(12)..].to_vec())
-            .unwrap_or_default()
-    };
-    let message = |role: &str, content: String| ChatMessage {
-        id: Uuid::new_v4().to_string(),
-        session_id: msg.session.clone(),
-        role: role.into(),
-        source: Some("wecom".into()),
-        content,
-        created_at: Utc::now().to_rfc3339(),
-        thinking: None,
-        streaming: None,
-        steps: None,
-        dispatch_task_id: None,
-        approval_id: None,
-        error_card: None,
-    };
-    st.append_message(message("user", msg.content.clone()))
-        .await;
-    let reply = match chat_with_supervisor(
-        &cfg,
-        &history,
-        None,
-        &msg.content,
-        "这是独立的企业微信会话，只能回答问题，无法访问本机文件、DSH 会话或执行命令。",
+    handle_master_message(
+        st,
+        MasterMessageInput {
+            content: msg.content.clone(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+        },
     )
     .await
-    {
-        Ok(result) if !result.content.trim().is_empty() => result.content,
-        _ if cfg.model.api_key.trim().is_empty() => "请先在 ChaoBot 桌面端配置大模型。".into(),
-        _ => "暂时无法获取模型回复，请稍后重试或检查桌面端模型设置。".into(),
-    };
-    st.append_message(message("assistant", reply.clone())).await;
-    reply
+    .reply
 }
 
 async fn status(st: &BackendState, latency: Option<u64>) {
@@ -208,7 +176,8 @@ pub(super) async fn listen(
     // WeCom correlates both stream updates by req_id. Wait for the first ACK
     // before finishing a fast response, without blocking the reader or heartbeat.
     let mut pending: HashMap<String, tokio::sync::oneshot::Sender<()>> = HashMap::new();
-    let mut queues: HashMap<String, Arc<Mutex<()>>> = HashMap::new();
+    // Serialize all WeCom turns onto the shared "chaobot" master conversation.
+    let master_lock = Arc::new(Mutex::new(()));
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
@@ -218,7 +187,6 @@ pub(super) async fn listen(
             Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                 if let Ok(reply) = result { send(&mut ws, reply).await?; }
                 pending.retain(|_, tx| !tx.is_closed());
-                queues.retain(|_, lock| Arc::strong_count(lock) > 1);
             }
             frame = ws.next() => {
                 let Some(Ok(frame)) = frame else { return Err("连接中断") };
@@ -246,12 +214,12 @@ pub(super) async fn listen(
                 if seen.len() > 512 { seen.pop_front(); }
                 let (tx, ack) = tokio::sync::oneshot::channel();
                 pending.insert(msg.req.clone(), tx);
-                let lock = queues.entry(msg.session.clone()).or_default().clone();
+                let lock = master_lock.clone();
                 let state = st.clone();
                 jobs.spawn(async move {
                     let _guard = lock.lock().await;
                     let (reply, _) = tokio::join!(
-                        answer(&state, &msg),
+                        answer(state, &msg),
                         timeout(Duration::from_secs(3), ack)
                     );
                     response(&msg.req, &stream, &reply, true)

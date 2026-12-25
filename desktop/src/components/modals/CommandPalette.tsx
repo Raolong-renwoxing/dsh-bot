@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { cn, WORKER_META } from "@/lib/utils";
+import { getPreferredWorkspaceSessionId } from "@/lib/workspaceWorkers";
 import { useChaoBot } from "@/store/useChaoBotStore";
 
 interface PaletteItem {
@@ -34,6 +35,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
     commandPaletteOpen,
     setCommandPaletteOpen,
     tasks,
+    workspaceWorkers,
     selectSession,
     setActiveView,
     openSettings,
@@ -70,6 +72,34 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
           close();
         },
       },
+      ...workspaceWorkers.map((ws) => ({
+        id: `workspace-${ws.key}`,
+        group: "工作区 Worker",
+        title: ws.name,
+        subtitle: `${ws.sessions.length} 个会话 · ${ws.path}`,
+        keywords: `workspace ${ws.name} ${ws.path}`,
+        icon: <BotAvatar kind="dsh" size="sm" />,
+        run: () => {
+          selectSession(getPreferredWorkspaceSessionId(ws));
+          close();
+        },
+      })),
+      ...workspaceWorkers.flatMap((ws) =>
+        ws.sessions
+          .filter((item) => item.kind === "dsh_session")
+          .map((item) => ({
+            id: `session-${item.id}`,
+            group: "DSH 原生会话",
+            title: item.title,
+            subtitle: `${ws.name} · ${item.nativeSessionId}`,
+            keywords: `${item.nativeSessionId} ${item.title} ${ws.name} dsh`,
+            icon: <BotAvatar kind="dsh" size="sm" />,
+            run: () => {
+              selectSession(item.id);
+              close();
+            },
+          }))
+      ),
       ...tasks.map((t) => ({
         id: `session-${t.id}`,
         group: t.archived ? "已归档会话" : "Bot 会话",
@@ -204,6 +234,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
     simulateApprovalNotification,
     simulateNetworkErrorCard,
     tasks,
+    workspaceWorkers,
   ]);
 
   const filtered = useMemo(() => {

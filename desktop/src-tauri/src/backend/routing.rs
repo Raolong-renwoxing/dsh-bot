@@ -12,7 +12,16 @@ pub enum MasterIntent {
     ListAllSessions,
     ListWorkspaces,
     DshStatus,
-    DispatchDshTask { task_prompt: String },
+    ReadWorkspaceContext {
+        workspace_hint: Option<String>,
+        session_hint: Option<String>,
+        question: String,
+    },
+    DispatchDshTask {
+        task_prompt: String,
+        workspace_hint: Option<String>,
+        session_hint: Option<String>,
+    },
     Chat,
 }
 
@@ -23,13 +32,19 @@ struct RouterModelCommand {
     #[serde(default)]
     task: Option<String>,
     #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
     confidence: f64,
 }
 
-const ROUTER_SYSTEM_PROMPT: &str = r#"你是 ChaoBot 的意图路由器，只负责把用户发给主管家的一句话分类为控制面查询、普通对话，还是派发给本机 DSH 桌面端执行的具体工程任务。
+const ROUTER_SYSTEM_PROMPT: &str = r#"你是 ChaoBot 的意图路由器，只负责把用户发给主管家的一句话分类为控制面查询、工作区/会话上下文读取、普通对话，还是派发给本机 DSH 桌面端执行的具体工程任务。
 只输出一个 JSON 对象，不要任何解释。字段：
-- intent: "list_running" | "list_sessions" | "list_workspaces" | "dsh_status" | "dispatch_task" | "chat"
+- intent: "list_running" | "list_sessions" | "list_workspaces" | "dsh_status" | "read_workspace_context" | "dispatch_task" | "chat"
 - task: 仅当 intent 为 "dispatch_task" 时填写具体任务内容，否则为 null
+- workspace: 可选，仅当消息中明确提到工作区名称或路径片段时填写，否则为 null
+- session: 可选，仅当消息中明确提到 DSH 会话 ID 或标题关键词时填写，否则为 null
 - confidence: 0 到 1 之间的小数
 
 严格规则：
@@ -37,8 +52,9 @@ const ROUTER_SYSTEM_PROMPT: &str = r#"你是 ChaoBot 的意图路由器，只负
 2. 询问“有哪些会话/历史会话/对话列表” -> "list_sessions"，绝不能用 "dispatch_task"。
 3. 询问“有哪些工作区/项目目录/仓库列表” -> "list_workspaces"，绝不能用 "dispatch_task"。
 4. 询问“DSH 连上了吗/DSH 状态/桥接是否正常/怎么连接 DSH” -> "dsh_status" 或 "chat"，绝不能用 "dispatch_task"。
-5. 简短回复、确认、否定、寒暄、追问上一条状态、提问原理或咨询建议（如“不用了”“失败了吗”“我说了两次吗”“怎么做更好”） -> "chat"，绝不能用 "dispatch_task"。
-6. 只有当用户明确下达要在本地代码库/终端里动手执行的工程指令（如改代码、修复 bug、补单测、重构、排查具体日志/报错、生成脚本、执行代码审查）时才用 "dispatch_task"。拿不准时一律用 "chat"。"#;
+5. 询问某个工作区或 DSH 对话里“最近聊了什么/对话内容/会话进展/做了什么/总结一下某个会话”或“查看 DSH 对话 xxx” -> "read_workspace_context"（尽量提取 workspace 和 session），绝不能用 "dispatch_task"。
+6. 简短回复、确认、否定、寒暄、追问上一条状态、提问原理或咨询建议（如“不用了”“失败了吗”“我说了两次吗”“怎么做更好”） -> "chat"，绝不能用 "dispatch_task"。
+7. 只有当用户明确下达要在本地代码库/终端里动手执行的工程指令（如改代码、修复 bug、补单测、重构、排查具体日志/报错、生成脚本、执行代码审查）时才用 "dispatch_task"（如指定了工作区或会话请一并填入 workspace / session）。拿不准时一律用 "chat"。"#;
 
 const DISPATCH_MIN_CONFIDENCE: f64 = 0.78;
 
@@ -89,7 +105,16 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         return Some(MasterIntent::Chat);
     }
 
-    // 2. Control-plane queries about running DSH sessions/tasks.
+    // 2. Explicit transcript read commands (take priority even when a session title has action verbs).
+    if let Some(session_hint) = extract_explicit_transcript_query(trimmed) {
+        return Some(MasterIntent::ReadWorkspaceContext {
+            workspace_hint: extract_workspace_hint(trimmed),
+            session_hint,
+            question: trimmed.to_string(),
+        });
+    }
+
+    // 3. Control-plane queries about running DSH sessions/tasks.
     let asks_running = (trimmed.contains("运行")
         || trimmed.contains("在跑")
         || trimmed.contains("正在执行")
@@ -122,14 +147,23 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         return Some(MasterIntent::ListRunningSessions);
     }
 
-    // 3. Control-plane queries about all DSH sessions.
+    // 4. Natural workspace/DSH conversation content & progress queries (read-only).
+    if is_workspace_context_query(trimmed) && !is_explicit_dispatch_directive(trimmed) {
+        return Some(MasterIntent::ReadWorkspaceContext {
+            workspace_hint: extract_workspace_hint(trimmed),
+            session_hint: None,
+            question: trimmed.to_string(),
+        });
+    }
+
+    // 5. Control-plane queries about all DSH sessions.
     let asks_sessions = (trimmed.contains("会话") || trimmed.contains("对话") || lower.contains("session"))
         && (lower.contains("dsh") || trimmed.contains("历史") || trimmed.contains("所有") || trimmed.contains("全部"));
     if asks_sessions && has_query_tone && !has_explicit_engineering_action(trimmed) {
         return Some(MasterIntent::ListAllSessions);
     }
 
-    // 4. Control-plane queries about DSH workspaces.
+    // 6. Control-plane queries about DSH workspaces.
     let asks_workspaces = (trimmed.contains("工作区")
         || trimmed.contains("工作目录")
         || trimmed.contains("项目列表")
@@ -140,7 +174,7 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         return Some(MasterIntent::ListWorkspaces);
     }
 
-    // 5. Control-plane queries about DSH Desktop connection status.
+    // 7. Control-plane queries about DSH Desktop connection status.
     let asks_dsh_status = lower.contains("dsh")
         && (trimmed.contains("连上了吗")
             || trimmed.contains("连接状态")
@@ -153,11 +187,222 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         return Some(MasterIntent::DshStatus);
     }
 
-    // 6. Explicit dispatch prefix (e.g. "派单给 DSH：..." or "让 DSH 帮我...").
+    // 8. Explicit dispatch prefix (e.g. "派单给 DSH：..." or "让 DSH 帮我...").
     if is_explicit_dispatch_directive(trimmed) {
         return Some(MasterIntent::DispatchDshTask {
             task_prompt: trimmed.to_string(),
+            workspace_hint: extract_workspace_hint(trimmed),
+            session_hint: None,
         });
+    }
+
+    None
+}
+
+fn clean_hint(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Returns `true` when the user issued a rigid verbatim transcript command such as
+/// `"查看 DSH 对话 <id>"` so the handler can return the raw transcript directly.
+pub fn is_raw_transcript_command(text: &str) -> bool {
+    matches!(extract_explicit_transcript_query(text.trim()), Some(Some(_)))
+}
+
+fn extract_explicit_transcript_query(trimmed: &str) -> Option<Option<String>> {
+    let stripped = trimmed.trim_end_matches(['？', '?', '。', '!', '！']);
+    let lower = stripped.to_ascii_lowercase();
+    for prefix in [
+        "查看 dsh 对话",
+        "读取 dsh 对话",
+        "查看 dsh 会话",
+        "打开 dsh 对话",
+        "查看dsh对话",
+        "查看dsh会话",
+        "读取dsh对话",
+        "打开dsh对话",
+    ] {
+        if lower.starts_with(prefix) {
+            let tail = stripped
+                .chars()
+                .skip(prefix.chars().count())
+                .collect::<String>();
+            let query = tail.trim_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '：' | ':' | '《' | '》' | '`' | '"' | '\'')
+            });
+            if query.is_empty() || query == "列表" {
+                return None;
+            }
+            if matches!(query, "最近一条" | "最新一条" | "最后一条" | "最近" | "最新") {
+                return Some(None);
+            }
+            return Some(Some(query.to_string()));
+        }
+    }
+    None
+}
+
+fn is_workspace_context_query(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    let mentions_scope = trimmed.contains("工作区")
+        || trimmed.contains("工作目录")
+        || lower.contains("workspace")
+        || lower.contains("dsh");
+    if !mentions_scope {
+        return false;
+    }
+
+    const CONTENT_KEYWORDS: &[&str] = &[
+        "聊了什么",
+        "聊了啥",
+        "在聊什么",
+        "在聊啥",
+        "说了什么",
+        "说了啥",
+        "讨论了什么",
+        "对话内容",
+        "聊天记录",
+        "聊天内容",
+        "会话内容",
+        "会话进展",
+        "进展怎么样",
+        "进展如何",
+        "进度怎么样",
+        "进度如何",
+        "最近做了什么",
+        "最近在做什么",
+        "做了啥",
+        "干了什么",
+        "干了啥",
+        "总结一下",
+        "回顾一下",
+        "最近的对话",
+        "最近一",
+        "最新一",
+        "最后一",
+        "刚才的",
+    ];
+    if CONTENT_KEYWORDS.iter().any(|kw| trimmed.contains(kw)) {
+        return true;
+    }
+    (trimmed.contains("对话") || trimmed.contains("会话") || lower.contains("session"))
+        && (trimmed.contains("进展") || trimmed.contains("内容") || trimmed.contains("总结"))
+}
+
+fn extract_workspace_hint(trimmed: &str) -> Option<String> {
+    const STOP_WORDS: &[&str] = &[
+        "",
+        "dsh",
+        "desktop",
+        "这个",
+        "那个",
+        "当前",
+        "默认",
+        "哪个",
+        "哪些",
+        "什么",
+        "所有",
+        "全部",
+        "我的",
+        "我们",
+        "最近",
+        "里",
+        "中",
+        "内",
+        "的",
+        "在",
+        "到",
+        "给",
+        "把",
+        "让",
+        "用",
+        "看看",
+        "查看",
+        "查一下",
+        "查下",
+        "帮我",
+        "请",
+        "一下",
+        "有",
+        "有没有",
+        "看看当前",
+    ];
+    const VERB_PREFIXES: &[&str] = &[
+        "帮我查看",
+        "帮我看看",
+        "帮我查一下",
+        "帮我查下",
+        "帮我查",
+        "帮我",
+        "查一下",
+        "查下",
+        "查看",
+        "看看",
+        "读取",
+        "打开",
+        "进入",
+        "切换到",
+        "切换",
+        "总结",
+        "回顾",
+        "请",
+        "在",
+        "到",
+        "给",
+        "把",
+        "去",
+    ];
+
+    let marker = if trimmed.contains("工作区") {
+        "工作区"
+    } else if trimmed.contains("工作目录") {
+        "工作目录"
+    } else {
+        return None;
+    };
+
+    let (before, after) = trimmed.split_once(marker)?;
+    if let Some(mut cand) = before
+        .trim()
+        .split_whitespace()
+        .last()
+        .map(|s| s.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '「' | '」' | '《' | '》')))
+    {
+        for prefix in VERB_PREFIXES {
+            if let Some(rest) = cand.strip_prefix(prefix) {
+                let r = rest.trim();
+                if !r.is_empty() {
+                    cand = r;
+                    break;
+                }
+            }
+        }
+        cand = cand.trim_end_matches(['的', '里', '中', '内']);
+        let lower_cand = cand.to_ascii_lowercase();
+        if !cand.is_empty() && !STOP_WORDS.contains(&lower_cand.as_str()) {
+            return Some(cand.to_string());
+        }
+    }
+
+    // Handle `"工作区 dsh-bot"` / `"工作区：my-app"` while ignoring `"工作区里的..."`.
+    let after_trimmed = after.trim_start();
+    if after_trimmed.starts_with([' ', '\t', ':', '：']) || after.starts_with([' ', '\t', ':', '：']) {
+        let cleaned = after_trimmed.trim_start_matches([':', '：', ' ', '\t']);
+        if let Some(tok) = cleaned.split(|c: char| {
+            c.is_whitespace() || matches!(c, '，' | ',' | '。' | '？' | '?' | '！' | '!' | '：' | ':')
+        }).next() {
+            let tok = tok
+                .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '「' | '」' | '《' | '》'))
+                .trim_end_matches(['的', '里', '中', '内']);
+            let lower_tok = tok.to_ascii_lowercase();
+            let starts_with_particle = tok.starts_with([
+                '里', '的', '中', '内', '有', '哪', '最', '怎', '会', '对', '聊', '进', '目', '现',
+                '都', '全', '刚', '之', '已', '正', '还', '是',
+            ]);
+            if !tok.is_empty() && !starts_with_particle && !STOP_WORDS.contains(&lower_tok.as_str()) {
+                return Some(tok.to_string());
+            }
+        }
     }
 
     None
@@ -225,6 +470,8 @@ pub fn classify_rule_fallback(text: &str) -> MasterIntent {
     if has_explicit_engineering_action(trimmed) && trimmed.chars().count() >= 6 {
         return MasterIntent::DispatchDshTask {
             task_prompt: trimmed.to_string(),
+            workspace_hint: extract_workspace_hint(trimmed),
+            session_hint: None,
         };
     }
     MasterIntent::Chat
@@ -255,11 +502,18 @@ fn parse_router_reply(raw: &str, original_text: &str) -> Option<MasterIntent> {
     } else {
         0.0
     };
+    let workspace_hint = clean_hint(cmd.workspace);
+    let session_hint = clean_hint(cmd.session);
     match cmd.intent.trim() {
         "list_running" => Some(MasterIntent::ListRunningSessions),
         "list_sessions" => Some(MasterIntent::ListAllSessions),
         "list_workspaces" => Some(MasterIntent::ListWorkspaces),
         "dsh_status" => Some(MasterIntent::DshStatus),
+        "read_workspace_context" => Some(MasterIntent::ReadWorkspaceContext {
+            workspace_hint,
+            session_hint,
+            question: original_text.trim().to_string(),
+        }),
         "dispatch_task" => {
             if conf < DISPATCH_MIN_CONFIDENCE {
                 return Some(MasterIntent::Chat);
@@ -271,6 +525,8 @@ fn parse_router_reply(raw: &str, original_text: &str) -> Option<MasterIntent> {
                 .unwrap_or_else(|| original_text.trim().to_string());
             Some(MasterIntent::DispatchDshTask {
                 task_prompt: prompt,
+                workspace_hint,
+                session_hint,
             })
         }
         "chat" => Some(MasterIntent::Chat),
@@ -295,6 +551,8 @@ pub async fn route_master_message(
     if force_dispatch {
         return MasterIntent::DispatchDshTask {
             task_prompt: trimmed.to_string(),
+            workspace_hint: extract_workspace_hint(trimmed),
+            session_hint: None,
         };
     }
 
@@ -348,6 +606,72 @@ mod tests {
             classify_rule_fallback("dsh 桌面端连上了吗？"),
             MasterIntent::DshStatus
         );
+        assert_eq!(
+            classify_rule_fallback("查看 DSH 对话列表"),
+            MasterIntent::ListAllSessions
+        );
+    }
+
+    #[test]
+    fn natural_workspace_context_queries_route_without_dispatching() {
+        assert_eq!(
+            classify_rule_fallback("看看 dsh-bot 工作区最近聊了什么"),
+            MasterIntent::ReadWorkspaceContext {
+                workspace_hint: Some("dsh-bot".into()),
+                session_hint: None,
+                question: "看看 dsh-bot 工作区最近聊了什么".into(),
+            }
+        );
+        assert_eq!(
+            classify_rule_fallback("dsh-bot 工作区的对话内容"),
+            MasterIntent::ReadWorkspaceContext {
+                workspace_hint: Some("dsh-bot".into()),
+                session_hint: None,
+                question: "dsh-bot 工作区的对话内容".into(),
+            }
+        );
+        assert_eq!(
+            classify_rule_fallback("查看 DSH 对话 ABC"),
+            MasterIntent::ReadWorkspaceContext {
+                workspace_hint: None,
+                session_hint: Some("ABC".into()),
+                question: "查看 DSH 对话 ABC".into(),
+            }
+        );
+        assert!(is_raw_transcript_command("查看 DSH 对话 ABC"));
+        assert!(!is_raw_transcript_command("看看 dsh-bot 工作区最近聊了什么"));
+        assert_eq!(
+            classify_rule_fallback("查看 DSH 对话 修复会话列表"),
+            MasterIntent::ReadWorkspaceContext {
+                workspace_hint: None,
+                session_hint: Some("修复会话列表".into()),
+                question: "查看 DSH 对话 修复会话列表".into(),
+            }
+        );
+        assert_eq!(
+            classify_rule_fallback("工作区里的会话进展怎么样"),
+            MasterIntent::ReadWorkspaceContext {
+                workspace_hint: None,
+                session_hint: None,
+                question: "工作区里的会话进展怎么样".into(),
+            }
+        );
+        assert_eq!(
+            classify_rule_fallback("DSH 最近在聊什么"),
+            MasterIntent::ReadWorkspaceContext {
+                workspace_hint: None,
+                session_hint: None,
+                question: "DSH 最近在聊什么".into(),
+            }
+        );
+        assert_eq!(
+            classify_rule_fallback("DSH 最近一条会话是什么？"),
+            MasterIntent::ReadWorkspaceContext {
+                workspace_hint: None,
+                session_hint: None,
+                question: "DSH 最近一条会话是什么？".into(),
+            }
+        );
     }
 
     #[test]
@@ -368,17 +692,49 @@ mod tests {
             classify_rule_fallback("帮我排查登录态 15 分钟过期问题并修复"),
             MasterIntent::DispatchDshTask { .. }
         ));
+        assert!(matches!(
+            classify_rule_fallback("让 DSH 修复会话列表"),
+            MasterIntent::DispatchDshTask { .. }
+        ));
+        assert_eq!(
+            classify_rule_fallback("让 DSH 在 dsh-bot 工作区补单测"),
+            MasterIntent::DispatchDshTask {
+                task_prompt: "让 DSH 在 dsh-bot 工作区补单测".into(),
+                workspace_hint: Some("dsh-bot".into()),
+                session_hint: None,
+            }
+        );
     }
 
     #[test]
-    fn low_confidence_model_dispatch_falls_back_to_chat() {
-        let raw = r#"{"intent":"dispatch_task","task":"查看会话","confidence":0.52}"#;
-        assert_eq!(parse_router_reply(raw, "查看会话"), Some(MasterIntent::Chat));
+    fn router_json_parses_workspace_context_and_dispatch_fields() {
+        let low = r#"{"intent":"dispatch_task","task":"查看会话","confidence":0.52}"#;
+        assert_eq!(parse_router_reply(low, "查看会话"), Some(MasterIntent::Chat));
 
         let high = r#"{"intent":"list_running","task":null,"confidence":0.95}"#;
         assert_eq!(
             parse_router_reply(high, "我的 dsh 当前有哪些运行的会话"),
             Some(MasterIntent::ListRunningSessions)
+        );
+
+        let ctx = r#"{"intent":"read_workspace_context","workspace":"dsh-bot","session":"s-1","confidence":0.92}"#;
+        assert_eq!(
+            parse_router_reply(ctx, "dsh-bot 最近进展如何"),
+            Some(MasterIntent::ReadWorkspaceContext {
+                workspace_hint: Some("dsh-bot".into()),
+                session_hint: Some("s-1".into()),
+                question: "dsh-bot 最近进展如何".into(),
+            })
+        );
+
+        let dispatch = r#"{"intent":"dispatch_task","task":"修复登录","workspace":"dsh-bot","session":"s-9","confidence":0.93}"#;
+        assert_eq!(
+            parse_router_reply(dispatch, "继续修复登录"),
+            Some(MasterIntent::DispatchDshTask {
+                task_prompt: "修复登录".into(),
+                workspace_hint: Some("dsh-bot".into()),
+                session_hint: Some("s-9".into()),
+            })
         );
     }
 }

@@ -574,7 +574,7 @@ export function SettingsWizardModal() {
                   连接本机 DSH Desktop（Cordis 薄桥接插件）
                 </p>
                 <p className="mt-1 text-[12px] leading-relaxed text-[var(--on-surface-variant)]">
-                  连接后，点击侧栏中的 DSH 对话即可在主对话读取最近消息。插件会自动读取 <code className="font-mono">$DSH_HOME/dsh-bot/app-config.json</code> 并反向连入下方回环地址，自动同步工作区、运行中的会话与执行流。
+                  连接后，每个工作区会作为独立 Worker Bot 出现在侧栏并挂载多个会话，也可直接在主对话里询问任意工作区的进展与对话内容。插件会自动读取 <code className="font-mono">$DSH_HOME/dsh-bot/app-config.json</code> 并反向连入下方回环地址，自动同步工作区、运行中的会话与执行流。
                 </p>
 
                 <div className="mt-3 flex flex-col gap-2.5">

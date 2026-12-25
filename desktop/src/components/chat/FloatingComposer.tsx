@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, FolderOpen, GitBranch, Paperclip, Plus, X } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { StatusDot } from "@/components/ui/StatusDot";
 import { Switch } from "@/components/ui/Switch";
 import { cn, getWorkerMeta } from "@/lib/utils";
+import { resolveWorkspaceContext } from "@/lib/workspaceWorkers";
 import { useChaoBot } from "@/store/useChaoBotStore";
 
 interface FloatingComposerProps {
@@ -15,8 +16,15 @@ export function FloatingComposer({
   externalDispatchOpen,
   onExternalDispatchHandled,
 }: FloatingComposerProps) {
-  const { activeSessionId, tasks, config, dshBridge, sendMessage, dispatchQuickTask } =
-    useChaoBot();
+  const {
+    activeSessionId,
+    selectSession,
+    workspaceWorkers,
+    config,
+    dshBridge,
+    sendMessage,
+    dispatchQuickTask,
+  } = useChaoBot();
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const text = drafts[activeSessionId] ?? "";
@@ -36,8 +44,14 @@ export function FloatingComposer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const submittingRef = useRef(false);
 
-  const activeTask =
-    activeSessionId === "chaobot" ? undefined : tasks.find((t) => t.id === activeSessionId);
+  const { workspace, sessionItem, isNewSession } = useMemo(
+    () => resolveWorkspaceContext(activeSessionId, workspaceWorkers),
+    [activeSessionId, workspaceWorkers]
+  );
+  const activeTask = sessionItem?.kind === "task" ? sessionItem.task : undefined;
+  const activeDshSession =
+    sessionItem?.kind === "dsh_session" ? sessionItem.dshSession : undefined;
+  const canSendInContext = activeSessionId === "chaobot" || Boolean(workspace);
 
   useEffect(() => {
     setDispatchRepo(config.tools.defaultRepoRoot);
@@ -65,13 +79,36 @@ export function FloatingComposer({
 
   const handleSubmit = async () => {
     const trimmed = text.trim();
-    if (!trimmed || submittingRef.current) return;
+    if (!trimmed || submittingRef.current || !canSendInContext) return;
     submittingRef.current = true;
     try {
       const payloadText = attachedFile ? `${trimmed}\n[附件: ${attachedFile}]` : trimmed;
       setText("");
       setAttachedFile(null);
       setPopoverOpen(false);
+
+      if (isNewSession && workspace) {
+        const created = await dispatchQuickTask({
+          worker: "dsh",
+          prompt: payloadText,
+          repoRoot: workspace.path,
+          isolateWorktree: config.safety.isolateWorktreesByDefault,
+        });
+        if (created) selectSession(created.id);
+        return;
+      }
+
+      if (activeDshSession && workspace) {
+        const created = await dispatchQuickTask({
+          worker: "dsh",
+          prompt: payloadText,
+          repoRoot: workspace.path,
+          nativeSessionId: activeDshSession.id,
+          isolateWorktree: false,
+        });
+        if (created) selectSession(created.id);
+        return;
+      }
 
       if (activeSessionId === "chaobot" && forceDshDispatch) {
         setForceDshDispatch(false);
@@ -90,15 +127,10 @@ export function FloatingComposer({
     }
   };
 
-  if (activeSessionId.startsWith("wecom:")) {
-    return (
-      <p className="py-5 text-center text-xs text-[var(--on-surface-muted)]">
-        企业微信会话记录 · 请在企业微信中继续对话
-      </p>
-    );
-  }
-
   const dshMeta = getWorkerMeta("dsh");
+  const displayRepoPath = workspace?.path ?? dispatchRepo;
+  const displayRepoName =
+    workspace?.name ?? (dispatchRepo.split(/[\\/]/).filter(Boolean).pop() || "工作区");
 
   return (
     <div className="relative z-30 flex shrink-0 justify-center px-5 pt-2 pb-5">
@@ -271,7 +303,11 @@ export function FloatingComposer({
             }}
             placeholder={
               activeTask
-                ? `在 ${getWorkerMeta(activeTask.worker).name} (${activeTask.id}) 会话中继续追问…`
+                ? `在 ${activeTask.title} (${activeTask.id}) 会话中继续追问…`
+                : activeDshSession
+                ? `继续当前 DSH 会话 (${activeDshSession.id})…`
+                : isNewSession && workspace
+                ? `在 ${workspace.name} 工作区启动新的 DSH 会话…`
                 : forceDshDispatch
                 ? `向 ${dshMeta.name} 下达新任务…`
                 : "提问，或描述要交给 DSH 的任务…"
@@ -297,21 +333,25 @@ export function FloatingComposer({
               type="button"
               onClick={() => setPopoverOpen((v) => !v)}
               className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
-              title={dispatchRepo || "选择 DSH 工作区"}
+              title={displayRepoPath || "选择 DSH 工作区"}
             >
               <FolderOpen size={15} className="shrink-0" />
-              <span className="max-w-40 truncate">{dispatchRepo.split(/[\\/]/).filter(Boolean).pop() || "工作区"}</span>
+              <span className="max-w-40 truncate">{displayRepoName}</span>
             </button>
             <span className="flex-1" />
             <span className="hidden text-xs text-[var(--on-surface-muted)] lg:inline">Shift + Enter 换行</span>
             <span className="flex min-w-0 items-center gap-1.5 px-1.5 text-xs text-[var(--on-surface-variant)]">
               <StatusDot variant={dshBridge.connected ? "online" : "warning"} />
-              <span className="truncate">{activeTask || forceDshDispatch ? "DSH" : config.model.modelName || "ChaoBot"}</span>
+              <span className="truncate">
+                {activeTask || activeDshSession || isNewSession || forceDshDispatch
+                  ? "DSH"
+                  : config.model.modelName || "ChaoBot"}
+              </span>
             </span>
             <button
               id="composer-send-btn"
               type="button"
-              disabled={!text.trim()}
+              disabled={!text.trim() || !canSendInContext}
               onClick={() => void handleSubmit()}
               aria-label="发送消息"
               className={cn(
