@@ -1,0 +1,236 @@
+export type WorkerKind = "claude" | "codex" | "dsh";
+
+export type TaskStatus =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type MainView = "chat" | "today" | "routines";
+
+export type SettingsTab = "model" | "wecom" | "tools" | "safety";
+
+export type ServiceState = "online" | "warning" | "error" | "checking";
+
+export type HighRiskCategory =
+  | "git_push"
+  | "delete_branch_or_tag"
+  | "delete_files"
+  | "merge_branch_or_pr"
+  | "destructive_git_reset";
+
+export interface HealthServiceItem {
+  id: "daemon" | "model" | "wecom" | "claude" | "codex" | "dsh";
+  label: string;
+  state: ServiceState;
+  latencyMs?: number;
+  detail: string;
+  fixTab?: SettingsTab;
+}
+
+export interface HealthSnapshot {
+  daemonOnline: boolean;
+  mode: "live" | "demo";
+  endpoint: string;
+  uptimeSecs: number;
+  services: HealthServiceItem[];
+  updatedAt: string;
+}
+
+export interface ToolScanItem {
+  worker: WorkerKind;
+  name: string;
+  binPath: string;
+  installed: boolean;
+  loggedIn: boolean;
+  version?: string;
+  latencyMs?: number;
+  hint?: string;
+}
+
+export interface MaskedConfig {
+  isConfigured: boolean;
+  model: {
+    provider: string;
+    baseUrl: string;
+    modelName: string;
+    hasApiKey: boolean;
+    maskedApiKey: string;
+  };
+  wecom: {
+    enabled: boolean;
+    corpId: string;
+    agentId: string;
+    botId: string;
+    hasSecret: boolean;
+    maskedSecret: string;
+    allowedUserId: string;
+  };
+  tools: {
+    defaultWorker: WorkerKind;
+    defaultRepoRoot: string;
+    claudeBin: string;
+    codexBin: string;
+    dshBin: string;
+    dshPort: number;
+  };
+  safety: {
+    requireHighRiskApproval: boolean;
+    isolateWorktreesByDefault: boolean;
+    stallTimeoutSecs: number;
+    turnTimeoutSecs: number;
+    maxConcurrentTasks: number;
+    highRiskActions: HighRiskCategory[];
+  };
+}
+
+/**
+ * Secrets are only carried transiently in-memory during submit
+ * and NEVER written to localStorage, sessionStorage, or console logs.
+ */
+export interface ConfigUpdatePayload {
+  model: {
+    provider: string;
+    baseUrl: string;
+    modelName: string;
+    apiKey?: string;
+  };
+  wecom: {
+    enabled: boolean;
+    corpId: string;
+    agentId: string;
+    botId: string;
+    secret?: string;
+    allowedUserId: string;
+  };
+  tools: {
+    defaultWorker: WorkerKind;
+    defaultRepoRoot: string;
+    claudeBin: string;
+    codexBin: string;
+    dshBin: string;
+    dshPort: number;
+  };
+  safety: {
+    requireHighRiskApproval: boolean;
+    isolateWorktreesByDefault: boolean;
+    stallTimeoutSecs: number;
+    turnTimeoutSecs: number;
+    maxConcurrentTasks: number;
+    highRiskActions: HighRiskCategory[];
+  };
+}
+
+export interface ConnectivityTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  fixHint?: string;
+}
+
+export interface ExecutionStep {
+  id: string;
+  tool: string;
+  summary: string;
+  durationMs: number;
+  status: "done" | "running" | "error";
+  output?: string;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  taskId: string;
+  worker: WorkerKind;
+  category: HighRiskCategory;
+  actionLabel: string;
+  targetPath: string;
+  branchName?: string;
+  commandPreview: string;
+  impactSummary: string;
+  status: "pending" | "approved" | "rejected";
+  decidedAt?: string;
+  note?: string;
+  createdAt: string;
+}
+
+export interface InlineErrorCardData {
+  id: string;
+  title: string;
+  reason: string;
+  fixLabel: string;
+  fixTab: SettingsTab;
+}
+
+export interface ChatMessage {
+  id: string;
+  sessionId: string; // "chaobot" or task id like "t-104"
+  role: "user" | "assistant" | "system";
+  source?: "desktop" | "wecom";
+  content: string;
+  createdAt: string;
+  streaming?: boolean;
+  steps?: ExecutionStep[];
+  dispatchTaskId?: string;
+  approvalId?: string;
+  errorCard?: InlineErrorCardData;
+}
+
+export interface WorkerTask {
+  id: string;
+  title: string;
+  worker: WorkerKind;
+  projectName: string;
+  repoRoot: string;
+  workingDir: string;
+  worktreePath?: string;
+  branchName?: string;
+  nativeSessionId?: string;
+  status: TaskStatus;
+  archived: boolean;
+  unread: boolean;
+  lastPrompt: string;
+  lastOutputPreview: string;
+  diffSummary?: string;
+  diffPatch?: string;
+  terminalTail?: string[];
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoutineItem {
+  id: string;
+  name: string;
+  description: string;
+  cron: string;
+  cronLabel: string;
+  worker: WorkerKind;
+  repoRoot: string;
+  enabled: boolean;
+  running: boolean;
+  lastStatus: "success" | "warning" | "idle";
+  lastRunAt?: string;
+  lastSummary: string;
+  nextRunLabel: string;
+}
+
+export interface ActivityEvent {
+  id: string;
+  kind: "dispatch" | "approval" | "completed" | "routine" | "wecom" | "alert";
+  title: string;
+  detail: string;
+  sessionId?: string;
+  worker?: WorkerKind;
+  timestamp: string;
+}
+
+export type WsServerEvent =
+  | { type: "health_update"; health: HealthSnapshot }
+  | { type: "message_chunk"; sessionId: string; messageId: string; delta: string; done?: boolean }
+  | { type: "task_updated"; task: WorkerTask }
+  | { type: "approval_requested"; approval: ApprovalRequest }
+  | { type: "approval_resolved"; approval: ApprovalRequest }
+  | { type: "alert"; title: string; message: string; sessionId?: string };

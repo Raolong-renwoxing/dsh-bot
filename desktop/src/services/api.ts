@@ -1,0 +1,203 @@
+import { isLoopbackUrl, isTauriDesktop } from "@/services/platform";
+import type {
+  ConfigUpdatePayload,
+  ConnectivityTestResult,
+  HealthSnapshot,
+  MaskedConfig,
+  ToolScanItem,
+  WorkerKind,
+  WorkerTask,
+  WsServerEvent,
+} from "@/types/chaobot";
+
+const DEFAULT_GATEWAY_ORIGIN =
+  typeof window !== "undefined" && !isTauriDesktop() && isLoopbackUrl(window.location.origin)
+    ? window.location.origin
+    : "http://127.0.0.1:8787";
+
+/**
+ * Loopback-only ZeroClaw REST & WebSocket client.
+ * Never persists API keys or WeCom secrets to localStorage/sessionStorage/console.
+ */
+export class ZeroClawApiClient {
+  private readonly baseUrl: string;
+
+  constructor(baseUrl = DEFAULT_GATEWAY_ORIGIN) {
+    if (!isLoopbackUrl(baseUrl)) {
+      throw new Error("安全策略禁止连接非本机回环地址的 ZeroClaw 网关。");
+    }
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  }
+
+  get endpoint(): string {
+    return this.baseUrl;
+  }
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const url = `${this.baseUrl}${path}`;
+    if (!isLoopbackUrl(url)) {
+      throw new Error("已拦截非本机回环请求。");
+    }
+
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 3500);
+    try {
+      const res = await fetch(url, {
+        ...init,
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          "X-ChaoBot-Client": "desktop-gui",
+          ...(init?.headers ?? {}),
+        },
+      });
+      if (!res.ok) {
+        throw new Error(`服务响应异常 (${res.status})`);
+      }
+      return (await res.json()) as T;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }
+
+  async fetchHealth(): Promise<HealthSnapshot> {
+    return this.request<HealthSnapshot>("/api/health");
+  }
+
+  async fetchConfig(): Promise<MaskedConfig> {
+    return this.request<MaskedConfig>("/api/config");
+  }
+
+  async saveConfig(payload: ConfigUpdatePayload): Promise<{ ok: boolean; config?: MaskedConfig; message: string }> {
+    return this.request("/api/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async testModel(payload: {
+    provider: string;
+    baseUrl: string;
+    modelName: string;
+    apiKey?: string;
+  }): Promise<ConnectivityTestResult> {
+    return this.request("/api/test/model", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async testWeCom(payload: {
+    corpId: string;
+    agentId: string;
+    botId: string;
+    secret?: string;
+    allowedUserId: string;
+  }): Promise<ConnectivityTestResult> {
+    return this.request("/api/test/wecom", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async scanTools(): Promise<ToolScanItem[]> {
+    return this.request("/api/tools/scan", { method: "POST" });
+  }
+
+  async restartDaemon(): Promise<{ ok: boolean; message: string }> {
+    return this.request("/api/daemon/restart", { method: "POST" });
+  }
+
+  async fetchDaemonLogs(): Promise<string[]> {
+    return this.request("/api/daemon/logs");
+  }
+
+  async sendChatMessage(sessionId: string, content: string, worker?: WorkerKind): Promise<unknown> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ content, worker }),
+    });
+  }
+
+  async dispatchTask(payload: {
+    worker: WorkerKind;
+    prompt: string;
+    repoRoot?: string;
+    isolateWorktree?: boolean;
+  }): Promise<WorkerTask> {
+    return this.request("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async controlTask(
+    taskId: string,
+    action: "pause" | "resume" | "cancel" | "retry" | "archive" | "unarchive" | "cleanup_worktree"
+  ): Promise<WorkerTask> {
+    return this.request(`/api/tasks/${encodeURIComponent(taskId)}/control`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+  }
+
+  async submitApproval(
+    approvalId: string,
+    decision: "approved" | "rejected",
+    note?: string
+  ): Promise<{ ok: boolean }> {
+    return this.request(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ decision, note }),
+    });
+  }
+
+  connectEvents(onEvent: (event: WsServerEvent) => void, onStatusChange?: (connected: boolean) => void): () => void {
+    const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws/events";
+    if (!isLoopbackUrl(wsUrl)) {
+      onStatusChange?.(false);
+      return () => {};
+    }
+
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+
+    const open = () => {
+      if (closed) return;
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => onStatusChange?.(true);
+        ws.onmessage = (evt) => {
+          try {
+            const parsed = JSON.parse(String(evt.data)) as WsServerEvent;
+            onEvent(parsed);
+          } catch {
+            // Ignore malformed frame
+          }
+        };
+        ws.onclose = () => {
+          onStatusChange?.(false);
+          if (!closed) {
+            retryTimer = window.setTimeout(open, 8000);
+          }
+        };
+        ws.onerror = () => {
+          ws?.close();
+        };
+      } catch {
+        onStatusChange?.(false);
+      }
+    };
+
+    open();
+
+    return () => {
+      closed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      ws?.close();
+    };
+  }
+}
+
+export const apiClient = new ZeroClawApiClient();

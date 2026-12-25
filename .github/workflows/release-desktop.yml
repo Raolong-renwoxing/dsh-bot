@@ -1,0 +1,149 @@
+name: Release ChaoBot Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0-alpha.1)"
+        required: true
+        default: "v0.1.0-alpha.1"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.create-release.outputs.release_id }}
+      tag_name: ${{ steps.resolve-tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: resolve-tag
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Build pure static Web bundle
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build:web
+          (cd dist && zip -r "../chaobot-web-static-${{ steps.resolve-tag.outputs.tag }}.zip" .)
+
+      - name: Create or update GitHub Release and upload Web bundle
+        id: create-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve-tag.outputs.tag }}
+        shell: bash
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *"-"* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            python3 -c '
+          import sys, textwrap
+          tag = sys.argv[1]
+          notes = textwrap.dedent(f"""\
+          ## ChaoBot Desktop & Web GUI ({tag})
+
+          面向本地 ZeroClaw（Rust）工程主管的深色毛玻璃桌面客户端与同源静态 Web 产物。
+
+          ### 下载说明
+          - **Windows (x64)**：下载 `.exe`（NSIS 安装包）或 `.msi`，双击安装即开即用
+          - **macOS (Apple Silicon)**：下载 `.dmg` 拖入应用程序目录
+          - **Linux (x64)**：下载 `.AppImage` 或 `.deb`
+          - **纯静态 Web 产物**：下载 `chaobot-web-static-{tag}.zip` 可直接托管到 ZeroClaw 网关
+
+          > 本机未启动 ZeroClaw 守护进程（`127.0.0.1:8787`）时，应用会自动进入离线交互预览模式，可直接测试全部视图、任务派单、高风险审批、`⌘K` 命令面板与 4 步开箱向导。
+          """)
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          ' "$TAG"
+            gh release create "$TAG" \
+              --target "${{ github.sha }}" \
+              --title "ChaoBot Desktop ${TAG}" \
+              $PRERELEASE_FLAG \
+              --notes-file /tmp/release-notes.md
+          fi
+
+          gh release upload "$TAG" "desktop/chaobot-web-static-${TAG}.zip" --clobber
+          RELEASE_ID=$(gh api "repos/${{ github.repository }}/releases/tags/${TAG}" --jq '.id')
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
+  build-desktop:
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ""
+          - platform: macos-latest
+            args: "--target aarch64-apple-darwin"
+          - platform: ubuntu-22.04
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri 2 system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./desktop/src-tauri -> target"
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build and upload Tauri 2 bundles
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          args: ${{ matrix.args }}

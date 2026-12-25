@@ -1,0 +1,381 @@
+import { useMemo, useState } from "react";
+import {
+  Archive,
+  ChevronDown,
+  Command,
+  Plus,
+  Settings,
+  ShieldAlert,
+  Sparkles,
+  Wifi,
+} from "lucide-react";
+import { BotAvatar } from "@/components/ui/BotAvatar";
+import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
+import { cn, formatRelativeTime, WORKER_META } from "@/lib/utils";
+import { useChaoBot } from "@/store/useChaoBotStore";
+import type { TaskStatus, WorkerTask } from "@/types/chaobot";
+
+function taskStatusToDot(status: TaskStatus): DotVariant {
+  switch (status) {
+    case "running":
+    case "queued":
+      return "running";
+    case "waiting_approval":
+      return "approval";
+    case "failed":
+      return "error";
+    case "completed":
+      return "online";
+    default:
+      return "muted";
+  }
+}
+
+interface BotSidebarProps {
+  onQuickDispatchOpen: () => void;
+}
+
+export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
+  const {
+    activeView,
+    activeSessionId,
+    selectSession,
+    tasks,
+    health,
+    pendingApprovals,
+    openSettings,
+    setCommandPaletteOpen,
+  } = useChaoBot();
+
+  const [archivedOpen, setArchivedOpen] = useState(false);
+
+  const { needsAttention, activeWorkers, archivedWorkers } = useMemo(() => {
+    const attention: WorkerTask[] = [];
+    const active: WorkerTask[] = [];
+    const archived: WorkerTask[] = [];
+    for (const task of tasks) {
+      if (task.archived) {
+        archived.push(task);
+      } else if (task.status === "waiting_approval") {
+        attention.push(task);
+      } else {
+        active.push(task);
+      }
+    }
+    return { needsAttention: attention, activeWorkers: active, archivedWorkers: archived };
+  }, [tasks]);
+
+  const toolServices = useMemo(
+    () => health.services.filter((s) => s.id === "wecom" || s.id === "claude" || s.id === "codex" || s.id === "dsh"),
+    [health.services]
+  );
+
+  const firstUnhealthyService = useMemo(
+    () => toolServices.find((s) => s.state === "warning" || s.state === "error"),
+    [toolServices]
+  );
+
+  const isMasterSelected = activeView === "chat" && activeSessionId === "chaobot";
+
+  return (
+    <aside
+      className="flex h-full w-[276px] shrink-0 flex-col border-r border-white/[0.07] select-none"
+      style={{
+        background: "var(--surface-sidebar)",
+        backdropFilter: "blur(24px)",
+        WebkitBackdropFilter: "blur(24px)",
+      }}
+      aria-label="Bot 会话列表"
+    >
+      {/* Top Pinned ChaoBot Master Entry */}
+      <div className="px-3 pt-3.5 pb-2.5">
+        <div className="mb-2.5 flex items-center justify-between px-1.5">
+          <div className="flex items-center gap-2">
+            <span className="text-[12px] font-medium tracking-[0.04em] text-[#f4f4f6]/44 uppercase">
+              ChaoBot
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#10b981]/12 px-2 py-0.5 text-[11px] font-medium text-[#34d399]">
+              <Wifi className="h-2.5 w-2.5" />
+              企微同步
+            </span>
+          </div>
+          <button
+            id="sidebar-cmdk-btn"
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="快捷切换会话 (⌘K)"
+            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-[#f4f4f6]/62 transition-colors hover:bg-white/[0.09] hover:text-[#f4f4f6]"
+          >
+            <Command className="h-2.5 w-2.5" />K
+          </button>
+        </div>
+
+        <button
+          id="nav-session-chaobot"
+          type="button"
+          onClick={() => selectSession("chaobot")}
+          className={cn(
+            "group relative flex w-full items-center gap-3 rounded-[16px] p-2.5 text-left transition-all duration-150",
+            isMasterSelected
+              ? "bg-white/[0.095] shadow-[inset_0_1px_0_rgba(255,255,255,0.09),inset_0_0_0_1px_rgba(255,255,255,0.10)]"
+              : "hover:bg-white/[0.05]"
+          )}
+        >
+          <div className="relative">
+            <BotAvatar kind="chaobot" size="md" />
+            <StatusDot
+              variant={pendingApprovals.length > 0 ? "approval" : "online"}
+              className="absolute -right-0.5 -bottom-0.5 ring-2 ring-[#111114]"
+            />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="truncate text-[14px] font-medium text-[#f4f4f6]">ChaoBot 主管家</span>
+              {pendingApprovals.length > 0 && (
+                <span className="tnum inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#f59e0b]/20 px-1.5 text-[11px] font-medium text-[#fbbf24]">
+                  {pendingApprovals.length}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 truncate text-[12px] text-[#f4f4f6]/52">
+              全局调度 · Claude / Codex / DSH
+            </p>
+          </div>
+        </button>
+      </div>
+
+      {/* Scrollable Worker Contacts */}
+      <div className="flex-1 overflow-y-auto px-3 pb-3">
+        {/* Alma-inspired: Needs You First */}
+        {needsAttention.length > 0 && (
+          <div className="mt-2 mb-3.5">
+            <div className="mb-1.5 flex items-center justify-between px-2">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#fbbf24]">
+                <ShieldAlert className="h-3.5 w-3.5" />
+                需要你确认
+              </span>
+              <span className="tnum text-[11px] text-[#fbbf24]/80">{needsAttention.length}</span>
+            </div>
+            <div className="flex flex-col gap-1">
+              {needsAttention.map((task) => (
+                <WorkerRow
+                  key={task.id}
+                  task={task}
+                  selected={activeView === "chat" && activeSessionId === task.id}
+                  onSelect={() => selectSession(task.id)}
+                  highlightAmber
+                />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Active Worker Sessions */}
+        <div className="mt-1">
+          <div className="mb-1.5 flex items-center justify-between px-2">
+            <span className="text-[11.5px] font-medium text-[#f4f4f6]/44">Worker 会话</span>
+            <button
+              id="sidebar-new-task-btn"
+              type="button"
+              onClick={onQuickDispatchOpen}
+              title="快速派发新任务"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[#f4f4f6]/55 transition-colors hover:bg-white/[0.07] hover:text-[#f4f4f6]"
+            >
+              <Plus className="h-3 w-3" />
+              派单
+            </button>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            {activeWorkers.map((task) => (
+              <WorkerRow
+                key={task.id}
+                task={task}
+                selected={activeView === "chat" && activeSessionId === task.id}
+                onSelect={() => selectSession(task.id)}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Collapsible Archived Sessions */}
+        {archivedWorkers.length > 0 && (
+          <div className="mt-4 border-t border-white/[0.06] pt-2.5">
+            <button
+              id="toggle-archived-btn"
+              type="button"
+              onClick={() => setArchivedOpen((v) => !v)}
+              className="flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-[12px] text-[#f4f4f6]/48 transition-colors hover:bg-white/[0.04] hover:text-[#f4f4f6]/75"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Archive className="h-3.5 w-3.5" />
+                已归档会话
+                <span className="tnum text-[11px] text-[#f4f4f6]/40">({archivedWorkers.length})</span>
+              </span>
+              <ChevronDown
+                className={cn(
+                  "h-3.5 w-3.5 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                  archivedOpen && "rotate-180"
+                )}
+              />
+            </button>
+            {archivedOpen && (
+              <div className="mt-1 flex flex-col gap-1">
+                {archivedWorkers.map((task) => (
+                  <WorkerRow
+                    key={task.id}
+                    task={task}
+                    selected={activeView === "chat" && activeSessionId === task.id}
+                    onSelect={() => selectSession(task.id)}
+                    muted
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Utility Rail: Avatar / Settings Gear / Tool Status Quick Capsule */}
+      <div className="border-t border-white/[0.07] p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/[0.12] bg-white/[0.07] text-[12px] font-medium text-[#f4f4f6]"
+              title="本机唯一控制者（企业微信白名单已验证）"
+            >
+              R
+            </div>
+            <button
+              id="open-settings-btn"
+              type="button"
+              onClick={() => openSettings("model", false)}
+              title="打开设置（大模型 / 企业微信 / 本机工具 / 安全审批）"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-[#f4f4f6]/68 transition-all hover:bg-white/[0.1] hover:text-[#f4f4f6]"
+              aria-label="打开设置"
+            >
+              <Settings className="h-[15px] w-[15px]" />
+            </button>
+          </div>
+
+          {/* Interactive Tool Status Quick Capsule */}
+          <button
+            id="tool-status-capsule"
+            type="button"
+            onClick={() =>
+              openSettings(firstUnhealthyService?.fixTab ?? "tools", false)
+            }
+            title={
+              firstUnhealthyService
+                ? `${firstUnhealthyService.label}：${firstUnhealthyService.detail}（点击一键定位修复）`
+                : "企微与本机工具全部在线，点击查看详情"
+            }
+            className={cn(
+              "inline-flex items-center gap-2 rounded-full border px-2.5 py-1.5 text-[11.5px] transition-all",
+              firstUnhealthyService
+                ? "border-[#fbbf24]/30 bg-[#f59e0b]/12 text-[#fbbf24] hover:bg-[#f59e0b]/18"
+                : "border-white/[0.08] bg-white/[0.04] text-[#f4f4f6]/68 hover:bg-white/[0.09] hover:text-[#f4f4f6]"
+            )}
+          >
+            <span className="flex items-center gap-1.5">
+              {toolServices.map((svc) => (
+                <StatusDot
+                  key={svc.id}
+                  variant={
+                    svc.state === "online"
+                      ? "online"
+                      : svc.state === "warning"
+                      ? "warning"
+                      : svc.state === "error"
+                      ? "error"
+                      : "muted"
+                  }
+                  title={`${svc.label} · ${svc.detail}`}
+                />
+              ))}
+            </span>
+            <span className="truncate font-medium">
+              {firstUnhealthyService ? `${firstUnhealthyService.label} 待登录` : "3 工具就绪"}
+            </span>
+          </button>
+        </div>
+
+        <button
+          id="open-onboarding-btn"
+          type="button"
+          onClick={() => openSettings("model", true)}
+          className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/[0.06] bg-white/[0.025] py-1.5 text-[11.5px] text-[#f4f4f6]/52 transition-colors hover:bg-white/[0.06] hover:text-[#f4f4f6]/82"
+        >
+          <Sparkles className="h-3 w-3 text-[#7cc4ff]" />
+          打开 4 步开箱配置向导
+        </button>
+      </div>
+    </aside>
+  );
+}
+
+function WorkerRow({
+  task,
+  selected,
+  onSelect,
+  highlightAmber = false,
+  muted = false,
+}: {
+  task: WorkerTask;
+  selected: boolean;
+  onSelect: () => void;
+  highlightAmber?: boolean;
+  muted?: boolean;
+}) {
+  const meta = WORKER_META[task.worker];
+
+  return (
+    <button
+      id={`nav-session-${task.id}`}
+      type="button"
+      onClick={onSelect}
+      className={cn(
+        "group flex w-full items-center gap-2.5 rounded-[14px] px-2.5 py-2 text-left transition-all duration-150",
+        selected
+          ? "bg-white/[0.095] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.09)]"
+          : highlightAmber
+          ? "bg-[#f59e0b]/[0.07] shadow-[inset_0_0_0_1px_rgba(251,191,36,0.18)] hover:bg-[#f59e0b]/[0.12]"
+          : "hover:bg-white/[0.045]",
+        muted && "opacity-65 hover:opacity-95"
+      )}
+    >
+      <div className="relative">
+        <BotAvatar kind={task.worker} size="sm" />
+        <StatusDot
+          variant={taskStatusToDot(task.status)}
+          className="absolute -right-0.5 -bottom-0.5 ring-2 ring-[#111114]"
+        />
+      </div>
+
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center justify-between gap-1.5">
+          <span className="truncate text-[13.5px] font-medium text-[#f4f4f6]">{task.title}</span>
+          <span className="tnum shrink-0 text-[11px] text-[#f4f4f6]/44">
+            {formatRelativeTime(task.updatedAt)}
+          </span>
+        </div>
+        <div className="mt-0.5 flex items-center gap-1.5">
+          <span
+            className="shrink-0 text-[11px] font-medium"
+            style={{ color: meta.color }}
+          >
+            {meta.name}
+          </span>
+          <span className="text-[#f4f4f6]/25">·</span>
+          <span className="truncate font-mono text-[11px] text-[#f4f4f6]/46">
+            {task.branchName ?? task.projectName}
+          </span>
+        </div>
+      </div>
+
+      {task.unread && !selected && (
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#7cc4ff]" aria-hidden="true" />
+      )}
+    </button>
+  );
+}

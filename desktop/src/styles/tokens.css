@@ -1,0 +1,74 @@
+:root {
+  color-scheme: dark;
+
+  /* Typography */
+  --ff-sans: "PingFang SC", "Inter", -apple-system, BlinkMacSystemFont, "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --ff-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+  /* Obsidian Frosted-Glass Surfaces */
+  --surface: #0e0e10;
+  --surface-elevated: #121214;
+  --surface-sidebar: rgba(16, 16, 19, 0.88);
+  --surface-glass: rgba(24, 24, 28, 0.72);
+  --surface-glass-strong: rgba(24, 24, 28, 0.86);
+  --surface-card: rgba(255, 255, 255, 0.036);
+  --surface-card-hover: rgba(255, 255, 255, 0.076);
+  --surface-dim: rgba(255, 255, 255, 0.04);
+  --surface-high: rgba(255, 255, 255, 0.08);
+  --surface-active: rgba(255, 255, 255, 0.11);
+
+  /* Hairline Borders & Specular Highlights */
+  --hairline: rgba(255, 255, 255, 0.08);
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+  --specular-top: rgba(255, 255, 255, 0.07);
+
+  /* Text Contrast Hierarchy (PRD: #F4F4F6 / 62% / 44%) */
+  --on-surface: #f4f4f6;
+  --on-surface-variant: rgba(244, 244, 246, 0.62);
+  --on-surface-muted: rgba(244, 244, 246, 0.44);
+
+  /* Muted Semantic Accents */
+  --accent: #7cc4ff;
+  --accent-bg: rgba(124, 196, 255, 0.13);
+  --accent-border: rgba(124, 196, 255, 0.26);
+
+  --emerald: #34d399;
+  --emerald-bg: rgba(16, 185, 129, 0.12);
+  --emerald-border: rgba(52, 211, 153, 0.24);
+
+  --amber: #fbbf24;
+  --amber-solid: #f59e0b;
+  --amber-bg: rgba(245, 158, 11, 0.12);
+  --amber-border: rgba(251, 191, 36, 0.28);
+
+  --coral: #f87171;
+  --coral-bg: rgba(239, 68, 68, 0.12);
+  --coral-border: rgba(248, 113, 113, 0.26);
+
+  /* Worker Bot Identities */
+  --bot-chaobot: #7cc4ff;
+  --bot-claude: #d97757;
+  --bot-claude-bg: rgba(217, 119, 87, 0.15);
+  --bot-codex: #60a5fa;
+  --bot-codex-bg: rgba(96, 165, 250, 0.15);
+  --bot-dsh: #a78bfa;
+  --bot-dsh-bg: rgba(167, 139, 250, 0.15);
+
+  /* Radius Scale (PRD: 16px / 20px / 24px / 9999px) */
+  --r-sm: 10px;
+  --r-md: 12px;
+  --r-card: 16px;
+  --r-approval: 20px;
+  --r-modal: 24px;
+  --r-pill: 9999px;
+
+  /* Motion Curves (PRD: low-overshoot spring 180-240ms) */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 160ms;
+  --dur-mid: 210ms;
+  --dur-modal: 240ms;
+
+  /* Shadows */
+  --shadow-float: 0 16px 40px -10px rgba(0, 0, 0, 0.65), 0 4px 14px -2px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 28px 72px -12px rgba(0, 0, 0, 0.8), 0 8px 24px -6px rgba(0, 0, 0, 0.55);
+}
