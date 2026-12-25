@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, FolderOpen, GitBranch, Mic, Paperclip, Plus, X } from "lucide-react";
+import { ArrowUp, FolderOpen, GitBranch, Paperclip, Plus, X } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { StatusDot } from "@/components/ui/StatusDot";
 import { Switch } from "@/components/ui/Switch";
@@ -18,13 +18,19 @@ export function FloatingComposer({
   const { activeSessionId, tasks, config, dshBridge, sendMessage, dispatchQuickTask } =
     useChaoBot();
 
-  const [text, setText] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const text = drafts[activeSessionId] ?? "";
+  const setText = (value: string) => setDrafts((prev) => ({ ...prev, [activeSessionId]: value }));
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [forceDshDispatch, setForceDshDispatch] = useState(false);
   const [dispatchRepo, setDispatchRepo] = useState(config.tools.defaultRepoRoot);
   const [isolateWorktree, setIsolateWorktree] = useState(config.safety.isolateWorktreesByDefault);
   const [attachedFile, setAttachedFile] = useState<string | null>(null);
-  const [voiceNotice, setVoiceNotice] = useState(false);
+  useEffect(() => {
+    setForceDshDispatch(false);
+    setAttachedFile(null);
+    setPopoverOpen(false);
+  }, [activeSessionId]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -87,21 +93,11 @@ export function FloatingComposer({
   const dshMeta = getWorkerMeta("dsh");
 
   return (
-    <div className="pointer-events-none fixed right-0 bottom-0 left-[276px] z-30 flex flex-col items-center px-5 pb-5 max-md:left-0">
-      {/* Subtle bottom gradient veil so scrolling content melts softly under the pill */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed right-0 bottom-0 left-[276px] -z-10 h-28 max-md:left-0"
-        style={{
-          background:
-            "linear-gradient(to top, rgba(var(--surface-veil-rgb), 0.96) 28%, rgba(var(--surface-veil-rgb), 0.55) 70%, transparent)",
-        }}
-      />
-
-      <div className="pointer-events-auto relative w-full max-w-[740px]">
+    <div className="relative z-30 flex shrink-0 justify-center px-5 pt-2 pb-5">
+      <div className="pointer-events-auto relative w-full max-w-[780px]">
         {/* Quick Dispatch & Attachment Frosted Popover (DSH Desktop only) */}
         {popoverOpen && (
-          <div className="glass-modal animate-modal-enter mb-2.5 rounded-[22px] p-4">
+          <div className="glass-modal animate-modal-enter absolute inset-x-0 bottom-full mb-2.5 max-h-[46vh] overflow-auto rounded-[22px] p-4">
             <div className="mb-3 flex items-center justify-between">
               <span className="text-[13px] font-medium text-[var(--on-surface)]">
                 DSH 桌面端快捷派单与附件
@@ -251,30 +247,16 @@ export function FloatingComposer({
           </div>
         )}
 
-        {/* Centered Frosted-Glass Pill Input */}
-        <div className="glass-surface flex items-end gap-2 rounded-[28px] px-2.5 py-2 transition-colors focus-within:border-white/[0.18]">
-          <button
-            id="composer-plus-btn"
-            type="button"
-            onClick={() => setPopoverOpen((v) => !v)}
-            title="DSH 桌面端快捷派单或添加附件"
-            aria-label="DSH 桌面端快捷派单或添加附件"
-            className={cn(
-              "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface)]/76 transition-all hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]",
-              popoverOpen && "rotate-45 bg-white/[0.14] text-[var(--on-surface)]"
-            )}
-          >
-            <Plus className="h-4 w-4" />
-          </button>
-
+        <div className="rounded-[22px] border border-[var(--hairline-strong)] bg-[var(--surface-input)] px-3 py-2.5 shadow-[0_4px_18px_rgba(0,0,0,0.08)] transition-colors focus-within:border-[var(--accent)]/60">
           <textarea
             id="composer-input"
+            aria-label="消息内容"
             ref={textareaRef}
             rows={1}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              if (e.key === "Enter" && e.nativeEvent.keyCode !== 229 && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void handleSubmit();
               }
@@ -284,26 +266,40 @@ export function FloatingComposer({
                 ? `在 ${getWorkerMeta(activeTask.worker).name} (${activeTask.id}) 会话中继续追问…`
                 : forceDshDispatch
                 ? `向 ${dshMeta.name} 下达新任务…`
-                : "给 ChaoBot 发消息（如「我的 dsh 当前有哪些运行的会话」或「让 DSH 补全单测」）…"
+                : "提问，或描述要交给 DSH 的任务…"
             }
-            className="my-1.5 max-h-[136px] min-h-[24px] flex-1 resize-none bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
+            className="my-1.5 block max-h-[136px] min-h-[24px] w-full resize-none bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
           />
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="mt-3 flex items-center gap-2">
             <button
-              id="composer-voice-btn"
+              id="composer-plus-btn"
               type="button"
-              onClick={() => {
-                setVoiceNotice(true);
-                window.setTimeout(() => setVoiceNotice(false), 2400);
-              }}
-              title="语音输入（占位，即将支持本地转写）"
-              aria-label="语音输入"
-              className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
+              onClick={() => setPopoverOpen((v) => !v)}
+              title="DSH 桌面端快捷派单或添加附件"
+              aria-label="DSH 桌面端快捷派单或添加附件"
+              className={cn(
+                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface)]/76 transition-all hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]",
+                popoverOpen && "rotate-45 bg-white/[0.14] text-[var(--on-surface)]"
+              )}
             >
-              <Mic className="h-[17px] w-[17px]" />
+              <Plus className="h-4 w-4" />
             </button>
-
+            <button
+              type="button"
+              onClick={() => setPopoverOpen((v) => !v)}
+              className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
+              title={dispatchRepo || "选择 DSH 工作区"}
+            >
+              <FolderOpen size={15} className="shrink-0" />
+              <span className="max-w-40 truncate">{dispatchRepo.split(/[\\/]/).filter(Boolean).pop() || "工作区"}</span>
+            </button>
+            <span className="flex-1" />
+            <span className="hidden text-xs text-[var(--on-surface-muted)] lg:inline">Shift + Enter 换行</span>
+            <span className="flex min-w-0 items-center gap-1.5 px-1.5 text-xs text-[var(--on-surface-variant)]">
+              <StatusDot variant={dshBridge.connected ? "online" : "warning"} />
+              <span className="truncate">{activeTask || forceDshDispatch ? "DSH" : config.model.modelName || "ChaoBot"}</span>
+            </span>
             <button
               id="composer-send-btn"
               type="button"
@@ -322,11 +318,6 @@ export function FloatingComposer({
           </div>
         </div>
 
-        {voiceNotice && (
-          <p className="mt-1.5 text-center text-[11.5px] text-[var(--on-surface-muted)]">
-            语音输入通道预留中，当前可直接使用文字或手机企业微信语音转文字交互。
-          </p>
-        )}
       </div>
     </div>
   );

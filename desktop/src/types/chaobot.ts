@@ -97,8 +97,6 @@ export interface MaskedConfig {
   };
   wecom: {
     enabled: boolean;
-    corpId: string;
-    agentId: string;
     botId: string;
     hasSecret: boolean;
     maskedSecret: string;
@@ -133,8 +131,6 @@ export interface ConfigUpdatePayload {
   };
   wecom: {
     enabled: boolean;
-    corpId: string;
-    agentId: string;
     botId: string;
     secret?: string;
     allowedUserId: string;

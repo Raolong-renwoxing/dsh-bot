@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Copy,
+  Check,
   Archive,
   ArchiveRestore,
   ArrowLeft,
@@ -62,6 +64,7 @@ export function ChatCanvas() {
   } = useChaoBot();
 
   const [workerSubView, setWorkerSubView] = useState<WorkerSubView>("transcript");
+  const [copied, setCopied] = useState<string>();
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const activeTask: WorkerTask | undefined = useMemo(
@@ -95,7 +98,7 @@ export function ChatCanvas() {
   }
 
   return (
-    <div className="relative flex h-full flex-1 flex-col overflow-hidden">
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Drilled-in Worker Session Header (Alma-inspired Transcript / Diff / Terminal toggle + task controls) */}
       {activeTask && (
         <div
@@ -231,7 +234,7 @@ export function ChatCanvas() {
       <div
         key={`${activeSessionId}-${workerSubView}`}
         className={cn(
-          "animate-session-enter flex-1 overflow-y-auto px-5 pb-44",
+          "animate-session-enter flex-1 overflow-y-auto px-5 pb-3",
           activeTask ? "pt-5" : "pt-[86px]"
         )}
       >
@@ -308,13 +311,13 @@ export function ChatCanvas() {
             </div>
           ) : messages.length === 0 ? (
             /* PRD First-run Empty State: Centered ChaoBot emblem + 3 quick starter instruction pills */
-            <div className="flex min-h-[58vh] flex-col items-center justify-center text-center">
+            <div className="flex min-h-[48vh] flex-col items-center justify-center text-center">
               <BotAvatar kind="chaobot" size="lg" className="mb-4" />
-              <h1 className="text-[22px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
-                有什么任务要交给 ChaoBot？
+              <h1 className="text-[28px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
+                今天想做什么？
               </h1>
               <p className="mt-2 max-w-[460px] text-[14px] leading-relaxed text-[var(--on-surface-variant)]">
-                直接询问本机 DSH 桌面端运行中的会话与工作区，或一句话派单后台执行开发任务，高风险操作先弹窗审批。
+                查看会话，分析问题，或让 DSH 在工作区里执行任务。
               </p>
 
               <div className="mt-7 flex flex-wrap items-center justify-center gap-2.5">
@@ -341,7 +344,7 @@ export function ChatCanvas() {
             </div>
           ) : (
             /* Conversation Stream */
-            <div className="flex flex-col gap-6">
+            <div className="flex flex-col gap-7">
               {messages.map((msg) => {
                 if (msg.role === "system" && msg.errorCard) {
                   return (
@@ -356,7 +359,7 @@ export function ChatCanvas() {
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="flex flex-col items-end">
-                      <div className="max-w-[82%] rounded-[20px] rounded-tr-[6px] border border-[var(--hairline)] bg-[var(--surface-bubble-user)] px-4 py-2.5 text-[14.5px] leading-[1.58] text-[var(--on-surface)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
+                      <div className="max-w-[82%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[18px] border border-[var(--hairline)] bg-[var(--surface-bubble-user)] px-4 py-2.5 text-[14.5px] leading-[1.58] text-[var(--on-surface)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
                         {msg.content}
                       </div>
                       <div className="mt-1.5 flex items-center gap-2 px-1 text-[11.5px] text-[var(--on-surface-muted)]">
@@ -399,6 +402,20 @@ export function ChatCanvas() {
 
                       {(parsed.content || msg.streaming) && (
                         <MessageProse content={parsed.content} streaming={msg.streaming} />
+                      )}
+
+                      {parsed.content && !msg.streaming && (
+                        <button
+                          title="复制回复"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(parsed.content);
+                            setCopied(msg.id);
+                            window.setTimeout(() => setCopied((id) => id === msg.id ? undefined : id), 1500);
+                          }}
+                          className="mt-1 -ml-1.5 rounded-lg p-1.5 text-[var(--on-surface-muted)] hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
+                        >
+                          {copied === msg.id ? <Check size={14} /> : <Copy size={14} />}
+                        </button>
                       )}
 
                       {linkedTask && (

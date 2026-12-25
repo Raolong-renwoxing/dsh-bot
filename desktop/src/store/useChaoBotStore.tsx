@@ -106,11 +106,8 @@ interface ChaoBotContextValue {
     apiKey?: string;
   }) => Promise<ConnectivityTestResult>;
   testWeCom: (payload: {
-    corpId: string;
-    agentId: string;
     botId: string;
     secret?: string;
-    allowedUserId: string;
   }) => Promise<ConnectivityTestResult>;
   rescanTools: () => Promise<ToolScanItem[]>;
   refreshDshSessions: () => Promise<DshSessionSummary[]>;
@@ -301,8 +298,11 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       if (evt.type === "health_update") {
         setHealth({ ...evt.health, mode: "live" });
       } else if (evt.type === "dsh_bridge_update") {
-        setDshBridge(evt.dshBridge);
-        if (evt.dshBridge.connected) {
+        // 兼容 v0.2.2 回环服务推送的 snake_case 字段。
+        const bridge = evt.dshBridge ?? (evt as { dsh_bridge?: DshBridgeStatus }).dsh_bridge;
+        if (typeof bridge?.connected !== "boolean" || !Array.isArray(bridge.workspaces)) return;
+        setDshBridge(bridge);
+        if (bridge.connected) {
           void apiClient.fetchDshSessions().then((res) => {
             if (res.ok) setDshSessions(res.sessions);
           }).catch(() => {});
@@ -743,11 +743,8 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
 
   const testWeCom = useCallback(
     async (payload: {
-      corpId: string;
-      agentId: string;
       botId: string;
       secret?: string;
-      allowedUserId: string;
     }) => {
       if (connectionMode === "live") {
         return apiClient.testWeCom(payload);

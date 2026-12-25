@@ -347,11 +347,12 @@ async fn put_config(
         },
         wecom: StoredWeComConfig {
             enabled: payload.wecom.enabled,
-            corp_id: payload.wecom.corp_id,
-            agent_id: payload.wecom.agent_id,
-            bot_id: payload.wecom.bot_id,
+            bot_id: payload.wecom.bot_id.trim().to_owned(),
             secret: next_wecom_secret,
-            allowed_user_id: payload.wecom.allowed_user_id,
+            allowed_user_id: match payload.wecom.allowed_user_id.trim() {
+                "" => "*".into(),
+                id => id.to_owned(),
+            },
         },
         tools: ToolsConfig {
             default_worker: WorkerKind::Dsh,
@@ -425,10 +426,8 @@ async fn post_test_model(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TestWeComBody {
-    corp_id: String,
-    agent_id: String,
+    bot_id: String,
     secret: Option<String>,
-    allowed_user_id: String,
 }
 
 async fn post_test_wecom(
@@ -444,13 +443,7 @@ async fn post_test_wecom(
         .map(str::to_string)
         .unwrap_or(stored_secret);
 
-    let res = probe_wecom(
-        &body.corp_id,
-        &body.agent_id,
-        &effective_secret,
-        &body.allowed_user_id,
-    )
-    .await;
+    let res = probe_wecom(&body.bot_id, &effective_secret).await;
     if res.ok {
         *st.wecom_latency_ms.write().await = Some(res.latency_ms);
         let health = st.build_health().await;

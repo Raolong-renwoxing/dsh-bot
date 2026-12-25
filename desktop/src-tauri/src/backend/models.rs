@@ -112,10 +112,9 @@ pub struct StoredModelConfig {
 #[serde(rename_all = "camelCase")]
 pub struct StoredWeComConfig {
     pub enabled: bool,
-    pub corp_id: String,
-    pub agent_id: String,
     pub bot_id: String,
     pub secret: String,
+    #[serde(default)]
     pub allowed_user_id: String,
 }
 
@@ -177,11 +176,9 @@ impl Default for StoredConfig {
             },
             wecom: StoredWeComConfig {
                 enabled: false,
-                corp_id: String::new(),
-                agent_id: String::new(),
                 bot_id: String::new(),
                 secret: String::new(),
-                allowed_user_id: String::new(),
+                allowed_user_id: "*".into(),
             },
             tools: ToolsConfig {
                 default_worker: WorkerKind::Dsh,
@@ -221,11 +218,10 @@ pub struct MaskedModelConfig {
 #[serde(rename_all = "camelCase")]
 pub struct MaskedWeComConfig {
     pub enabled: bool,
-    pub corp_id: String,
-    pub agent_id: String,
     pub bot_id: String,
     pub has_secret: bool,
     pub masked_secret: String,
+    #[serde(default)]
     pub allowed_user_id: String,
 }
 
@@ -252,8 +248,6 @@ impl StoredConfig {
             },
             wecom: MaskedWeComConfig {
                 enabled: self.wecom.enabled,
-                corp_id: self.wecom.corp_id.clone(),
-                agent_id: self.wecom.agent_id.clone(),
                 bot_id: self.wecom.bot_id.clone(),
                 has_secret: !self.wecom.secret.trim().is_empty(),
                 masked_secret: mask_secret(&self.wecom.secret),
@@ -292,10 +286,9 @@ pub struct ModelUpdateInput {
 #[serde(rename_all = "camelCase")]
 pub struct WeComUpdateInput {
     pub enabled: bool,
-    pub corp_id: String,
-    pub agent_id: String,
     pub bot_id: String,
     pub secret: Option<String>,
+    #[serde(default)]
     pub allowed_user_id: String,
 }
 
@@ -457,7 +450,7 @@ pub struct BootstrapResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum WsServerEvent {
     HealthUpdate { health: HealthSnapshot },
     DshBridgeUpdate { dsh_bridge: DshBridgeStatus },
@@ -472,6 +465,25 @@ pub enum WsServerEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bridge_event_matches_desktop_contract() {
+        let bridge = crate::backend::dsh_bridge::DshDesktopBridge::new();
+        let dsh_bridge = bridge.status_snapshot(3091, false).await;
+        let value = serde_json::to_value(WsServerEvent::DshBridgeUpdate { dsh_bridge }).unwrap();
+        assert_eq!(value["type"], "dsh_bridge_update");
+        assert_eq!(value["dshBridge"]["connected"], false);
+        assert!(value["dshBridge"]["workspaces"].is_array());
+    }
+
+    #[test]
+    fn wecom_accepts_bot_credentials_and_defaults_to_everyone() {
+        let input: WeComUpdateInput = serde_json::from_str(
+            r#"{"enabled":true,"botId":"bot","secret":"test"}"#,
+        ).unwrap();
+        assert_eq!(input.bot_id, "bot");
+        assert_eq!(StoredConfig::default().wecom.allowed_user_id, "*");
+    }
 
     #[test]
     fn legacy_worker_kinds_normalize_to_dsh() {

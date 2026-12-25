@@ -72,8 +72,6 @@ export function SettingsWizardModal() {
   const [showApiKey, setShowApiKey] = useState(false);
 
   const [wecomEnabled, setWecomEnabled] = useState(config.wecom.enabled);
-  const [corpId, setCorpId] = useState(config.wecom.corpId);
-  const [agentId, setAgentId] = useState(config.wecom.agentId);
   const [botId, setBotId] = useState(config.wecom.botId);
   const [wecomSecretInput, setWecomSecretInput] = useState("");
   const [showWecomSecret, setShowWecomSecret] = useState(false);
@@ -120,8 +118,6 @@ export function SettingsWizardModal() {
     setShowApiKey(false);
 
     setWecomEnabled(config.wecom.enabled);
-    setCorpId(config.wecom.corpId);
-    setAgentId(config.wecom.agentId);
     setBotId(config.wecom.botId);
     setWecomSecretInput("");
     setShowWecomSecret(false);
@@ -156,10 +152,6 @@ export function SettingsWizardModal() {
       else if (!/^https?:\/\//i.test(value.trim())) err = "接口地址需以 http:// 或 https:// 开头";
     } else if (name === "modelName" && !value.trim()) {
       err = "请填写默认模型名称";
-    } else if (name === "corpId" && wecomEnabled && !value.trim()) {
-      err = "启用企业微信时需填写 CorpID";
-    } else if (name === "allowedUserId" && wecomEnabled && !value.trim()) {
-      err = "必须配置本人企微账号白名单，防止他人误控本机";
     }
     setFieldErrors((prev) => ({ ...prev, [name]: err }));
   };
@@ -190,15 +182,16 @@ export function SettingsWizardModal() {
   const handleTestWeCom = async () => {
     setTestingWecom(true);
     setWecomTestResult(null);
-    const res = await testWeCom({
-      corpId,
-      agentId,
-      botId,
-      secret: wecomSecretInput.trim() || undefined,
-      allowedUserId,
-    });
-    setWecomTestResult(res);
-    setTestingWecom(false);
+    try {
+      setWecomTestResult(await testWeCom({
+        botId: botId.trim(),
+        secret: wecomSecretInput.trim() || undefined,
+      }));
+    } catch {
+      setWecomTestResult({ ok: false, latencyMs: 0, message: "无法连接本机服务，请稍后重试" });
+    } finally {
+      setTestingWecom(false);
+    }
   };
 
   const handleRescanTools = async () => {
@@ -214,6 +207,11 @@ export function SettingsWizardModal() {
   };
 
   const handleSave = async () => {
+    if (wecomEnabled && (!botId.trim() || (!config.wecom.hasSecret && !wecomSecretInput.trim()))) {
+      setSettingsTab("wecom");
+      setSaveFeedback({ ok: false, message: "启用企业微信需要填写 Bot ID 和 Secret ID" });
+      return;
+    }
     setSaving(true);
     setSaveFeedback(null);
     const payload: ConfigUpdatePayload = {
@@ -225,11 +223,9 @@ export function SettingsWizardModal() {
       },
       wecom: {
         enabled: wecomEnabled,
-        corpId: corpId.trim(),
-        agentId: agentId.trim(),
         botId: botId.trim(),
         secret: wecomSecretInput.trim() || undefined,
-        allowedUserId: allowedUserId.trim(),
+        allowedUserId: allowedUserId.trim() || "*",
       },
       tools: {
         defaultWorker: "dsh",
@@ -433,7 +429,7 @@ export function SettingsWizardModal() {
                   <div>
                     <p className="text-[13.5px] font-medium text-[var(--on-surface)]">企业微信智能机器人长连接</p>
                     <p className="text-[12px] text-[var(--on-surface-variant)]">
-                      免公网 IP，仅限本人私聊控制并支持手机端一键审批
+                      通过长连接验证机器人凭据，不发送消息
                     </p>
                   </div>
                 </div>
@@ -441,7 +437,7 @@ export function SettingsWizardModal() {
                   id="test-wecom-btn"
                   loading={testingWecom}
                   result={wecomTestResult}
-                  label="发测试消息"
+                  label="测试连接"
                   onClick={() => void handleTestWeCom()}
                 />
               </div>
@@ -450,58 +446,27 @@ export function SettingsWizardModal() {
                 <InlineProbeAlert message={wecomTestResult.message} />
               )}
 
-              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-                <Field label="企业 ID (CorpID)" error={fieldErrors.corpId}>
-                  <input
-                    value={corpId}
-                    onChange={(e) => setCorpId(e.target.value)}
-                    onBlur={() => validateField("corpId", corpId)}
-                    placeholder="ww..."
-                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2.5 font-mono text-[13px] text-[var(--on-surface)] focus:border-[var(--accent)]/60 focus:outline-none"
-                  />
-                </Field>
-                <Field label="应用 AgentId">
-                  <input
-                    value={agentId}
-                    onChange={(e) => setAgentId(e.target.value)}
-                    placeholder="1000018"
-                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2.5 font-mono text-[13px] text-[var(--on-surface)] focus:border-[var(--accent)]/60 focus:outline-none"
-                  />
-                </Field>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-                <Field label="智能机器人 BotID">
+              <Field label="Bot ID">
                   <input
                     value={botId}
-                    onChange={(e) => setBotId(e.target.value)}
+                    onChange={(e) => { setBotId(e.target.value); setWecomTestResult(null); }}
                     placeholder="chaobot_ws_prod"
                     className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2.5 font-mono text-[13px] text-[var(--on-surface)] focus:border-[var(--accent)]/60 focus:outline-none"
                   />
-                </Field>
-                <Field label="本人企微账号白名单 (UserID)" error={fieldErrors.allowedUserId}>
-                  <input
-                    value={allowedUserId}
-                    onChange={(e) => setAllowedUserId(e.target.value)}
-                    onBlur={() => validateField("allowedUserId", allowedUserId)}
-                    placeholder="你的企业微信 UserID"
-                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2.5 font-mono text-[13px] text-[var(--on-surface)] focus:border-[var(--accent)]/60 focus:outline-none"
-                  />
-                </Field>
-              </div>
+              </Field>
 
               <Field
-                label="企业微信 Secret（圆点掩码保护，留空保留原值）"
-                hint={config.wecom.hasSecret ? "当前 Secret 已安全托管于本机配置" : undefined}
+                label="Secret ID"
+                hint={config.wecom.hasSecret ? "已保存在本机，留空保留原值" : undefined}
               >
                 <div className="relative">
                   <input
                     type={showWecomSecret ? "text" : "password"}
                     autoComplete="off"
                     value={wecomSecretInput}
-                    onChange={(e) => setWecomSecretInput(e.target.value)}
+                    onChange={(e) => { setWecomSecretInput(e.target.value); setWecomTestResult(null); }}
                     placeholder={
-                      config.wecom.hasSecret ? "••••••••••••••••••••（留空保留原值）" : "粘贴企微应用 Secret"
+                      config.wecom.hasSecret ? "••••••••••••••••••••（留空保留原值）" : "粘贴机器人 Secret ID"
                     }
                     className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] py-2.5 pr-10 pl-3 font-mono text-[13px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:border-[var(--accent)]/60 focus:outline-none"
                   />
@@ -515,6 +480,16 @@ export function SettingsWizardModal() {
                   </button>
                 </div>
               </Field>
+              <details className="text-sm text-[var(--on-surface-variant)]">
+                <summary className="cursor-pointer">企业白名单 · {allowedUserId.trim() && allowedUserId.trim() !== "*" ? allowedUserId : "所有人"}</summary>
+                <input
+                  aria-label="限制企业微信 UserID"
+                  value={allowedUserId === "*" ? "" : allowedUserId}
+                  onChange={(e) => setAllowedUserId(e.target.value)}
+                  placeholder="留空允许所有人，填写 UserID 可限制为指定成员"
+                  className="mt-3 w-full rounded-xl border border-[var(--hairline)] bg-[var(--surface-input)] p-3"
+                />
+              </details>
             </div>
           )}
 

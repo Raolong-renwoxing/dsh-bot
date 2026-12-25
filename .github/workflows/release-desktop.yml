@@ -77,7 +77,8 @@ jobs:
           - **纯静态 Web 产物**：下载 `chaobot-web-static-{tag}.zip`
 
           ### 本版本亮点
-          - **前后端一体化单文件**：内置本机回环 Rust 后端（`127.0.0.1:8787`）与 **DSH 桌面端反向桥接服务**（`127.0.0.1:3091/bridge`），双击直接运行，支持真实大模型 API 测活/对话、思考过程折叠隔离、智能意图路由（查询会话与任务派发分离）、企业微信推送测试、`git worktree` 隔离、高风险审批拦截与本地配置原子保存回滚。
+          - 修复打开 DSH 配置时的黑屏。企业微信只需 Bot ID 和 Secret ID，新配置默认允许全员。桌面窗口使用自定义标题栏，对话输入区支持多行编辑和会话草稿。
+          - **前后端一体化单文件**：内置本机回环 Rust 后端（`127.0.0.1:8787`）与 **DSH 桌面端反向桥接服务**（`127.0.0.1:3091/bridge`），双击直接运行，支持真实大模型 API 测活/对话、思考过程折叠隔离、智能意图路由（查询会话与任务派发分离）、企业微信机器人鉴权测试、`git worktree` 隔离、高风险审批拦截与本地配置原子保存回滚。
           - **低蓝光护眼配色**：默认「暖墨护眼」低蓝光深色主题，并支持左下角一键切换「暖纸护眼」浅色模式。
           """)
           with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
@@ -141,6 +142,13 @@ jobs:
       - name: Install frontend dependencies
         working-directory: desktop
         run: npm ci
+
+      - name: Run desktop backend tests
+        if: matrix.platform == 'ubuntu-22.04'
+        working-directory: desktop/src-tauri
+        run: |
+          npm --prefix .. run build
+          cargo test --release --lib --locked
 
       - name: Build and upload Tauri 2 bundles
         uses: tauri-apps/tauri-action@v1

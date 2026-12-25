@@ -96,11 +96,8 @@ export class ZeroClawApiClient {
   }
 
   async testWeCom(payload: {
-    corpId: string;
-    agentId: string;
     botId: string;
     secret?: string;
-    allowedUserId: string;
   }): Promise<ConnectivityTestResult> {
     return this.request("/api/test/wecom", {
       method: "POST",

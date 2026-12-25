@@ -508,122 +508,51 @@ pub async fn call_router_json(
     }
 }
 
-pub async fn probe_wecom(
-    corp_id: &str,
-    agent_id: &str,
-    secret: &str,
-    allowed_user_id: &str,
-) -> ConnectivityTestResult {
-    if corp_id.trim().is_empty() || agent_id.trim().is_empty() || allowed_user_id.trim().is_empty() {
-        return ConnectivityTestResult {
-            ok: false,
-            latency_ms: 0,
-            message: "请先补全 CorpID、AgentId 与本人企微账号白名单。".into(),
-            fix_hint: None,
-        };
-    }
-    if secret.trim().is_empty() {
-        return ConnectivityTestResult {
-            ok: false,
-            latency_ms: 0,
-            message: "尚未填写企业微信 Secret，补全后再发测试消息。".into(),
-            fix_hint: None,
-        };
-    }
+pub async fn probe_wecom(bot_id: &str, secret: &str) -> ConnectivityTestResult {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-    let client = match build_http_client(12) {
-        Ok(c) => c,
-        Err(msg) => {
-            return ConnectivityTestResult {
-                ok: false,
-                latency_ms: 0,
-                message: msg,
-                fix_hint: None,
+    let start = Instant::now();
+    let probe = async {
+        if bot_id.trim().is_empty() || secret.trim().is_empty() {
+            return Err("请填写 Bot ID 和 Secret ID");
+        }
+        let (mut ws, _) = connect_async("wss://openws.work.weixin.qq.com")
+            .await
+            .map_err(|_| "无法连接企业微信服务器，请检查网络")?;
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let request = json!({
+            "cmd": "aibot_subscribe",
+            "headers": { "req_id": req_id },
+            "body": { "bot_id": bot_id.trim(), "secret": secret.trim() }
+        });
+        ws.send(Message::Text(request.to_string().into()))
+            .await
+            .map_err(|_| "无法发送机器人鉴权请求")?;
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Message::Text(text) = frame {
+                let Ok(reply) = serde_json::from_str::<Value>(&text) else { continue };
+                if reply["headers"]["req_id"] != req_id {
+                    continue;
+                }
+                let _ = ws.close(None).await;
+                return if reply["errcode"] == 0 {
+                    Ok("机器人鉴权成功")
+                } else {
+                    Err("鉴权失败，请检查 Bot ID 和 Secret ID")
+                };
             }
         }
+        Err("企业微信连接已断开，请重试")
     };
-
-    let started = Instant::now();
-    let token_res = client
-        .get("https://qyapi.weixin.qq.com/cgi-bin/gettoken")
-        .query(&[("corpid", corp_id.trim()), ("corpsecret", secret.trim())])
-        .send()
-        .await;
-
-    let token_json: Value = match token_res {
-        Ok(resp) => match resp.json().await {
-            Ok(v) => v,
-            Err(_) => {
-                return ConnectivityTestResult {
-                    ok: false,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    message: "企业微信接口返回格式异常，请稍后重试。".into(),
-                    fix_hint: None,
-                }
-            }
-        },
-        Err(_) => {
-            return ConnectivityTestResult {
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                message: "无法访问企业微信服务器，请检查本机网络连通性。".into(),
-                fix_hint: None,
-            }
-        }
-    };
-
-    let errcode = token_json["errcode"].as_i64().unwrap_or(-1);
-    if errcode != 0 {
-        return ConnectivityTestResult {
-            ok: false,
-            latency_ms: started.elapsed().as_millis() as u64,
-            message: "企业微信鉴权未通过，请核对 CorpID 与应用 Secret 是否正确。".into(),
-            fix_hint: Some("确认企业微信后台已将本机出口 IP 加入可信 IP 或使用智能机器人模式。".into()),
-        };
-    }
-
-    let access_token = token_json["access_token"].as_str().unwrap_or_default();
-    let agent_num = agent_id.trim().parse::<i64>().unwrap_or(0);
-    let send_res = client
-        .post("https://qyapi.weixin.qq.com/cgi-bin/message/send")
-        .query(&[("access_token", access_token)])
-        .json(&json!({
-            "touser": allowed_user_id.trim(),
-            "msgtype": "text",
-            "agentid": agent_num,
-            "text": {
-                "content": "ChaoBot 桌面端连通性测试成功，本人私聊控制通道已就绪。"
-            }
-        }))
-        .send()
-        .await;
-
-    let latency_ms = started.elapsed().as_millis() as u64;
-    match send_res {
-        Ok(resp) => {
-            let body: Value = resp.json().await.unwrap_or_default();
-            if body["errcode"].as_i64() == Some(0) {
-                ConnectivityTestResult {
-                    ok: true,
-                    latency_ms,
-                    message: format!("已向 {} 发送测试消息，请在手机企微查收", allowed_user_id.trim()),
-                    fix_hint: None,
-                }
-            } else {
-                ConnectivityTestResult {
-                    ok: false,
-                    latency_ms,
-                    message: "令牌已获取但测试消息发送失败，请检查 AgentId、本人 UserID 及应用可见范围。".into(),
-                    fix_hint: Some("在企业微信应用后台确认该账号位于应用可见范围内。".into()),
-                }
-            }
-        }
-        Err(_) => ConnectivityTestResult {
-            ok: false,
-            latency_ms,
-            message: "测试消息发送超时，请稍后重试。".into(),
-            fix_hint: None,
-        },
+    let result = tokio::time::timeout(Duration::from_secs(12), probe)
+        .await
+        .unwrap_or(Err("企业微信鉴权超时"));
+    ConnectivityTestResult {
+        ok: result.is_ok(),
+        latency_ms: start.elapsed().as_millis() as u64,
+        message: result.unwrap_or_else(|msg| msg).into(),
+        fix_hint: None,
     }
 }
 

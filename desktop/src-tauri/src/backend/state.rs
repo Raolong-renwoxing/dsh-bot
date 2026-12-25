@@ -253,7 +253,7 @@ impl BackendState {
                 label: "企业微信".into(),
                 state: if !cfg.wecom.enabled {
                     "online".into()
-                } else if cfg.wecom.secret.trim().is_empty() || cfg.wecom.corp_id.trim().is_empty()
+                } else if cfg.wecom.secret.trim().is_empty() || cfg.wecom.bot_id.trim().is_empty()
                 {
                     "warning".into()
                 } else {
@@ -262,10 +262,10 @@ impl BackendState {
                 latency_ms: wecom_lat,
                 detail: if !cfg.wecom.enabled {
                     "未启用（仅桌面端使用）".into()
-                } else if cfg.wecom.secret.trim().is_empty() {
-                    "已开启企微但尚未补全 Secret".into()
+                } else if cfg.wecom.secret.trim().is_empty() || cfg.wecom.bot_id.trim().is_empty() {
+                    "请补全 Bot ID 和 Secret ID".into()
                 } else {
-                    format!("已绑定 {} · 私聊通道就绪", cfg.wecom.allowed_user_id)
+                    format!("已配置机器人 {}", cfg.wecom.bot_id)
                 },
                 fix_tab: Some("wecom".into()),
             },

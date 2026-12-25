@@ -40,6 +40,7 @@ interface BotSidebarProps {
 
 export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
   const {
+    config,
     activeView,
     activeSessionId,
     selectSession,
@@ -94,13 +95,13 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
       {/* Top Pinned ChaoBot Master Entry */}
       <div className="px-3 pt-3.5 pb-2.5">
         <div className="mb-2.5 flex items-center justify-between px-1.5">
-          <div className="flex items-center gap-2">
+          <div data-tauri-drag-region className="flex flex-1 items-center gap-2">
             <span className="text-[12px] font-medium tracking-[0.04em] text-[var(--on-surface-muted)] uppercase">
               ChaoBot
             </span>
             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--emerald-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--emerald)]">
               <Wifi className="h-2.5 w-2.5" />
-              企微同步
+              {config.wecom.enabled ? "企微已启用" : "仅本机"}
             </span>
           </div>
           <button
@@ -246,7 +247,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
           <div className="flex items-center gap-1.5 min-w-0">
             <div
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--hairline-strong)] bg-[var(--surface-high)] text-[12px] font-medium text-[var(--on-surface)]"
-              title="本机唯一控制者（企业微信白名单已验证）"
+              title="本机用户"
             >
               R
             </div>
@@ -286,7 +287,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
             title={
               firstUnhealthyService
                 ? `${firstUnhealthyService.label}：${firstUnhealthyService.detail}（点击一键定位修复）`
-                : "企微与本机工具全部在线，点击查看详情"
+                : "查看本机工具与企微配置"
             }
             className={cn(
               "inline-flex items-center gap-2 rounded-full border px-2.5 py-1.5 text-[11.5px] transition-all",

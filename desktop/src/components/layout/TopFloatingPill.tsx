@@ -1,4 +1,6 @@
-import { Command, RefreshCw } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isTauriDesktop } from "@/services/platform";
+import { Command, RefreshCw, Minus, Square, X } from "lucide-react";
 import { StatusDot } from "@/components/ui/StatusDot";
 import { cn } from "@/lib/utils";
 import { useChaoBot } from "@/store/useChaoBotStore";
@@ -23,7 +25,7 @@ export function TopFloatingPill() {
   const activeIndex = TABS.findIndex((t) => t.id === activeView);
 
   return (
-    <header className="pointer-events-none fixed top-0 right-0 left-[276px] z-30 flex items-center justify-between px-5 pt-3.5 max-md:left-0">
+    <header data-tauri-drag-region className="select-none fixed top-0 right-0 left-[276px] z-30 flex items-center justify-between px-4 pt-3 max-md:left-0 max-md:pl-16">
       {/* Subtle obsidian top fade veil so scrolling content melts cleanly behind the floating pill */}
       <div
         aria-hidden="true"
@@ -35,7 +37,7 @@ export function TopFloatingPill() {
       />
 
       {/* Left spacer for true optical centering */}
-      <div className="w-[152px] max-lg:hidden" />
+      <div data-tauri-drag-region className="min-w-10 flex-1 self-stretch max-md:hidden" />
 
       {/* Centered Frosted-Glass Segmented Capsule */}
       <nav
@@ -59,7 +61,7 @@ export function TopFloatingPill() {
               type="button"
               onClick={() => setActiveView(tab.id)}
               className={cn(
-                "relative z-10 inline-flex h-[32px] min-w-[78px] items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-medium transition-colors duration-150",
+                "relative z-10 inline-flex h-[32px] min-w-[60px] lg:min-w-[74px] max-sm:px-2 items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-medium transition-colors duration-150",
                 isActive ? "text-[var(--on-surface)]" : "text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]/90"
               )}
             >
@@ -75,7 +77,7 @@ export function TopFloatingPill() {
       </nav>
 
       {/* Right-side compact utility pills */}
-      <div className="pointer-events-auto flex items-center justify-end gap-2">
+      <div className="pointer-events-auto flex flex-1 items-center justify-end gap-2 pl-4" data-tauri-drag-region>
         <button
           id="connection-status-pill"
           type="button"
@@ -88,7 +90,7 @@ export function TopFloatingPill() {
           className="glass-surface inline-flex h-[34px] items-center gap-2 rounded-full px-3 text-[12px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
         >
           <StatusDot variant={connectionMode === "live" ? "online" : "warning"} />
-          <span className="font-mono text-[11.5px]">
+          <span className="hidden font-mono text-[11.5px] xl:inline">
             {connectionMode === "live" ? "127.0.0.1" : "预览模式"}
           </span>
           <RefreshCw className="h-3 w-3 opacity-55" />
@@ -104,6 +106,13 @@ export function TopFloatingPill() {
           <Command className="h-3 w-3" />
           <span className="font-mono text-[11.5px]">K</span>
         </button>
+        {isTauriDesktop() && (
+          <div className="ml-1 flex border-l border-[var(--hairline)] pl-1 text-[var(--on-surface-variant)]">
+            <button title="最小化" onClick={() => void getCurrentWindow().minimize()} className="rounded-lg p-2.5 hover:bg-[var(--surface-high)]"><Minus size={14} /></button>
+            <button title="最大化或还原" onClick={() => void getCurrentWindow().toggleMaximize()} className="rounded-lg p-2.5 hover:bg-[var(--surface-high)]"><Square size={13} /></button>
+            <button title="隐藏到托盘" onClick={() => void getCurrentWindow().close()} className="rounded-lg p-2.5 hover:bg-red-600 hover:text-white"><X size={15} /></button>
+          </div>
+        )}
       </div>
     </header>
   );

@@ -272,7 +272,7 @@ index 4b9e102..9a7c311 100644
         label: "企业微信",
         state: "online",
         latencyMs: 68,
-        detail: "已绑定本人私聊 · 实时双向同步",
+        detail: "智能机器人 · 预览模式",
         fixTab: "wecom",
       },
       {
@@ -297,12 +297,10 @@ index 4b9e102..9a7c311 100644
     },
     wecom: {
       enabled: true,
-      corpId: "ww8a42c9f10b4e7d21",
-      agentId: "1000018",
       botId: "chaobot_ws_prod",
       hasSecret: true,
       maskedSecret: "••••••••••••••••••••",
-      allowedUserId: "raolong",
+      allowedUserId: "*",
     },
     tools: {
       defaultWorker: "dsh",
@@ -438,31 +436,29 @@ export async function mockTestModelConnectivity(payload: {
 }
 
 export async function mockTestWeComConnectivity(payload: {
-  corpId: string;
-  agentId: string;
-  allowedUserId: string;
+  botId: string;
   secret?: string;
   hasExistingSecret: boolean;
 }): Promise<ConnectivityTestResult> {
   await delay(640);
-  if (!payload.corpId.trim() || !payload.agentId.trim() || !payload.allowedUserId.trim()) {
+  if (!payload.botId.trim()) {
     return {
       ok: false,
       latencyMs: 0,
-      message: "请先补全 CorpID、AgentId 与本人企微账号白名单。",
+      message: "请填写 Bot ID。",
     };
   }
   if (!payload.secret?.trim() && !payload.hasExistingSecret) {
     return {
       ok: false,
       latencyMs: 0,
-      message: "尚未填写企业微信 Secret，补全后再发测试消息。",
+      message: "尚未填写企业微信 Secret，补全后再测试连接。",
     };
   }
   return {
     ok: true,
     latencyMs: 64 + Math.floor(Math.random() * 32),
-    message: `已向 ${payload.allowedUserId} 发送测试消息，请在手机企微查收`,
+    message: "预览模式，未连接企业微信",
   };
 }
 
@@ -490,8 +486,6 @@ export async function mockSaveConfigAtomic(
     },
     wecom: {
       enabled: next.wecom.enabled,
-      corpId: next.wecom.corpId,
-      agentId: next.wecom.agentId,
       botId: next.wecom.botId,
       hasSecret: prev.wecom.hasSecret || Boolean(next.wecom.secret?.trim()),
       maskedSecret: prev.wecom.maskedSecret || "••••••••••••••••••••",
