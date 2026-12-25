@@ -16,6 +16,143 @@ fn silent_command(program: &str) -> Command {
     cmd
 }
 
+/// On Windows, verify that a `.exe` file is actually a valid 32/64-bit Windows PE binary
+/// before calling CreateProcess. This prevents Windows from popping up the blocking
+/// "不支持的 16 位应用程序" modal when npm/node packages leave behind broken or stub `.exe` files.
+#[cfg(windows)]
+fn is_valid_windows_pe(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 4096];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    if n < 64 || &buf[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes([buf[0x3c], buf[0x3d], buf[0x3e], buf[0x3f]]) as usize;
+    if pe_offset + 6 > n {
+        return false;
+    }
+    if &buf[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([buf[pe_offset + 4], buf[pe_offset + 5]]);
+    matches!(machine, 0x8664 | 0x014c | 0xaa64)
+}
+
+fn is_safe_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "exe" {
+            return is_valid_windows_pe(path);
+        }
+        return matches!(ext.as_str(), "cmd" | "bat" | "com");
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Resolve an executable safely across PATH and common Windows npm/local shim directories,
+/// skipping any corrupted/non-PE `.exe` stubs (like broken npm `claude.exe` placeholders)
+/// and falling through to valid `.cmd` wrappers.
+pub fn resolve_executable(configured_bin: &str) -> Option<PathBuf> {
+    let bin = configured_bin.trim();
+    if bin.is_empty() {
+        return None;
+    }
+
+    let explicit = Path::new(bin);
+    if explicit.is_file() && is_safe_executable(explicit) {
+        return Some(explicit.to_path_buf());
+    }
+
+    let mut fallback_cmd: Option<PathBuf> = None;
+    if let Ok(iter) = which::which_all(bin) {
+        for cand in iter {
+            if !is_safe_executable(&cand) {
+                continue;
+            }
+            let is_cmd = cand
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+                .unwrap_or(false);
+            if !is_cmd {
+                return Some(cand);
+            }
+            if fallback_cmd.is_none() {
+                fallback_cmd = Some(cand);
+            }
+        }
+    }
+
+    if let Some(cmd_path) = fallback_cmd {
+        return Some(cmd_path);
+    }
+
+    // Windows extra fallbacks: `%APPDATA%\npm\<bin>.cmd`, `%USERPROFILE%\.local\bin\<bin>.exe`
+    #[cfg(windows)]
+    {
+        let stem = Path::new(bin)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(bin);
+
+        let mut extra_candidates = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            extra_candidates.push(PathBuf::from(&appdata).join("npm").join(format!("{stem}.cmd")));
+            extra_candidates.push(PathBuf::from(&appdata).join("npm").join(format!("{stem}.exe")));
+        }
+        if let Some(h) = home_dir() {
+            extra_candidates.push(h.join(".local").join("bin").join(format!("{stem}.exe")));
+            extra_candidates.push(h.join(".cargo").join("bin").join(format!("{stem}.exe")));
+        }
+        // Also check sibling `.cmd` if explicit path pointed at a broken `.exe`
+        if let Some(parent) = explicit.parent() {
+            extra_candidates.push(parent.join(format!("{stem}.cmd")));
+        }
+        for cand in extra_candidates {
+            if is_safe_executable(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    None
+}
+
+/// Build a silent Tokio command for a resolved executable.
+/// On Windows, `.cmd`/`.bat` scripts are launched via `cmd.exe /C` with `CREATE_NO_WINDOW`.
+fn build_exec_command(resolved: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        let is_batch = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            .unwrap_or(false);
+        if is_batch {
+            let mut cmd = silent_command("cmd.exe");
+            cmd.arg("/C").arg(resolved);
+            return cmd;
+        }
+    }
+    silent_command(&resolved.to_string_lossy())
+}
+
 fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
@@ -75,32 +212,26 @@ pub async fn scan_single_tool(worker: WorkerKind, configured_bin: &str) -> ToolS
         WorkerKind::Dsh => "DSH (DeepSeek Harness)".to_string(),
     };
     let bin = configured_bin.trim();
-    let resolved = if Path::new(bin).is_file() {
-        Some(PathBuf::from(bin))
-    } else {
-        which::which(bin).ok()
-    };
-
-    let Some(path) = resolved else {
+    let Some(path) = resolve_executable(bin) else {
         return ToolScanItem {
             worker,
             name,
-            bin_path: format!("未在 PATH 中找到 `{bin}`"),
+            bin_path: format!("未找到有效的 `{bin}` 可执行入口"),
             installed: false,
             logged_in: false,
             version: None,
             latency_ms: None,
-            hint: Some(format!("尚未检测到 {bin}，安装并加入 PATH 后点击重检")),
+            hint: Some(format!(
+                "未检测到可用的 {bin}（已自动忽略无效或损坏的 .exe 占位文件），请确认安装路径后点击重检"
+            )),
         };
     };
 
     let path_str = path.to_string_lossy().to_string();
     let started = Instant::now();
-    let version_out = tokio::time::timeout(
-        Duration::from_secs(4),
-        silent_command(&path_str).arg("--version").output(),
-    )
-    .await;
+    let mut cmd = build_exec_command(&path);
+    cmd.arg("--version");
+    let version_out = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await;
 
     let latency_ms = started.elapsed().as_millis() as u64;
     let version = match version_out {
@@ -231,20 +362,15 @@ pub async fn execute_worker_turn(
     working_dir: &str,
     timeout_secs: u64,
 ) -> Result<WorkerRunOutput, String> {
-    let resolved = if Path::new(bin_name).is_file() {
-        PathBuf::from(bin_name)
-    } else {
-        which::which(bin_name).map_err(|_| {
-            format!(
-                "未在本机找到 {} 可执行文件（`{}`），请先安装并在「设置 → 本机工具」中重检。",
-                worker.display_name(),
-                bin_name
-            )
-        })?
-    };
+    let resolved = resolve_executable(bin_name).ok_or_else(|| {
+        format!(
+            "未在本机找到可用的 {} 可执行文件（`{}`），请在「设置 → 本机工具」中配置正确路径或安装后重检。",
+            worker.display_name(),
+            bin_name
+        )
+    })?;
 
-    let bin_str = resolved.to_string_lossy().to_string();
-    let mut cmd = silent_command(&bin_str);
+    let mut cmd = build_exec_command(&resolved);
     if Path::new(working_dir).is_dir() {
         cmd.current_dir(working_dir);
     }
@@ -269,7 +395,13 @@ pub async fn execute_worker_turn(
 
     let output = tokio::time::timeout(dur, cmd.output())
         .await
-        .map_err(|_| format!("{} 执行超时（已超过 {} 秒），请检查任务是否卡住。", worker.display_name(), dur.as_secs()))?
+        .map_err(|_| {
+            format!(
+                "{} 执行超时（已超过 {} 秒），请检查任务是否卡住。",
+                worker.display_name(),
+                dur.as_secs()
+            )
+        })?
         .map_err(|e| format!("启动 {} 进程失败：{e}", worker.display_name()))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -277,7 +409,7 @@ pub async fn execute_worker_turn(
 
     let mut tail = Vec::new();
     let ts = chrono::Local::now().format("%H:%M:%S");
-    tail.push(format!("[{ts}] $ {bin_name} ({working_dir})"));
+    tail.push(format!("[{ts}] $ {} ({working_dir})", resolved.display()));
     for line in stdout.lines().chain(stderr.lines()).take(60) {
         tail.push(line.to_string());
     }
@@ -342,7 +474,7 @@ async fn collect_git_diff(working_dir: &str) -> (Option<String>, Option<String>)
 pub async fn run_approved_shell_command(command: &str, working_dir: &str) -> Result<String, String> {
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = silent_command("cmd");
+        let mut c = silent_command("cmd.exe");
         c.args(["/C", command]);
         c
     };

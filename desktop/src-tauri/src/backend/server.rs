@@ -199,10 +199,16 @@ async fn put_config(
         safety: payload.safety,
     };
 
+    let tools_changed = prev.tools.claude_bin != next_cfg.tools.claude_bin
+        || prev.tools.codex_bin != next_cfg.tools.codex_bin
+        || prev.tools.dsh_bin != next_cfg.tools.dsh_bin;
+
     match st.save_config_atomic(next_cfg.clone()).await {
         Ok(()) => {
-            let scans = scan_all_tools(&next_cfg).await;
-            *st.tool_scans.write().await = scans;
+            if tools_changed {
+                let scans = scan_all_tools(&next_cfg).await;
+                *st.tool_scans.write().await = scans;
+            }
             let health = st.build_health().await;
             let _ = st.events_tx.send(WsServerEvent::HealthUpdate { health });
             Json(json!({
