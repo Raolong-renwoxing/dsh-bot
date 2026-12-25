@@ -1,0 +1,24 @@
+# ChaoBot 主配置示例（基于精简版 ZeroClaw）
+# 复制到 %USERPROFILE%\.zeroclaw\config.toml（或通过 ZEROCLAW_CONFIG 指定路径）后填入你的密钥即可启动。
+
+default_provider = "openai-compatible"
+default_model = "deepseek-chat"
+# api_key = "sk-..."   # 也可通过环境变量 OPENAI_API_KEY / DEEPSEEK_API_KEY 注入
+
+[memory]
+backend = "sqlite"
+auto_save = true
+
+[autonomy]
+level = "supervised"
+# 默认允许常规读写与测试；高风险 git push / 删除 / 合并由 chaobot-supervisor 强制企微审批
+
+# 企业微信智能机器人长连接（无需公网 IP / 无需反向代理）
+[channels.wecom_ws.default]
+enabled = true
+bot_id = "替换为你的企微智能机器人 BotID"
+secret = "替换为你的企微智能机器人 Secret"
+# 仅允许你本人私聊控制（填写你的企业微信 UserID）
+allowed_users = ["替换为你的企微UserID"]
+allowed_groups = []
+stream_mode = "partial"

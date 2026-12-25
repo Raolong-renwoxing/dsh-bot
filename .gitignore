@@ -21,3 +21,8 @@ chat-bindings.json
 audit.jsonl
 config.json
 state.json
+
+# ChaoBot local supervisor state & isolated task worktrees
+.chaobot/
+.chaobot-worktrees/
+chaobot-supervisor.toml
