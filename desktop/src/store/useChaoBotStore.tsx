@@ -113,7 +113,7 @@ interface ChaoBotContextValue {
   ) => Promise<void>;
   controlTask: (
     taskId: string,
-    action: "pause" | "resume" | "cancel" | "retry" | "archive" | "unarchive" | "cleanup_worktree"
+    action: "pause" | "resume" | "cancel" | "retry" | "archive" | "unarchive" | "cleanup_worktree" | "acknowledge"
   ) => Promise<void>;
   toggleRoutine: (routineId: string, enabled: boolean) => void;
   runRoutineNow: (routineId: string) => Promise<void>;
@@ -397,7 +397,13 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (connectionMode !== "live") return;
     return apiClient.connectEvents((evt) => {
-      if (evt.type === "health_update") {
+      if (evt.type === "execution_snapshot") {
+        setTasks(evt.tasks);
+        setMessagesBySession(evt.messages);
+        setApprovals(evt.approvals);
+        setActivities(evt.activities);
+        setRoutines(evt.routines);
+      } else if (evt.type === "health_update") {
         setHealth({ ...evt.health, mode: "live" });
       } else if (evt.type === "dsh_bridge_update") {
         // 兼容 v0.2.2 回环服务推送的 snake_case 字段。
@@ -820,7 +826,20 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       if (!target || target.status !== "pending") return;
 
       if (connectionMode === "live") {
-        await apiClient.submitApproval(approvalId, decision, note);
+        try {
+          const result = await apiClient.submitApproval(approvalId, decision, note);
+          if (!result.ok || result.alreadyResolved) {
+            pushToast({ tone: "info", title: "审批未重复提交，请刷新核对原决定" });
+            return;
+          }
+        } catch (err) {
+          pushToast({
+            tone: "error",
+            title: "审批未确认，请核对状态",
+            description: err instanceof Error ? err.message : undefined,
+          });
+          return;
+        }
         pushToast({
           tone: decision === "approved" ? "success" : "info",
           title: decision === "approved" ? "已同意执行并记入本机审计日志" : "已拒绝拦截该高风险操作",
@@ -861,12 +880,15 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const controlTask = useCallback(
     async (
       taskId: string,
-      action: "pause" | "resume" | "cancel" | "retry" | "archive" | "unarchive" | "cleanup_worktree"
+      action: "pause" | "resume" | "cancel" | "retry" | "archive" | "unarchive" | "cleanup_worktree" | "acknowledge"
     ) => {
       if (connectionMode === "live") {
         try {
-          const updated = await apiClient.controlTask(taskId, action);
-          setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
+          const attempt = tasks.find((t) => t.id === taskId)?.attemptId;
+          const updated = await apiClient.controlTask(taskId, action, attempt);
+          setTasks((prev) => prev.map((t) =>
+            t.id === taskId && t.updatedAt <= updated.updatedAt ? updated : t
+          ));
           if (action === "archive" && activeSessionId === taskId) setActiveSessionId("chaobot");
           pushToast({ tone: "info", title: `已执行任务操作 (${taskId})` });
           return;
@@ -894,7 +916,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         })
       );
     },
-    [activeSessionId, connectionMode, pushToast]
+    [activeSessionId, connectionMode, pushToast, tasks]
   );
 
   const toggleRoutine = useCallback(

@@ -2,9 +2,8 @@ use crate::backend::dsh_bridge::{
     read_dsh_bridge_file_config, DshBridgeEvent, DshBridgeStatus, DshDesktopBridge,
 };
 use crate::backend::models::{
-    ActivityEvent, ApprovalRequest, BootstrapResponse, ChatMessage, HealthServiceItem,
-    HealthSnapshot, PersistedState, RoutineItem, StoredConfig, ToolScanItem, WorkerKind,
-    TaskStatus, WorkerTask, WsServerEvent,
+    ActivityEvent, BootstrapResponse, ChatMessage, HealthServiceItem, HealthSnapshot,
+    PersistedState, RoutineItem, StoredConfig, ToolScanItem, WorkerKind, WsServerEvent,
 };
 use crate::backend::tools::scan_dsh_desktop_tool;
 use chrono::Utc;
@@ -20,14 +19,16 @@ pub struct BackendState {
     pub data_dir: PathBuf,
     pub started_at: Instant,
     pub config: RwLock<StoredConfig>,
-    pub state: RwLock<PersistedState>,
+    pub state: Arc<RwLock<PersistedState>>,
     pub memory: SqliteMemory,
-    pub session_store: SessionStore,
+    pub(super) memory_durable: bool,
+    pub session_store: Arc<SessionStore>,
     pub tool_scans: RwLock<Vec<ToolScanItem>>,
     pub dsh_bridge: Arc<DshDesktopBridge>,
     pub model_latency_ms: RwLock<Option<u64>>,
     pub wecom_changed: tokio::sync::Notify,
-    persist_lock: tokio::sync::Mutex<()>,
+    // Also retained by any in-flight blocking commit, even if its caller disconnects.
+    writer: Result<Arc<std::fs::File>, String>,
     pub wecom_latency_ms: RwLock<Option<u64>>,
     pub events_tx: broadcast::Sender<WsServerEvent>,
 }
@@ -50,17 +51,36 @@ impl BackendState {
             }
         }
 
-        let mut persisted = load_json::<PersistedState>(&data_dir.join("state.json"))
-            .unwrap_or_else(|| default_initial_state(&cfg));
-        for task in &mut persisted.tasks {
-            if task.status == TaskStatus::WaitingInput {
-                task.status = TaskStatus::Failed;
-                task.last_output_preview = "连接已重启，请到 DSH 桌面端核对原问题与执行结果。".into();
-                task.error_message = Some(task.last_output_preview.clone());
+        let mut writer = std::fs::File::create(data_dir.join("state.lock"))
+            .and_then(|file| {
+                file.try_lock()?;
+                Ok(Arc::new(file))
+            })
+            .map_err(|e| format!("无法独占任务状态，请检查其他实例或目录权限：{e}"));
+        let path = data_dir.join("state.json");
+        let mut persisted = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_initial_state(&cfg),
+            result => result
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(std::io::Error::other))
+                .unwrap_or_else(|e| {
+                    writer = Err(format!("state.json 读取失败，已禁止写入及执行：{e}"));
+                    default_initial_state(&cfg)
+                }),
+        };
+        if writer.is_ok() && persisted.recover_interrupted() {
+            if let Err(e) = write_snapshot(&path, &persisted) {
+                writer = Err(format!("恢复状态写入失败，已暂停执行：{e}"));
             }
         }
+        if let Err(error) = &writer {
+            persisted
+                .daemon_logs
+                .push(format!("ERROR chaobot::state — {error}"));
+        }
 
-        let memory = SqliteMemory::open(&data_dir.join("memory").join("brain.db"))
+        let memory = SqliteMemory::open(&data_dir.join("memory").join("brain.db"));
+        let memory_durable = memory.is_ok();
+        let memory = memory
             .or_else(|_| SqliteMemory::open_in_memory())
             .expect("open trimmed zeroclaw SqliteMemory");
         let session_store = SessionStore::open(&data_dir.join("sessions.db"))
@@ -68,22 +88,13 @@ impl BackendState {
             .expect("open trimmed zeroclaw SessionStore");
 
         // Idempotently backfill persisted chat messages into the ZeroClaw SQLite FTS5 session store.
-        for (sid, msgs) in &persisted.messages {
-            for m in msgs {
-                if m.role == "user" || m.role == "assistant" {
-                    let clean = if m.role == "assistant" {
-                        zeroclaw_api::strip_think_tags(&m.content)
-                    } else {
-                        m.content.clone()
-                    };
-                    let _ = session_store.append(
-                        &m.id,
-                        sid,
-                        &m.role,
-                        &clean,
-                        m.source.as_deref(),
-                        &m.created_at,
-                    );
+        if writer.is_ok() {
+            for m in persisted.messages.values().flatten() {
+                if let Err(e) = index_message(&session_store, m) {
+                    persisted
+                        .daemon_logs
+                        .push(format!("WARN chaobot::session — {e}"));
+                    break;
                 }
             }
         }
@@ -96,14 +107,15 @@ impl BackendState {
             data_dir,
             started_at: Instant::now(),
             config: RwLock::new(cfg),
-            state: RwLock::new(persisted),
+            state: Arc::new(RwLock::new(persisted)),
             memory,
-            session_store,
+            memory_durable,
+            session_store: Arc::new(session_store),
             tool_scans: RwLock::new(scans),
             dsh_bridge,
             model_latency_ms: RwLock::new(None),
             wecom_changed: Default::default(),
-            persist_lock: Default::default(),
+            writer,
             wecom_latency_ms: RwLock::new(None),
             events_tx,
         });
@@ -122,7 +134,9 @@ impl BackendState {
                         client_id,
                         host_home,
                     }) => {
-                        let Some(watcher) = weak_app.upgrade() else { break };
+                        let Some(watcher) = weak_app.upgrade() else {
+                            break;
+                        };
                         watcher
                             .push_log(format!(
                                 "INFO chaobot::dsh_bridge — DSH 桌面端桥接插件已连入 (client={client_id}, home={host_home})"
@@ -131,7 +145,9 @@ impl BackendState {
                         watcher.refresh_dsh_status_and_broadcast().await;
                     }
                     Ok(DshBridgeEvent::Disconnected { reason }) => {
-                        let Some(watcher) = weak_app.upgrade() else { break };
+                        let Some(watcher) = weak_app.upgrade() else {
+                            break;
+                        };
                         watcher
                             .push_log(format!(
                                 "WARN chaobot::dsh_bridge — DSH 桌面端桥接断开：{reason}"
@@ -140,7 +156,9 @@ impl BackendState {
                         watcher.refresh_dsh_status_and_broadcast().await;
                     }
                     Ok(DshBridgeEvent::WorkspacesChanged) => {
-                        let Some(watcher) = weak_app.upgrade() else { break };
+                        let Some(watcher) = weak_app.upgrade() else {
+                            break;
+                        };
                         watcher.refresh_dsh_status_and_broadcast().await;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -150,6 +168,13 @@ impl BackendState {
             }
         });
 
+        if app.writer.is_ok() {
+            for task in &app.state.read().await.tasks {
+                if task.can_reconcile() && task.reconciling() {
+                    super::dsh_receipts::watch(&app, task);
+                }
+            }
+        }
         app
     }
 
@@ -196,8 +221,8 @@ impl BackendState {
             let _ = tokio::fs::copy(&cfg_path, &backup_path).await;
         }
 
-        let serialized = serde_json::to_string_pretty(&next)
-            .map_err(|e| format!("序列化配置失败：{e}"))?;
+        let serialized =
+            serde_json::to_string_pretty(&next).map_err(|e| format!("序列化配置失败：{e}"))?;
         tokio::fs::write(&tmp_path, &serialized)
             .await
             .map_err(|e| format!("写入临时配置失败：{e}"))?;
@@ -222,15 +247,46 @@ impl BackendState {
         Ok(())
     }
 
-    pub async fn persist_state(&self) {
-        let _guard = self.persist_lock.lock().await;
-        let snapshot = self.state.read().await.clone();
-        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
-            let tmp = self.data_dir.join("state.tmp.json");
-            if tokio::fs::write(&tmp, json).await.is_ok() {
-                let _ = tokio::fs::rename(&tmp, self.state_path()).await;
+    /// Validate against the latest state, then publish one durable snapshot. A disconnected
+    /// HTTP client cannot drop the lock between the rename and the in-memory swap.
+    pub(super) async fn commit<T>(
+        &self,
+        edit: impl FnOnce(&mut PersistedState, &mut Vec<WsServerEvent>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let writer = self.writer.clone()?;
+        let mut guard = self.state.clone().write_owned().await;
+        let mut next = guard.clone();
+        let mut events = Vec::new();
+        let result = edit(&mut next, &mut events)?;
+        let path = self.state_path();
+        let index = self.session_store.clone();
+        let tx = self.events_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _writer = writer;
+            if let Err(e) = write_snapshot(&path, &next) {
+                let error = format!("任务状态未保存，请核对执行结果：{e}");
+                guard
+                    .daemon_logs
+                    .push(format!("ERROR chaobot::state — {error}"));
+                return Err(error);
             }
-        }
+            *guard = next;
+            for event in events {
+                if let WsServerEvent::MessageAdded { message } = &event {
+                    // state.json is authoritative. Startup backfills this derived index by id.
+                    if let Err(e) = index_message(&index, message) {
+                        guard
+                            .daemon_logs
+                            .push(format!("WARN chaobot::session — {e}"));
+                    }
+                }
+                let _ = tx.send(event);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("状态写入中断：{e}"))??;
+        Ok(result)
     }
 
     pub async fn push_log(&self, line: impl Into<String>) {
@@ -245,74 +301,18 @@ impl BackendState {
     }
 
     pub async fn append_message(&self, msg: ChatMessage) {
-        if msg.role == "user" || msg.role == "assistant" {
-            let clean = if msg.role == "assistant" {
-                zeroclaw_api::strip_think_tags(&msg.content)
-            } else {
-                msg.content.clone()
-            };
-            let _ = self.session_store.append(
-                &msg.id,
-                &msg.session_id,
-                &msg.role,
-                &clean,
-                msg.source.as_deref(),
-                &msg.created_at,
-            );
+        if let Err(err) = self.save_message(msg).await {
+            self.push_log(format!("ERROR chaobot::message — {err}"))
+                .await;
         }
-        {
-            let mut st = self.state.write().await;
-            st.messages
-                .entry(msg.session_id.clone())
-                .or_default()
-                .push(msg.clone());
-        }
-        self.persist_state().await;
-        let _ = self.events_tx.send(WsServerEvent::MessageAdded { message: msg });
     }
 
-    pub async fn update_dsh_progress(&self, task_id: &str, session: &str, status: TaskStatus) {
-        let task = {
-            let mut state = self.state.write().await;
-            let Some(task) = state.tasks.iter_mut().find(|t| t.id == task_id) else { return };
-            if !matches!(task.status, TaskStatus::Running | TaskStatus::WaitingApproval | TaskStatus::WaitingInput) {
-                return;
-            }
-            task.native_session_id = Some(session.to_owned());
-            task.status = status;
-            task.last_output_preview = match status {
-                TaskStatus::WaitingApproval => "请在 DSH 桌面端处理审批",
-                TaskStatus::WaitingInput => "等待回答，可在 DSH 桌面端查看问题",
-                _ => "DSH 执行中",
-            }.into();
-            task.updated_at = Utc::now().to_rfc3339();
-            task.clone()
-        };
-        self.persist_state().await;
-        let _ = self.events_tx.send(WsServerEvent::TaskUpdated { task });
-    }
-
-    pub async fn upsert_task(&self, task: WorkerTask) {
-        {
-            let mut st = self.state.write().await;
-            if let Some(slot) = st.tasks.iter_mut().find(|t| t.id == task.id) {
-                *slot = task.clone();
-            } else {
-                st.tasks.insert(0, task.clone());
-            }
-        }
-        self.persist_state().await;
-        let _ = self.events_tx.send(WsServerEvent::TaskUpdated { task });
-    }
-
-    pub async fn add_activity(&self, act: ActivityEvent) {
-        {
-            let mut st = self.state.write().await;
-            st.activities.insert(0, act.clone());
-            st.activities.truncate(80);
-        }
-        self.persist_state().await;
-        let _ = self.events_tx.send(WsServerEvent::ActivityAdded { activity: act });
+    pub(super) async fn save_message(&self, msg: ChatMessage) -> Result<(), String> {
+        self.commit(|state, events| {
+            state.record_message(msg, events);
+            Ok(())
+        })
+        .await
     }
 
     pub async fn build_health(&self) -> HealthSnapshot {
@@ -325,9 +325,19 @@ impl BackendState {
             HealthServiceItem {
                 id: "daemon".into(),
                 label: "ChaoBot 本机后端".into(),
-                state: "online".into(),
+                state: if self.writer.is_ok() {
+                    "online"
+                } else {
+                    "warning"
+                }
+                .into(),
                 latency_ms: Some(1),
-                detail: "127.0.0.1:8787 回环服务运行中".into(),
+                detail: self
+                    .writer
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or_else(|| "127.0.0.1:8787 回环服务运行中".into()),
                 fix_tab: None,
             },
             HealthServiceItem {
@@ -404,7 +414,11 @@ impl BackendState {
             config,
             tool_scans,
             dsh_bridge,
-            tasks: st.tasks.into_iter().filter(|task| task.worker == WorkerKind::Dsh).collect(),
+            tasks: st
+                .tasks
+                .into_iter()
+                .filter(|task| task.worker == WorkerKind::Dsh)
+                .collect(),
             messages: st.messages,
             approvals: st.approvals,
             routines: st.routines,
@@ -412,17 +426,32 @@ impl BackendState {
             daemon_logs: st.daemon_logs,
         }
     }
+}
 
-    pub async fn insert_approval(&self, apr: ApprovalRequest) {
-        {
-            let mut st = self.state.write().await;
-            st.approvals.insert(apr.id.clone(), apr.clone());
-        }
-        self.persist_state().await;
-        let _ = self
-            .events_tx
-            .send(WsServerEvent::ApprovalRequested { approval: apr });
-    }
+fn index_message(store: &SessionStore, m: &ChatMessage) -> Result<(), String> {
+    let content = match m.role.as_str() {
+        "user" => m.content.clone(),
+        "assistant" => zeroclaw_api::strip_think_tags(&m.content),
+        _ => return Ok(()),
+    };
+    store
+        .append(
+            &m.id,
+            &m.session_id,
+            &m.role,
+            &content,
+            m.source.as_deref(),
+            &m.created_at,
+        )
+        .map_err(|e| format!("消息 {} 未写入会话索引：{e}", m.id))
+}
+
+fn write_snapshot(path: &std::path::Path, state: &PersistedState) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp.json");
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    serde_json::to_writer(&mut file, state)?;
+    file.into_inner()?.sync_all()?;
+    std::fs::rename(tmp, path)
 }
 
 pub(super) fn resolve_data_dir() -> PathBuf {
@@ -448,8 +477,8 @@ fn default_initial_state(cfg: &StoredConfig) -> PersistedState {
         RoutineItem {
             id: "rt-repo-health".into(),
             name: "晨间仓库健康巡检".into(),
-            description: "通过 DSH 桌面端检查默认工作区 git 状态、未提交变更与分支整洁度并汇报摘要。"
-                .into(),
+            description:
+                "通过 DSH 桌面端检查默认工作区 git 状态、未提交变更与分支整洁度并汇报摘要。".into(),
             cron: "0 9 * * 1-5".into(),
             cron_label: "工作日 09:00".into(),
             worker: WorkerKind::Dsh,
@@ -464,8 +493,8 @@ fn default_initial_state(cfg: &StoredConfig) -> PersistedState {
         RoutineItem {
             id: "rt-dsh-session-audit".into(),
             name: "工作区日志与会话状态巡检".into(),
-            description: "汇总 DSH 桌面端近期工作区异常日志与未完成改动，清理前自动发起高风险审批。"
-                .into(),
+            description:
+                "汇总 DSH 桌面端近期工作区异常日志与未完成改动，清理前自动发起高风险审批。".into(),
             cron: "30 18 * * 5".into(),
             cron_label: "每周五 18:30".into(),
             worker: WorkerKind::Dsh,
@@ -483,14 +512,15 @@ fn default_initial_state(cfg: &StoredConfig) -> PersistedState {
         id: "act-boot".into(),
         kind: "wecom".into(),
         title: "ChaoBot 本机后端已就绪".into(),
-        detail: "127.0.0.1:8787 回环服务与 DSH 桌面端桥接通道已启动，完成配置即可开始协作。"
-            .into(),
+        detail: "127.0.0.1:8787 回环服务与 DSH 桌面端桥接通道已启动，完成配置即可开始协作。".into(),
         session_id: Some("chaobot".into()),
         worker: None,
         timestamp: now,
     }];
 
     PersistedState {
+        active_turns: HashMap::new(),
+        wecom_receipts: Default::default(),
         task_counter: 101,
         tasks: Vec::new(),
         messages: HashMap::new(),

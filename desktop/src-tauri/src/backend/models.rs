@@ -35,6 +35,15 @@ impl WorkerKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ApprovalExecution {
+    Running,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Queued,
     Running,
@@ -328,6 +337,8 @@ pub struct ExecutionStep {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ApprovalExecution>,
     pub id: String,
     pub task_id: String,
     pub worker: WorkerKind,
@@ -373,7 +384,39 @@ pub struct ChatMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DshReceipt {
+    pub request_id: String,
+    pub session_id: String,
+    pub host_home: String,
+    pub submitted_at_ms: i64,
+    // Never restore a live connection capability in a new process.
+    #[serde(skip)]
+    pub bridge_generation: Option<u64>,
+    pub accepted: bool,
+    pub reconciling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<DshProof>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DshProof {
+    pub request_seq: u64,
+    pub first_turn: u64,
+    pub final_turn: u64,
+    pub end_seq: u64,
+    pub tool_results: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkerTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_receipt: Option<DshReceipt>,
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub needs_review: bool,
     pub id: String,
     pub title: String,
     pub worker: WorkerKind,
@@ -433,6 +476,11 @@ pub struct ActivityEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
+    /// Only active tool loops. Finished traces move to the corresponding assistant message.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub active_turns: HashMap<String, Vec<ExecutionStep>>,
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub wecom_receipts: std::collections::VecDeque<(String, String)>,
     pub task_counter: u64,
     pub tasks: Vec<WorkerTask>,
     pub messages: HashMap<String, Vec<ChatMessage>>,

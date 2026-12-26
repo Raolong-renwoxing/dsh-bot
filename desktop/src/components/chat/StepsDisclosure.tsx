@@ -1,4 +1,4 @@
-import { CheckCircle2, ChevronDown, Loader2, Wrench } from "lucide-react";
+import { CircleAlert, CheckCircle2, ChevronDown, Loader2, Wrench } from "lucide-react";
 import type { ExecutionStep } from "@/types/chaobot";
 
 interface StepsDisclosureProps {
@@ -45,6 +45,8 @@ export function StepsDisclosure({ steps }: StepsDisclosureProps) {
               <div className="flex min-w-0 flex-1 items-start gap-2">
                 {step.status === "running" ? (
                   <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--emerald)]" />
+                ) : step.status !== "done" ? (
+                  <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--amber)]" />
                 ) : (
                   <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--emerald)]/80" />
                 )}

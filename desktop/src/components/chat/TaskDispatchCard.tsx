@@ -24,7 +24,11 @@ export function TaskDispatchCard({
   onDrillIn,
 }: TaskDispatchCardProps) {
   const workerMeta = getWorkerMeta(task.worker);
-  const statusMeta = TASK_STATUS_META[task.status];
+  const statusMeta = task.needsReview
+    ? { label: "待核对", tone: "amber" }
+    : task.status === "running" && task.dshReceipt?.reconciling
+      ? { label: "自动核对中", tone: "accent" }
+      : TASK_STATUS_META[task.status];
 
   const subtitle =
     task.status === "waiting_approval"
@@ -32,7 +36,9 @@ export function TaskDispatchCard({
         ? "需要在 ChaoBot 确认本地审批卡片"
         : "请在 DSH 桌面端处理审批（企微不会放行）"
       : task.status === "waiting_input"
-        ? "等待回答：可在企微原聊天或 DSH 桌面端直接回复"
+        ? task.dshReceipt?.reconciling
+          ? "原连接已结束，请在 DSH 桌面端回答"
+          : "等待回答：可在企微原聊天或 DSH 桌面端直接回复"
         : task.lastOutputPreview || task.diffSummary || task.workingDir;
 
   return (
@@ -90,7 +96,7 @@ export function TaskDispatchCard({
             statusMeta.tone === "muted" && "bg-[var(--surface-high)] text-[var(--on-surface-variant)]"
           )}
         >
-          <StatusDot variant={dotForStatus(task.status)} />
+          <StatusDot variant={task.needsReview ? "warning" : dotForStatus(task.status)} />
           {statusMeta.label}
         </span>
         <ChevronRight className="h-4 w-4 text-[var(--on-surface-muted)] transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--on-surface)]" />

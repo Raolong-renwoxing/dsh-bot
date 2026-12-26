@@ -227,11 +227,12 @@ export class ZeroClawApiClient {
 
   async controlTask(
     taskId: string,
-    action: "pause" | "resume" | "cancel" | "retry" | "archive" | "unarchive" | "cleanup_worktree"
+    action: "pause" | "resume" | "cancel" | "retry" | "archive" | "unarchive" | "cleanup_worktree" | "acknowledge",
+    attemptId?: string
   ): Promise<WorkerTask> {
     return this.request(`/api/tasks/${encodeURIComponent(taskId)}/control`, {
       method: "POST",
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, attemptId }),
     });
   }
 
@@ -239,7 +240,7 @@ export class ZeroClawApiClient {
     approvalId: string,
     decision: "approved" | "rejected",
     note?: string
-  ): Promise<{ ok: boolean }> {
+  ): Promise<{ ok: boolean; alreadyResolved?: boolean }> {
     return this.request(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
       method: "POST",
       body: JSON.stringify({ decision, note }),

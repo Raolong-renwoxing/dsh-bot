@@ -174,7 +174,8 @@ impl SessionStore {
              ON CONFLICT(session_id) DO UPDATE SET
                 summary = excluded.summary,
                 compacted_up_to_seq = excluded.compacted_up_to_seq,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             WHERE excluded.compacted_up_to_seq > session_summaries.compacted_up_to_seq",
             params![session_id, summary, compacted_up_to_seq, now],
         )?;
         Ok(())
@@ -453,6 +454,17 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use zeroclaw_api::ChatResponse;
+
+    #[test]
+    fn late_compaction_cannot_overwrite_a_newer_summary() {
+        let store = SessionStore::open_in_memory().unwrap();
+        store.save_summary("main", "new", 14).unwrap();
+        store.save_summary("main", "stale", 9).unwrap();
+        store.save_summary("main", "duplicate", 14).unwrap();
+        let current = store.load_summary("main").unwrap().unwrap();
+        assert_eq!(current.summary, "new");
+        assert_eq!(current.compacted_up_to_seq, 14);
+    }
 
     struct MockSummarizer;
     #[async_trait]

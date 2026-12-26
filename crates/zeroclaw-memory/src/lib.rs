@@ -249,13 +249,14 @@ impl Memory for SqliteMemory {
         let now = Utc::now().to_rfc3339();
         let id = format!("mem-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let conn = self.conn.lock();
-        conn.execute(
+        let stored_id: String = conn.query_row(
             "INSERT INTO memories (id, key, content, category, session_id, content_hash, embedding, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(content_hash) DO UPDATE SET
                 updated_at = excluded.updated_at,
                 category = excluded.category,
-                embedding = COALESCE(excluded.embedding, memories.embedding)",
+                embedding = COALESCE(excluded.embedding, memories.embedding)
+             RETURNING id",
             params![
                 id,
                 clean_key,
@@ -267,8 +268,9 @@ impl Memory for SqliteMemory {
                 now,
                 now,
             ],
+            |row| row.get(0),
         )?;
-        Ok(id)
+        Ok(stored_id)
     }
 
     async fn recall(
@@ -451,7 +453,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zc-mem-{}", Uuid::new_v4()));
         let mem = SqliteMemory::open(&dir.join("brain.db")).unwrap();
 
-        mem.store(
+        let first_id = mem.store(
             "workspace_pref",
             "默认首选工作目录是 E:\\wangzi，绝不要把 sk-secret1234567890abcd 写入日志",
             MemoryCategory::Core,
@@ -460,7 +462,7 @@ mod tests {
         .await
         .unwrap();
         // Duplicate store should not increase total count.
-        mem.store(
+        let repeated_id = mem.store(
             "workspace_pref",
             "默认首选工作目录是 E:\\wangzi，绝不要把 sk-secret1234567890abcd 写入日志",
             MemoryCategory::Core,
@@ -469,9 +471,11 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(first_id, repeated_id);
         assert_eq!(mem.stats().await.unwrap().total_entries, 1);
         let hits = mem.recall("wangzi", 5, None).await.unwrap();
         assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, repeated_id);
         assert!(hits[0].content.contains("E:\\wangzi"));
         assert!(!hits[0].content.contains("sk-secret1234567890abcd"));
         assert!(hits[0].content.contains("[REDACTED]"));

@@ -159,12 +159,17 @@ pub async fn collect_git_diff(working_dir: &str) -> (Option<String>, Option<Stri
     (summary, patch)
 }
 
-/// Execute an explicitly user-approved high-risk shell command in `working_dir`.
-pub async fn run_approved_shell_command(command: &str, working_dir: &str) -> Result<String, String> {
+pub enum CommandError {
+    Failed(String),
+    Unknown(String),
+}
+
+/// Execute only in the directory shown on the approved card.
+pub async fn run_approved_shell_command(command: &str, working_dir: &str) -> Result<String, CommandError> {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = silent_command("cmd.exe");
-        c.args(["/C", command]);
+        c.args(["/D", "/C", command]);
         c
     };
     #[cfg(not(windows))]
@@ -174,14 +179,16 @@ pub async fn run_approved_shell_command(command: &str, working_dir: &str) -> Res
         c
     };
 
-    if Path::new(working_dir).is_dir() {
-        cmd.current_dir(working_dir);
+    // Never silently execute in the process directory when the approved path disappeared.
+    if !Path::new(working_dir).is_absolute() || !Path::new(working_dir).is_dir() {
+        return Err(CommandError::Failed("审批目录无效，未执行命令。".into()));
     }
+    cmd.current_dir(working_dir).kill_on_drop(true);
 
     let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
-        .map_err(|_| "高风险命令执行超时（120秒）".to_string())?
-        .map_err(|e| format!("无法执行命令：{e}"))?;
+        .map_err(|_| CommandError::Unknown("命令超时，子进程或外部变更可能仍存在。".into()))?
+        .map_err(|e| CommandError::Unknown(format!("无法确认命令结果：{e}")))?;
 
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -195,10 +202,10 @@ pub async fn run_approved_shell_command(command: &str, working_dir: &str) -> Res
         };
         Ok(combined)
     } else {
-        Err(format!(
+        Err(CommandError::Failed(format!(
             "命令执行失败（退出码 {:?}）：{}",
             out.status.code(),
             if stderr.is_empty() { stdout } else { stderr }
-        ))
+        )))
     }
 }

@@ -2,8 +2,8 @@
 //! (`zeroclaw-providers`, `zeroclaw-memory`, `zeroclaw-session`, `zeroclaw-api`)
 //! with full native tool calling for DSH control, WeCom file delivery, long-term memory, and session search.
 
-use crate::backend::models::{ChatMessage, ConnectivityTestResult, StoredConfig};
-use crate::backend::server::{execute_supervisor_tool, ToolExecOutcome};
+use crate::backend::models::{ChatMessage, ConnectivityTestResult, ExecutionStep, StoredConfig};
+use crate::backend::server::execute_supervisor_tool;
 use crate::backend::state::BackendState;
 use serde_json::json;
 use std::path::PathBuf;
@@ -35,6 +35,7 @@ const SUPERVISOR_SYSTEM_PROMPT: &str = r#"你是 ChaoBot，运行在用户本机
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmReply {
     pub content: String,
+    pub intercepted: bool,
     pub thinking: Option<String>,
     pub dispatched_task_id: Option<String>,
     pub outbound_files: Vec<PathBuf>,
@@ -229,9 +230,12 @@ pub async fn chat_with_supervisor(
         String::new()
     };
 
-    let mut sys_prompt = format!("{SUPERVISOR_SYSTEM_PROMPT}\n\n当前本机实时状态：\n{live_context}");
+    let mut sys_prompt =
+        format!("{SUPERVISOR_SYSTEM_PROMPT}\n\n当前本机实时状态：\n{live_context}");
     if !memory_block.is_empty() {
-        sys_prompt.push_str(&format!("\n\n相关长期记忆（ZeroClaw SqliteMemory）：\n{memory_block}"));
+        sys_prompt.push_str(&format!(
+            "\n\n相关长期记忆（ZeroClaw SqliteMemory）：\n{memory_block}"
+        ));
     }
 
     let mut messages = vec![CoreMessage::system(sys_prompt)];
@@ -261,10 +265,18 @@ pub async fn chat_with_supervisor(
     let mut dispatched_task_id: Option<String> = None;
     let mut outbound_files: Vec<PathBuf> = Vec::new();
 
-    for _step in 0..5 {
+    // A model retry can assign a fresh call id to the same mutation. Compare parsed
+    // arguments within this user turn, but never deduplicate across explicit new turns.
+    let mut mutations = Vec::<zeroclaw_api::ToolCall>::new();
+    let mut steps = Vec::<ExecutionStep>::new();
+    let mut intercepted = false;
+    let mut fallback =
+        "已达到本轮工具调用上限，尚未确认任务完成。请核对执行步骤后继续。".to_owned();
+
+    'rounds: for _step in 0..5 {
         let mut req = ChatRequest::new(messages.clone());
         req.tools = tools.clone();
-        let resp = provider.chat(&req).await.map_err(|e| {
+        let response = provider.chat(&req).await.map_err(|e| {
             let msg = e.to_string();
             if msg.contains("状态码 401") || msg.contains("状态码 403") {
                 "大模型鉴权失败或配额不足，请打开设置检查 API Key。".to_string()
@@ -273,7 +285,15 @@ pub async fn chat_with_supervisor(
                     .trim_start_matches("fatal: ")
                     .to_string()
             }
-        })?;
+        });
+        let resp = match response {
+            Ok(resp) => resp,
+            Err(err) if steps.is_empty() => return Err(err),
+            Err(_) => {
+                fallback = "模型连接中断，已停止本轮。请核对执行步骤后继续。".into();
+                break;
+            }
+        };
         if let Some(th) = resp.thinking {
             if !th.trim().is_empty() {
                 thinking_parts.push(th);
@@ -288,6 +308,7 @@ pub async fn chat_with_supervisor(
             let thinking = (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n\n"));
             return Ok(LlmReply {
                 content,
+                intercepted,
                 thinking,
                 dispatched_task_id,
                 outbound_files,
@@ -299,24 +320,79 @@ pub async fn chat_with_supervisor(
             resp.tool_calls.clone(),
         ));
         let (st, source) = tool_ctx.unwrap();
+        let turn_id = current_user_msg_id.ok_or("缺少主控消息 ID，未执行工具。")?;
         for tc in &resp.tool_calls {
-            let ToolExecOutcome {
-                text,
-                dispatched_task_id: tid,
-                outbound_file,
-            } = execute_supervisor_tool(st, source, &tc.name, &tc.arguments).await;
-            if let Some(id) = tid {
+            let mutation = matches!(
+                tc.name.as_str(),
+                "dsh_dispatch_or_resume"
+                    | "dsh_configure_session"
+                    | "memory_store"
+                    | "wecom_send_file"
+            );
+            if mutation
+                && mutations.iter().any(|prior| {
+                    (!tc.id.is_empty() && prior.id == tc.id)
+                        || (prior.name == tc.name && prior.arguments == tc.arguments)
+                })
+            {
+                fallback = format!("检测到重复的 {} 调用，已停止本轮并保留已有结果。", tc.name);
+                break 'rounds;
+            }
+            if mutation {
+                mutations.push(tc.clone());
+            }
+            let mut step = ExecutionStep {
+                id: format!("{turn_id}-{}", steps.len() + 1),
+                tool: tc.name.clone(),
+                summary: "等待工具返回".into(),
+                status: "running".into(),
+                duration_ms: 0,
+                output: None,
+            };
+            st.commit(|state, _| {
+                state
+                    .active_turns
+                    .entry(turn_id.into())
+                    .or_default()
+                    .push(step.clone());
+                Ok(())
+            })
+            .await?;
+
+            let started = std::time::Instant::now();
+            let result = execute_supervisor_tool(st, source, &tc.name, &tc.arguments).await;
+            step.summary = result.summary;
+            step.status = result.status.into();
+            step.duration_ms = started.elapsed().as_millis() as u64;
+            steps.push(step);
+            // Do not put raw tool arguments, transcripts or model reasoning in the journal.
+            st.commit(|state, _| {
+                state.active_turns.insert(turn_id.into(), steps.clone());
+                Ok(())
+            })
+            .await?;
+            if let Some(id) = result.dispatched_task_id {
                 dispatched_task_id = Some(id);
             }
-            if let Some(path) = outbound_file {
+            if let Some(path) = result.outbound_file {
                 outbound_files.push(path);
             }
-            messages.push(CoreMessage::tool_result(tc.id.clone(), text));
+            if result.intercepted {
+                intercepted = true;
+                fallback = format!("{} 本轮后续工具已停止。", result.text);
+                break 'rounds;
+            }
+            if mutation && result.status == "error" {
+                fallback = format!("{} 后续工具已停止，请核对后再继续。", result.text);
+                break 'rounds;
+            }
+            messages.push(CoreMessage::tool_result(tc.id.clone(), result.text));
         }
     }
 
     Ok(LlmReply {
-        content: "已执行完毕。".into(),
+        content: format!("{fallback}\n\n{}", super::execution::step_summary(&steps)),
+        intercepted,
         thinking: (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n\n")),
         dispatched_task_id,
         outbound_files,

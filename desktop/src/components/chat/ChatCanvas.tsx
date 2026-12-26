@@ -296,10 +296,11 @@ export function ChatCanvas() {
     return <ChatSkeleton />;
   }
 
+  const localCommand = activeTask?.attemptId?.startsWith("apr-");
   const canRetryTask =
-    activeTask && (activeTask.status === "failed" || activeTask.status === "cancelled");
+    activeTask && !localCommand && !activeTask.needsReview && (activeTask.status === "failed" || activeTask.status === "cancelled");
   const canCancelTask =
-    activeTask &&
+    activeTask && !localCommand && !activeTaskPendingApproval &&
     (activeTask.status === "running" ||
       activeTask.status === "queued" ||
       activeTask.status === "waiting_input" ||
@@ -307,6 +308,13 @@ export function ChatCanvas() {
   const isWaitingDshApproval =
     activeTask?.status === "waiting_approval" && !activeTaskPendingApproval;
   const isWaitingInput = activeTask?.status === "waiting_input";
+  const trackingDsh = canCancelTask && activeTask?.dshReceipt?.reconciling;
+  const proof = activeTask?.dshReceipt?.proof;
+  const taskLabel = activeTask?.needsReview
+    ? "待核对"
+    : trackingDsh && activeTask?.status === "running"
+      ? "自动核对中"
+      : activeTask && TASK_STATUS_META[activeTask.status].label;
   const nonDefaultDshPermission =
     activeDshSession?.permissionPreset &&
     !["auto", "default", ""].includes(activeDshSession.permissionPreset.toLowerCase())
@@ -361,7 +369,7 @@ export function ChatCanvas() {
                             "bg-[var(--surface-high)] text-[var(--on-surface-variant)]"
                         )}
                       >
-                        {TASK_STATUS_META[activeTask.status].label}
+                        {taskLabel}
                       </span>
                     )}
                     {nonDefaultDshPermission && (
@@ -412,7 +420,7 @@ export function ChatCanvas() {
                   </div>
 
                   <div className="flex items-center gap-1">
-                    {activeTask.status === "paused" && (
+                    {activeTask.status === "paused" && !localCommand && (
                       <button
                         type="button"
                         title="按上次提示词重新执行此任务"
@@ -434,7 +442,7 @@ export function ChatCanvas() {
 
                     {canCancelTask && (
                       <IconActionButton
-                        title="取消任务"
+                        title={trackingDsh ? "停止本机核对，远端任务可能继续执行" : "取消任务"}
                         onClick={() => void controlTask(activeTask.id, "cancel")}
                         icon={<XCircle className="h-3.5 w-3.5 text-[var(--coral)]" />}
                       />
@@ -561,7 +569,7 @@ export function ChatCanvas() {
                       "bg-[var(--surface-high)] text-[var(--on-surface-variant)]"
                   )}
                 >
-                  {TASK_STATUS_META[activeTask.status].label}
+                  {taskLabel}
                 </span>
               </div>
 
@@ -736,6 +744,36 @@ export function ChatCanvas() {
             </div>
           ) : (
             <div className="flex flex-col gap-5 sm:gap-6">
+              {activeTask && trackingDsh && activeTask.status === "running" && (
+                <div role="status" className="rounded-[var(--r-card)] bg-[var(--surface-dim)] p-3 text-[length:var(--fs-sm)]">
+                  {activeTask.lastOutputPreview}
+                  <p className="mt-1 text-[length:var(--fs-xs)] text-[var(--on-surface-muted)]">
+                    自动核对期间不会重发指令。停止核对只会停止本机跟踪。
+                  </p>
+                </div>
+              )}
+              {proof && (
+                <p className="text-[length:var(--fs-xs)] text-[var(--on-surface-muted)]">
+                  DSH 已核对第 {proof.firstTurn === proof.finalTurn ? proof.firstTurn : `${proof.firstTurn}–${proof.finalTurn}`} 轮
+                  {" · "}工具回执 {proof.toolResults} 条 · 日志序号 {proof.requestSeq}–{proof.endSeq}
+                </p>
+              )}
+              {activeTask?.needsReview && (
+                <div role="status" className="approval-card-surface rounded-[var(--r-approval)] p-4 text-[length:var(--fs-sm)]">
+                  <strong className="text-[var(--amber)]">执行结果待核对</strong>
+                  <p className="my-2 break-all">
+                    请先核对原会话 {activeTask.nativeSessionId} 和工作区 {activeTask.workingDir} 的实际变更。
+                    确认后可手动指定后续步骤，不会自动重试。
+                  </p>
+                  <button
+                    type="button"
+                    className="rounded-[var(--r-sm)] border border-[var(--amber-border)] px-3 py-1 text-[var(--amber)]"
+                    onClick={() => void controlTask(activeTask.id, "acknowledge")}
+                  >
+                    已核对，解除暂停
+                  </button>
+                </div>
+              )}
               {activeTask && isWaitingDshApproval && (
                 <div
                   id="dsh-approval-banner"
@@ -783,7 +821,9 @@ export function ChatCanvas() {
                     </button>
                   </div>
                   <p className="mt-1.5 text-[length:var(--fs-sm)] text-[var(--on-surface)]/85">
-                    普通问题可在企微原聊天或 DSH 桌面端回答，回答后原任务将继续执行。
+                    {trackingDsh
+                      ? "原连接已结束，请在 DSH 桌面端回答。ChaoBot 将继续核对原任务。"
+                      : "普通问题可在企微原聊天或 DSH 桌面端回答，回答后原任务将继续执行。"}
                   </p>
                 </div>
               )}

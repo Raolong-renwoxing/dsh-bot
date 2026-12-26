@@ -209,7 +209,13 @@ struct RemoteHostInfo {
     home: String,
 }
 
+pub(super) struct Connection {
+    pub id: u64,
+    pub home: String,
+}
+
 struct BridgeSession {
+    ready: Arc<AtomicBool>,
     id: u64,
     client_id: Arc<RwLock<String>>,
     host_home: Arc<RwLock<String>>,
@@ -350,6 +356,7 @@ impl DshDesktopBridge {
         let default_home = resolve_dsh_home().to_string_lossy().to_string();
         let client_id = Arc::new(RwLock::new("desktop-bridge".to_string()));
         let host_home = Arc::new(RwLock::new(default_home.clone()));
+        let ready = Arc::new(AtomicBool::new(false));
         let pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -359,6 +366,7 @@ impl DshDesktopBridge {
 
         *self.session.write().await = Some(BridgeSession {
             id: bridge_id,
+            ready: ready.clone(),
             client_id: client_id.clone(),
             host_home: host_home.clone(),
             tx: out_tx,
@@ -418,6 +426,7 @@ impl DshDesktopBridge {
                                             .to_string();
                                         *cid_arc.write().await = cid.clone();
                                         *home_arc.write().await = home.clone();
+                                        ready.store(true, Ordering::Release);
                                         let _ = me.events_tx.send(DshBridgeEvent::Connected {
                                             client_id: cid.clone(),
                                             host_home: home.clone(),
@@ -451,6 +460,7 @@ impl DshDesktopBridge {
                                                     RemoteEventFrame::Ready { client_id: cid, host } => {
                                                         *cid_arc.write().await = cid.clone();
                                                         *home_arc.write().await = host.home.clone();
+                                                        ready.store(true, Ordering::Release);
                                                         let _ = me.events_tx.send(DshBridgeEvent::Connected {
                                                             client_id: cid.clone(),
                                                             host_home: host.home.clone(),
@@ -579,10 +589,28 @@ impl DshDesktopBridge {
     }
 
     pub async fn call_unary(&self, endpoint: &str, args: Value) -> Result<Value, String> {
-        self.call_on_connection(endpoint, args, None).await
+        self.call_on_connection(endpoint, args, None, None).await
     }
 
-    async fn call_on_connection(&self, endpoint: &str, args: Value, key: Option<&EventKey>) -> Result<Value, String> {
+    pub(super) async fn connection(&self) -> Option<Connection> {
+        let guard = self.session.read().await;
+        let session = guard.as_ref()?;
+        if !session.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let home = session.host_home.read().await.clone();
+        Some(Connection { id: session.id, home })
+    }
+
+    pub(super) async fn call_bound(
+        &self, connection: &Connection, endpoint: &str, args: Value,
+    ) -> Result<Value, String> {
+        self.call_on_connection(endpoint, args, None, Some(connection)).await
+    }
+
+    async fn call_on_connection(
+        &self, endpoint: &str, args: Value, key: Option<&EventKey>, connection: Option<&Connection>,
+    ) -> Result<Value, String> {
         let (rpc_id, pending, resp_rx) = {
             let guard = self.session.read().await;
             let Some(b) = guard.as_ref() else {
@@ -591,6 +619,11 @@ impl DshDesktopBridge {
                         .to_string(),
                 );
             };
+            if let Some(connection) = connection {
+                if b.id != connection.id || *b.host_home.read().await != connection.home {
+                    return Err("DSH 连接已更换，本轮请求失效。".into());
+                }
+            }
             if let Some(key) = key {
                 if b.id != key.bridge || *b.client_id.read().await != key.client {
                     return Err("DSH 连接已更换，这道题已失效。".into());
@@ -614,7 +647,8 @@ impl DshDesktopBridge {
             (rpc_id, pending, resp_rx)
         };
 
-        match tokio::time::timeout(Duration::from_secs(60), resp_rx).await {
+        let seconds = if connection.is_some() && endpoint != "session/prompt" { 10 } else { 60 };
+        match tokio::time::timeout(Duration::from_secs(seconds), resp_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => {
                 pending.lock().unwrap().remove(&rpc_id);
@@ -787,28 +821,18 @@ impl DshDesktopBridge {
             .ok_or_else(|| format!("DSH 桌面端 session/create 未返回 sessionId: {val}"))
     }
 
-    pub async fn session_prompt(&self, session_id: &str, text: &str) -> Result<Value, String> {
-        let request_id = format!("chaobot-{}", Uuid::new_v4().simple());
-        self.call_unary(
-            "session/prompt",
-            json!({
-                "request": {
-                    "requestId": request_id,
-                    "sessionId": session_id,
-                    "mode": "queue",
-                    "content": [{ "type": "text", "text": text }]
-                }
-            }),
-        )
-        .await
-    }
-
-    pub async fn session_cancel(&self, session_id: &str) -> Result<Value, String> {
-        self.call_unary(
-            "session/cancel",
-            json!({ "request": { "sessionId": session_id } }),
-        )
-        .await
+    pub(super) async fn session_cancel(
+        &self, session_id: &str, receipt: Option<&super::models::DshReceipt>,
+    ) -> Result<Value, String> {
+        let args = json!({ "request": { "sessionId": session_id } });
+        if let Some(r) = receipt {
+            let key = Connection {
+                id: r.bridge_generation.ok_or("原连接已失效，未取消远端任务")?,
+                home: r.host_home.clone(),
+            };
+            return self.call_bound(&key, "session/cancel", args).await;
+        }
+        self.call_unary("session/cancel", args).await
     }
 
     pub(super) async fn matches_connection(&self, key: &EventKey) -> bool {
@@ -824,7 +848,7 @@ impl DshDesktopBridge {
             "clientId": key.client,
             "eventId": key.event,
             "outcome": {"kind":"result","value":answers},
-        }), Some(key)).await?;
+        }), Some(key), None).await?;
         Ok(())
     }
 
@@ -1138,7 +1162,7 @@ impl DshOptionsCatalog {
 }
 
 #[path = "dsh_activity.rs"]
-mod activity;
+pub(super) mod activity;
 
 struct ActiveTurn<'a> {
     bridge: &'a DshDesktopBridge,
@@ -1178,7 +1202,7 @@ pub(super) async fn run_dsh_desktop_turn(
     existing_session_id: Option<&str>,
     timeout_secs: u64,
     options: Option<&crate::backend::models::DshOptions>,
-    progress: Option<(&super::state::BackendState, &str, Option<&Route>)>,
+    progress: Option<(&super::state::BackendState, &str, &str, Option<&Route>)>,
 ) -> Result<DshTurnOutcome, String> {
     if !bridge.is_connected() {
         return Err(
@@ -1187,6 +1211,7 @@ pub(super) async fn run_dsh_desktop_turn(
         );
     }
 
+    let connection = bridge.connection().await.ok_or("DSH 桌面端握手尚未完成。")?;
     // Match an existing DSH Desktop workspace when possible so DSH Desktop groups the session cleanly.
     let workspaces = bridge.workspaces_snapshot().await;
     let matched_ws_id = workspaces
@@ -1217,12 +1242,12 @@ pub(super) async fn run_dsh_desktop_turn(
     let mut turn = ActiveTurn {
         bridge,
         session: &session_id,
-        route: progress.and_then(|(_, _, route)| route),
+        route: progress.and_then(|(_, _, _, route)| route),
         questions: HashSet::new(),
         approvals: HashSet::new(),
     };
-    if let Some((state, task_id, _)) = progress {
-        state.update_dsh_progress(task_id, &session_id, TaskStatus::Running).await;
+    if let Some((state, task_id, attempt, _)) = progress {
+        state.update_dsh_progress(task_id, attempt, &session_id, TaskStatus::Running).await?;
     }
     if let Some(options) = options {
         bridge.apply_options(&session_id, options).await?;
@@ -1236,7 +1261,27 @@ pub(super) async fn run_dsh_desktop_turn(
         session_id
     )];
 
-    bridge.session_prompt(&session_id, prompt).await?;
+    let attempt = progress.map(|(_, _, id, _)| id.to_owned())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let request_id = format!("chaobot-{attempt}");
+    if let Some((state, id, _, _)) = progress {
+        state.prepare_dsh_request(id, &attempt, &session_id, &connection, &request_id).await?;
+    }
+    let ack = bridge.call_bound(&connection, "session/prompt", json!({
+        "request": {
+            "requestId": request_id,
+            "sessionId": session_id,
+            "mode": "queue",
+            "content": [{ "type": "text", "text": prompt }]
+        }
+    })).await?;
+    let verified_protocol = ack["accepted"] == true && progress.is_some();
+    if let Some((state, id, _, _)) = progress {
+        if !verified_protocol && ack != json!({}) && ack != json!({"ok":true}) {
+            return Err("DSH 未确认接收请求。".into());
+        }
+        state.acknowledge_dsh_request(id, &attempt, verified_protocol).await?;
+    }
 
     let dur = if timeout_secs == 0 {
         Duration::from_secs(1800)
@@ -1250,13 +1295,27 @@ pub(super) async fn run_dsh_desktop_turn(
         let mut seen = HashSet::new();
         let mut last_final_text = String::new();
         let mut last_final_thinking: Option<String> = None;
+        let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+        watchdog.tick().await;
 
         loop {
-            match rx.recv().await {
+            // A transport may stay connected even after the last event was lost.
+            let event = tokio::select! {
+                event = rx.recv() => event,
+                _ = watchdog.tick(), if verified_protocol => {
+                    let sample = bridge.call_bound(&connection, "session/state",
+                        json!({"request":{"sessionId":session_id}})).await?;
+                    if sample["running"] == true {
+                        continue;
+                    }
+                    return Err("DSH 会话已空闲，正在核对回执。".into());
+                }
+            };
+            match event {
                 Ok(DshBridgeEvent::Waterfall { event, agent_id, key, request })
                     if agent_id == session_id && !key.event.is_empty() =>
                 {
-                    let Some((state, task_id, route)) = progress else { continue };
+                    let Some((state, task_id, attempt, route)) = progress else { continue };
                     if !seen.insert(key.clone()) {
                         continue;
                     }
@@ -1275,7 +1334,7 @@ pub(super) async fn run_dsh_desktop_turn(
                         }
                         _ => continue,
                     }
-                    state.update_dsh_progress(task_id, &session_id, turn.status()).await;
+                    state.update_dsh_progress(task_id, attempt, &session_id, turn.status()).await?;
                 }
                 Ok(DshBridgeEvent::CancelWaterfall { key }) => {
                     if turn.questions.remove(&key) {
@@ -1285,8 +1344,8 @@ pub(super) async fn run_dsh_desktop_turn(
                     } else if !turn.approvals.remove(&key) {
                         continue;
                     }
-                    if let Some((state, task_id, _)) = progress {
-                        state.update_dsh_progress(task_id, &session_id, turn.status()).await;
+                    if let Some((state, task_id, attempt, _)) = progress {
+                        state.update_dsh_progress(task_id, attempt, &session_id, turn.status()).await?;
                     }
                 }
                 Ok(DshBridgeEvent::StreamItem { stream_id, value })
@@ -1308,6 +1367,9 @@ pub(super) async fn run_dsh_desktop_turn(
                         .or_else(|| inner["kind"].as_str())
                         .unwrap_or("");
 
+                    if verified_protocol && kind != "turn/end" {
+                        continue;
+                    }
                     match kind {
                         "assistant/live-chunk" | "text-delta" => {
                             if let Some(delta) = extract_delta(inner).or_else(|| extract_delta(&value)) {
@@ -1345,12 +1407,23 @@ pub(super) async fn run_dsh_desktop_turn(
                                 last_final_thinking = Some(t);
                             }
                         }
+                        "turn/end" if verified_protocol => {
+                            // Do not trust the last text on a session-wide stream.
+                            return Err("DSH 已结束一轮，正在核对请求回执。".into());
+                        }
                         "turn/end" => {
                             let err_msg = inner["reason"]["error"]["message"]
                                 .as_str()
                                 .or_else(|| inner["data"]["reason"]["error"]["message"].as_str());
                             if let Some(err) = err_msg {
                                 return Err(format!("DSH 桌面端执行中断：{err}"));
+                            }
+                            if let Some(reason) = inner["data"]["reason"]["kind"].as_str()
+                                .or_else(|| inner["reason"]["kind"].as_str())
+                            {
+                                if reason != "completed" {
+                                    return Err(format!("DSH 本轮未正常结束（{reason}）。"));
+                                }
                             }
                             let sessions = bridge.call_unary("session/list", json!({"_request": {}})).await?;
                             if activity::has_running_descendants(&sessions, &session_id)? {
@@ -1558,7 +1631,7 @@ fn bundled_plugin() -> String {
         .clone()
 }
 
-fn same_path(a: &str, b: &str) -> bool {
+pub(super) fn same_path(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
         s.trim()
             .replace('\\', "/")

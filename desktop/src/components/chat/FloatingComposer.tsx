@@ -118,6 +118,7 @@ export function FloatingComposer() {
   }, [settingsOpen, dshBridge.connected]);
 
   const busy =
+    activeTask?.needsReview ||
     activeTask?.status === "running" ||
     activeTask?.status === "queued" ||
     activeTask?.status === "waiting_input" ||
@@ -250,9 +251,12 @@ export function FloatingComposer() {
 
   const workerMeta = getWorkerMeta(target);
 
-  const placeholderText =
-    activeTask?.status === "waiting_input"
-      ? "等待回答（请在原聊天或 DSH 桌面端处理），可先写草稿，不会自动发送…"
+  const placeholderText = activeTask?.needsReview
+    ? "请先核对上轮执行结果，草稿不会自动发送…"
+    : activeTask?.status === "waiting_input"
+      ? activeTask.dshReceipt?.reconciling
+        ? "请在 DSH 桌面端回答，可先写草稿，不会自动发送…"
+        : "等待回答（请在原聊天或 DSH 桌面端处理），可先写草稿，不会自动发送…"
       : activeTask?.status === "waiting_approval"
         ? "等待审批确认，可先写草稿，不会自动发送…"
         : busy

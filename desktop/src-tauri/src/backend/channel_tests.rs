@@ -17,6 +17,11 @@ use tokio::{net::TcpListener, time::timeout};
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
 use uuid::Uuid;
 
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
+#[path = "receipt_tests.rs"]
+mod receipt_tests;
+
 async fn fixture() -> Arc<BackendState> {
     let dir = std::env::temp_dir().join(format!("chaobot-test-{}", Uuid::new_v4()));
     let st = BackendState::init_at(dir).await;

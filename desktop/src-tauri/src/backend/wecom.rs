@@ -399,9 +399,23 @@ impl FileUploadJob {
     }
 }
 
+// Keep the existing 512-message window across reconnects and app restarts.
+// A receipt only proves acceptance. Never infer successful task completion from it.
+pub(super) async fn claim_message(st: &BackendState, key: (String, String)) -> std::result::Result<bool, String> {
+    st.commit(|state, _| {
+        if state.wecom_receipts.contains(&key) {
+            return Ok(false);
+        }
+        state.wecom_receipts.push_back(key);
+        if state.wecom_receipts.len() > 512 {
+            state.wecom_receipts.pop_front();
+        }
+        Ok(true)
+    }).await
+}
+
 #[derive(Default)]
 pub(super) struct ConversationState {
-    seen: VecDeque<String>,
     jobs: JoinSet<(Value, Option<(String, Delivery)>, Vec<FileUploadRequest>)>,
     chats: HashMap<(u8, String, String), Arc<Mutex<ChatContext>>>,
     // Retain destination and unacknowledged chunks across socket reconnects.
@@ -642,7 +656,7 @@ impl ConversationState {
                 if let Some(reply) = state
                     .messages
                     .get("chaobot")
-                    .and_then(|messages| turn_reply(messages, &task, delivery.first_message))
+                    .and_then(|messages| task_replies(messages, &task, delivery.first_message).next())
                 {
                     delivery.blocker = None;
                     delivery.queue(reply);
@@ -667,7 +681,7 @@ impl ConversationState {
                             delivery.question = Some(code);
                             delivery.queue(&prompt);
                         }
-                    } else if active.status != TaskStatus::WaitingInput || delivery.route.is_none() {
+                    } else if active.status != TaskStatus::WaitingInput || delivery.route.is_none() || active.reconciling() {
                         delivery.queue_status(&task, active.status, &active.updated_at);
                     }
                 }
@@ -694,11 +708,11 @@ impl ConversationState {
 }
 
 // A task can have many turns. Never deliver a prior answer or the dispatch card.
-fn turn_reply<'a>(messages: &'a [ChatMessage], task: &str, first: usize) -> Option<&'a str> {
-    messages
-        .get(first..)?
-        .iter()
-        .find(|msg| {
+fn task_replies<'a>(messages: &'a [ChatMessage], task: &'a str, first: usize)
+    -> impl DoubleEndedIterator<Item = &'a str>
+{
+    messages.get(first..).unwrap_or_default().iter()
+        .filter(move |msg| {
             msg.dispatch_task_id.as_deref() == Some(task)
                 && msg.role == "assistant"
                 && !msg.id.starts_with("ack-")
@@ -880,19 +894,22 @@ async fn answer(
             }) else {
                 return ("上次任务已归档或不存在。".into(), None, Vec::new());
             };
-            if let Some(page) = result_query {
+            if let Some(page) = result_query.filter(|_| !task.active() && !task.needs_review) {
                 if let Some(reply) = state
                     .messages
                     .get("chaobot")
-                    .and_then(|messages| turn_reply(messages, &id, first))
+                    .and_then(|messages| task_replies(messages, &id, first).next_back())
                 {
                     return (result_page(reply, page), None, Vec::new());
                 }
             }
             let status = match task.status {
+                _ if task.needs_review => "执行结果待核对",
+                TaskStatus::Running if task.reconciling() => "正在核对 DSH 原请求，未重发",
                 TaskStatus::Running => "执行中",
                 TaskStatus::Queued => "排队中",
                 TaskStatus::WaitingApproval => "等待桌面审批",
+                TaskStatus::WaitingInput if task.reconciling() => "请在 DSH 桌面端回答",
                 TaskStatus::WaitingInput => "等待回答，请在原聊天或 DSH 桌面端查看",
                 TaskStatus::Paused => "已暂停",
                 TaskStatus::Completed => "已完成",
@@ -1015,21 +1032,27 @@ pub(super) async fn listen(
                     }
                 }
                 let Some(msg) = incoming(&frame, cfg) else { continue };
-                let seen = &mut conversation.seen;
-                if seen.contains(&msg.id) { continue; }
+                let receipt = (cfg.bot_id.clone(), msg.id.clone());
+                if st.state.read().await.wecom_receipts.contains(&receipt) { continue; }
                 let stream = Uuid::new_v4().simple().to_string();
                 if conversation.jobs.len() >= 32 {
                     send(&mut ws, response(&msg.req, &stream, "当前请求较多，请稍后重试。", true)).await?;
                     continue;
                 }
-                send(&mut ws, response(&msg.req, &stream, "正在处理…", false)).await?;
-                seen.push_back(msg.id.clone());
-                if seen.len() > 512 { seen.pop_front(); }
+                match claim_message(&st, receipt).await {
+                    Ok(false) => continue,
+                    Err(_) => {
+                        send(&mut ws, response(&msg.req, &stream, "本机状态无法保存，未受理本次请求。", true)).await?;
+                        continue;
+                    }
+                    Ok(true) => {}
+                }
                 let (tx, ack) = tokio::sync::oneshot::channel();
                 pending.insert(msg.req.clone(), tx);
                 let key = (msg.chat_type, msg.chat_id.clone(), msg.sender.clone());
                 let lock = conversation.chats.entry(key).or_default().clone();
                 let state = st.clone();
+                let opening = response(&msg.req, &stream, "正在处理…", false);
                 conversation.jobs.spawn(async move {
                     let mut context = lock.lock().await;
                     let first = state.state.read().await.messages.get("chaobot").map_or(0, Vec::len);
@@ -1054,6 +1077,7 @@ pub(super) async fn listen(
                         .collect();
                     (response(&msg.req, &stream, &reply, true), delivery, upload_reqs)
                 });
+                send(&mut ws, opening).await?;
             }
         }
     }

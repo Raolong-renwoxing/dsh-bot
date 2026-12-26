@@ -25,8 +25,11 @@ export function ApprovalCard({
   const handleAction = async (decision: "approved" | "rejected") => {
     if (!isPending || submitting) return;
     setSubmitting(decision);
-    await onDecide(approval.id, decision, note);
-    setSubmitting(null);
+    try {
+      await onDecide(approval.id, decision, note);
+    } finally {
+      setSubmitting(null);
+    }
   };
 
   return (
@@ -162,7 +165,14 @@ export function ApprovalCard({
                 <Check className="h-3.5 w-3.5 shrink-0" />
                 {connectionMode === "demo"
                   ? "已记录同意（仅预览，未执行真实命令）"
-                  : "已同意并记入本机审计，执行结果与企微送达将分别确认"}
+                  : approval.execution
+                    ? {
+                        running: "已同意，正在执行本机命令",
+                        succeeded: "已同意，命令已成功执行",
+                        failed: "已同意，命令执行失败，请核对实际变更",
+                        unknown: "已同意，执行结果未知，请核对工作区。未自动重试",
+                      }[approval.execution]
+                    : "已同意，请查看原会话中的执行结果"}
               </>
             ) : (
               <>

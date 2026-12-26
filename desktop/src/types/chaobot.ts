@@ -194,11 +194,12 @@ export interface ExecutionStep {
   tool: string;
   summary: string;
   durationMs: number;
-  status: "done" | "running" | "error";
+  status: "done" | "running" | "error" | "blocked" | "unknown";
   output?: string;
 }
 
 export interface ApprovalRequest {
+  execution?: "running" | "succeeded" | "failed" | "unknown";
   id: string;
   taskId: string;
   worker: WorkerKind;
@@ -238,6 +239,21 @@ export interface ChatMessage {
 }
 
 export interface WorkerTask {
+  attemptId?: string;
+  needsReview?: boolean;
+  dshReceipt?: {
+    requestId: string;
+    sessionId: string;
+    accepted: boolean;
+    reconciling: boolean;
+    proof?: {
+      requestSeq: number;
+      firstTurn: number;
+      finalTurn: number;
+      endSeq: number;
+      toolResults: number;
+    };
+  };
   id: string;
   title: string;
   worker: WorkerKind;
@@ -301,6 +317,7 @@ export interface BootstrapResponse {
 }
 
 export type WsServerEvent =
+  | ({ type: "execution_snapshot" } & Pick<BootstrapResponse, "tasks" | "messages" | "approvals" | "activities" | "routines">)
   | { type: "health_update"; health: HealthSnapshot }
   | { type: "dsh_bridge_update"; dshBridge: DshBridgeStatus }
   | { type: "message_chunk"; sessionId: string; messageId: string; delta: string; done?: boolean }

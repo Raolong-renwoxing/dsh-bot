@@ -1,0 +1,590 @@
+//! DSH protocol fault injection. Only loopback traffic and a temporary data directory.
+use super::{
+    recovery_tests::{control, disk, legacy_task, reopen},
+    *,
+};
+use crate::backend::models::{TaskStatus, WorkerTask};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+const SID: &str = "session-t-1";
+const HOME: &str = "D:/test-host";
+
+async fn seed(status: &str) -> Arc<BackendState> {
+    let st = fixture().await;
+    st.commit(|s, _| {
+        let mut t = legacy_task("t-1", status, &st.data_dir);
+        t.attempt_id = "original".into();
+        s.tasks.push(t);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    st
+}
+
+async fn restarted() -> Arc<BackendState> {
+    let st = seed("running").await;
+    st.prepare_dsh_request(
+        "t-1",
+        "original",
+        SID,
+        &crate::backend::dsh_bridge::Connection {
+            id: 1,
+            home: HOME.into(),
+        },
+        "chaobot-original",
+    )
+    .await
+    .unwrap();
+    st.acknowledge_dsh_request("t-1", "original", true)
+        .await
+        .unwrap();
+    let st = reopen(st).await;
+    assert!(disk(&st).tasks[0].reconciling());
+    st
+}
+
+async fn connect(st: &Arc<BackendState>, home: &str) -> Socket {
+    let addr = serve(
+        Router::new()
+            .route("/bridge", get(server::ws_dsh_bridge))
+            .with_state(st.clone()),
+    )
+    .await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}/bridge")).await.unwrap();
+    let hello = frame(json!({"type":"hello","clientId":"fixture","hostHome":home}));
+    ws.send(hello.clone()).await.unwrap();
+    ws.send(hello).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while st.dsh_bridge.connection().await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    ws
+}
+
+async fn wait(st: &BackendState, predicate: impl Fn(&WorkerTask) -> bool) -> WorkerTask {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let task = st.state.read().await.tasks[0].clone();
+            if predicate(&task) {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("task did not reach expected phase")
+}
+
+async fn respond(ws: &mut Socket, rpc: &Value, value: Value) {
+    ws.send(frame(
+        json!({"type":"rpc-result","id":rpc["id"],"ok":true,"value":value}),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn rpc(ws: &mut Socket, endpoint: &str, value: Value) -> Value {
+    let r = receive(ws).await;
+    assert_eq!(r["endpoint"], endpoint, "unexpected RPC: {r}");
+    respond(ws, &r, value).await;
+    r["args"]["request"].clone()
+}
+
+fn sample(cursor: usize) -> Value {
+    json!({"cursor":cursor,"active":true,"running":false,"queue":[],"pendingInput":[]})
+}
+
+fn sessions(st: &BackendState) -> Value {
+    json!({"items":[{"sessionId":SID,"cwd":st.data_dir,"running":false}]})
+}
+
+fn history(request: &str, text: &str) -> Vec<Value> {
+    let mut events = vec![
+        json!({"type":"turn/start","data":{"turn":4}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"user","rpcId":request},"content":[{"type":"text","text":text}]}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"runtime-context"}}}),
+    ];
+    for step in [1, 2] {
+        let id = format!("call-{step}");
+        let seq = events.len() + 1;
+        events.extend([
+            json!({"type":"assistant/message","surfaceOp":"append","data":{"turn":4,"step":step,"message":{"content":[{"type":"tool-call","id":id}]}}}),
+            json!({"type":"tool/call","data":{"turn":4,"step":step,"callId":id}}),
+            json!({"type":"tool/result","surfaceOp":"append","sourceEventSeqs":[seq],"data":{"turn":4,"step":step,"message":{"toolCallId":id,"source":{"kind":"tool","callId":id},"isError":false}}}),
+        ]);
+    }
+    events.extend([
+        json!({"type":"assistant/message","surfaceOp":"append","data":{"turn":4,"step":3,"message":{"content":[{"type":"text","text":"<think>private</think>verified answer"}]}}}),
+        json!({"type":"turn/end","data":{"turn":4,"reason":{"kind":"completed"}}}),
+    ]);
+    events
+}
+
+fn page(events: &[Value], start: usize, end: usize) -> Value {
+    let records: Vec<_> = (start..end)
+        .map(|seq| {
+            let mut e = events[seq].clone();
+            e["seq"] = json!(seq);
+            json!({"type":"event","event":e})
+        })
+        .collect();
+    json!({"cursor":events.len()-1,"records":records,"hasMore":start>0})
+}
+
+async fn verify_pages(ws: &mut Socket, st: &BackendState, events: &[Value]) {
+    let n = events.len();
+    let idle = sample(n - 1);
+    assert_eq!(
+        rpc(ws, "session/state", idle.clone()).await["sessionId"],
+        SID
+    );
+    rpc(ws, "session/list", sessions(st)).await;
+    let newer = rpc(ws, "session/events", page(events, 6, n)).await;
+    assert_eq!(newer["throughSeq"], n - 1);
+    assert_eq!(newer["address"], json!({"kind":"session","sessionId":SID}));
+    let older = rpc(ws, "session/events", page(events, 0, 6)).await;
+    assert_eq!(older["beforeSeq"], 6);
+    assert_eq!(older["throughSeq"], n - 1);
+    rpc(ws, "session/state", idle).await;
+}
+
+async fn dispatch(st: &Arc<BackendState>, ws: &mut Socket) -> (Value, Value) {
+    let response =
+        server::continue_dsh_task(st, "t-1", "next instruction".into(), "desktop", None).await;
+    assert!(response.dispatched_task_id.is_some());
+    let follow = receive(ws).await;
+    assert_eq!(follow["endpoint"], "session/follow");
+    let prompt = receive(ws).await;
+    assert_eq!(prompt["endpoint"], "session/prompt");
+    let t = &disk(st).tasks[0];
+    let receipt = t.dsh_receipt.as_ref().unwrap();
+    assert_eq!(receipt.request_id, prompt["args"]["request"]["requestId"]);
+    assert_eq!(receipt.session_id, SID);
+    assert!(!receipt.accepted && receipt.proof.is_none());
+    (follow, prompt)
+}
+
+async fn assert_done(st: &BackendState, ws: &mut Socket) {
+    let task = wait(st, |t| !t.active()).await;
+    assert_eq!(
+        task.status,
+        TaskStatus::Completed,
+        "{:?}",
+        task.error_message
+    );
+    let r = task.dsh_receipt.unwrap();
+    assert!(r.accepted && !r.reconciling && !task.needs_review);
+    assert_eq!(r.proof.unwrap().tool_results, 2);
+    let state = disk(st);
+    let steps = state.messages["t-1"]
+        .last()
+        .unwrap()
+        .steps
+        .as_ref()
+        .unwrap();
+    assert!(steps[0].summary.contains(&r.request_id));
+    for thread in ["t-1", "chaobot"] {
+        let messages = &state.messages[thread];
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.content.contains("verified answer"))
+                .count(),
+            1
+        );
+        assert!(!messages.last().unwrap().content.contains("private"));
+    }
+    assert_eq!(
+        state
+            .activities
+            .iter()
+            .filter(|a| a.kind == "completed")
+            .count(),
+        1
+    );
+    assert!(timeout(Duration::from_millis(150), ws.next())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn prompt_ack_lost_reconnect_recovers_exact_result_without_redispatch() {
+    let st = seed("completed").await;
+    let mut ws = connect(&st, HOME).await;
+    let (_, prompt) = dispatch(&st, &mut ws).await;
+    ws.close(None).await.unwrap();
+    let task = wait(&st, |t| t.reconciling()).await;
+    assert!(!task.dsh_receipt.as_ref().unwrap().accepted);
+    let mut ws = connect(&st, HOME).await;
+    let events = history(
+        prompt["args"]["request"]["requestId"].as_str().unwrap(),
+        &task.last_prompt,
+    );
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn modern_stream_text_and_duplicated_end_cannot_bypass_history() {
+    let st = seed("completed").await;
+    let mut ws = connect(&st, HOME).await;
+    let (follow, prompt) = dispatch(&st, &mut ws).await;
+    respond(&mut ws, &prompt, json!({"accepted":true})).await;
+    for e in [
+        json!({"type":"assistant/message","message":{"content":"wrong turn"}}),
+        json!({"type":"turn/end"}),
+        json!({"type":"turn/end"}),
+    ] {
+        ws.send(frame(json!({"type":"stream-item","streamId":follow["streamId"],"value":{"type":"event","event":e}}))).await.unwrap();
+    }
+    let task = wait(&st, |t| t.dsh_receipt.as_ref().is_some_and(|r| r.accepted)).await;
+    let events = history(&task.dsh_receipt.unwrap().request_id, &task.last_prompt);
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn restart_waits_for_human_then_follows_dsh_native_auto_resume() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let mut busy = sample(3);
+    busy["running"] = json!(true);
+    for (kind, status) in [
+        ("approval", TaskStatus::WaitingApproval),
+        ("question", TaskStatus::WaitingInput),
+    ] {
+        busy["pendingInput"] = json!([kind]);
+        rpc(&mut ws, "session/state", busy.clone()).await;
+        wait(&st, |t| t.status == status).await;
+        assert!(!control(&st, "t-1", "retry", Some("original"))
+            .await
+            .status()
+            .is_success());
+    }
+    let mut events = history("chaobot-original", "old work");
+    events.truncate(9);
+    events.extend([
+        json!({"type":"turn/end","data":{"turn":4,"reason":{"kind":"interrupted"}}}),
+        json!({"type":"turn/start","data":{"turn":5}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"session-auto-resume"}}}),
+        json!({"type":"assistant/message","surfaceOp":"append","data":{"turn":5,"message":{"content":[{"type":"text","text":"verified answer"}]}}}),
+        json!({"type":"turn/end","data":{"turn":5,"reason":{"kind":"completed"}}}),
+    ]);
+    // During startup a cold journal may show an interruption before the
+    // Host decides to resume it. Never take that as success or start a turn.
+    let mut cold = sample(9);
+    cold["active"] = json!(false);
+    cold["queue"] = Value::Null;
+    rpc(&mut ws, "session/state", cold.clone()).await;
+    rpc(&mut ws, "session/list", sessions(&st)).await;
+    rpc(&mut ws, "session/events", page(&events[..10], 0, 10)).await;
+    rpc(&mut ws, "session/state", cold).await;
+    wait(&st, |t| {
+        t.active() && t.last_output_preview.contains("恢复中断轮次")
+    })
+    .await;
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+    let proof = disk(&st)
+        .tasks
+        .remove(0)
+        .dsh_receipt
+        .unwrap()
+        .proof
+        .unwrap();
+    assert_eq!(
+        (
+            proof.first_turn,
+            proof.request_seq,
+            proof.final_turn,
+            proof.end_seq
+        ),
+        (4, 1, 5, 13)
+    );
+}
+
+#[tokio::test]
+async fn changing_cursor_and_running_child_require_another_sample() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let events = history("chaobot-original", "old work");
+    let idle = sample(events.len() - 1);
+    let mut list = sessions(&st);
+    list["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"sessionId":"child","parentSessionId":SID,"running":true}));
+    rpc(&mut ws, "session/state", idle.clone()).await;
+    rpc(&mut ws, "session/list", list).await;
+    rpc(&mut ws, "session/state", idle).await;
+    rpc(&mut ws, "session/list", sessions(&st)).await;
+    rpc(&mut ws, "session/events", page(&events, 0, events.len())).await;
+    rpc(&mut ws, "session/state", sample(events.len())).await;
+    let mut later = events;
+    later.push(json!({"type":"session/title","data":{"title":"updated"}}));
+    verify_pages(&mut ws, &st, &later).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn detach_during_final_read_does_not_cancel_remote_or_publish_late_reply() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let events = history("chaobot-original", "old work");
+    let idle = sample(events.len() - 1);
+    rpc(&mut ws, "session/state", idle.clone()).await;
+    rpc(&mut ws, "session/list", sessions(&st)).await;
+    rpc(&mut ws, "session/events", page(&events, 0, events.len())).await;
+    let r = receive(&mut ws).await;
+    assert_eq!(r["endpoint"], "session/state");
+    assert!(timeout(
+        Duration::from_secs(2),
+        control(&st, "t-1", "cancel", Some("original"))
+    )
+    .await
+    .unwrap()
+    .status()
+    .is_success());
+    respond(&mut ws, &r, idle).await;
+    assert!(timeout(Duration::from_millis(250), ws.next())
+        .await
+        .is_err());
+    let state = disk(&st);
+    assert!(state.tasks[0].needs_review);
+    assert_eq!(state.tasks[0].status, TaskStatus::Cancelled);
+    assert!(!state
+        .messages
+        .values()
+        .flatten()
+        .any(|m| m.content.contains("verified answer")));
+}
+
+#[tokio::test]
+async fn wrong_host_is_never_queried() {
+    let st = restarted().await;
+    let mut ws = connect(&st, "D:/another-host").await;
+    assert!(wait(&st, |t| !t.active()).await.needs_review);
+    assert!(timeout(Duration::from_millis(100), ws.next())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn journal_gap_blocks_success_and_retry() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let events = history("chaobot-original", "old work");
+    let idle = sample(events.len() - 1);
+    rpc(&mut ws, "session/state", idle.clone()).await;
+    rpc(&mut ws, "session/list", sessions(&st)).await;
+    let mut p = page(&events, 0, events.len());
+    p["records"].as_array_mut().unwrap().remove(5);
+    rpc(&mut ws, "session/events", p).await;
+    rpc(&mut ws, "session/state", idle).await;
+    let task = wait(&st, |t| !t.active()).await;
+    assert!(task.needs_review && task.dsh_receipt.unwrap().proof.is_none());
+    assert!(!control(&st, "t-1", "retry", Some("original"))
+        .await
+        .status()
+        .is_success());
+    assert!(timeout(Duration::from_millis(100), ws.next())
+        .await
+        .is_err());
+}
+
+async fn expect_review(events: Vec<Value>, reason: &str) {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    verify_pages(&mut ws, &st, &events).await;
+    let task = wait(&st, |t| !t.active()).await;
+    assert!(
+        task.needs_review && task.last_output_preview.contains(reason),
+        "{task:?}"
+    );
+    assert!(task.dsh_receipt.unwrap().proof.is_none());
+    assert!(!disk(&st).activities.iter().any(|a| a.kind == "completed"));
+    assert!(timeout(Duration::from_millis(100), ws.next())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn synthetic_unknown_tool_result_blocks_a_later_success() {
+    let mut events = history("chaobot-original", "old work");
+    events[5]["data"]["message"]["isError"] = json!(true);
+    events[5]["data"]["error"] =
+        json!({"name":"ToolOutcomeUnknownError","code":"TOOL_OUTCOME_UNKNOWN"});
+    expect_review(events, "已启动但结果未知").await;
+}
+
+#[tokio::test]
+async fn tool_result_must_cite_the_exact_call_and_step() {
+    let mut events = history("chaobot-original", "old work");
+    events[8]["sourceEventSeqs"] = json!([4]);
+    expect_review(events, "回执不一致").await;
+}
+
+#[tokio::test]
+async fn manual_followup_is_not_a_native_resume() {
+    let mut events = history("chaobot-original", "old work");
+    events[10]["data"]["reason"] = json!({"kind":"interrupted"});
+    events.extend([
+        json!({"type":"turn/start","data":{"turn":5}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"user","rpcId":"another"},"content":[{"type":"text","text":"old work"}]}}),
+        json!({"type":"assistant/message","surfaceOp":"append","data":{"turn":5,"message":{"content":[{"type":"text","text":"other answer"}]}}}),
+        json!({"type":"turn/end","data":{"turn":5,"reason":{"kind":"completed"}}}),
+    ]);
+    expect_review(events, "其他请求").await;
+}
+
+#[tokio::test]
+async fn request_content_and_turn_must_both_match() {
+    let wrong = history("chaobot-original", "other work");
+    let mut mismatch = history("chaobot-original", "old work");
+    mismatch[9]["data"]["turn"] = json!(7);
+    tokio::join!(
+        expect_review(wrong, "正文与本轮指令不符"),
+        expect_review(mismatch, "请求轮次不符")
+    );
+}
+
+#[tokio::test]
+async fn aborted_turn_or_partial_assistant_is_not_proof() {
+    let mut aborted = history("chaobot-original", "old work");
+    let mut partial = aborted.clone();
+    aborted[10]["data"]["reason"] = json!({"kind":"aborted","reason":{"kind":"user"}});
+    partial[9]["data"]["interrupted"] = json!(true);
+    tokio::join!(
+        expect_review(aborted, "未正常完成"),
+        expect_review(partial, "没有最终正文")
+    );
+}
+
+#[tokio::test]
+async fn transient_read_error_then_queue_and_linked_child_settlement() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let r = receive(&mut ws).await;
+    assert_eq!(r["endpoint"], "session/state");
+    ws.send(frame(
+        json!({"type":"rpc-result","id":r["id"],"ok":false,"error":"temporary"}),
+    ))
+    .await
+    .unwrap();
+    let mut queued = sample(0);
+    queued["queue"] = json!([{"rpcId":"chaobot-original","placement":"queued"}]);
+    rpc(&mut ws, "session/state", queued).await;
+    let mut events = history("chaobot-original", "old work");
+    events[9] = json!({"type":"subagent/catalog","data":{"childId":"child","mode":"continuable"}});
+    events.extend([
+        json!({"type":"turn/start","data":{"turn":5}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"subagent-settled","senderSessionId":"child","stopReason":"completed"}}}),
+        json!({"type":"assistant/message","surfaceOp":"append","data":{"turn":5,"message":{"content":[{"type":"text","text":"verified answer"}]}}}),
+        json!({"type":"turn/end","data":{"turn":5,"reason":{"kind":"completed"}}}),
+    ]);
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn recovery_intent_is_single_use_and_stale_receipts_cannot_claim_another_attempt() {
+    let st = seed("running").await;
+    let key = crate::backend::dsh_bridge::Connection {
+        id: 123,
+        home: HOME.into(),
+    };
+    let first = st.prepare_dsh_request("t-1", "original", SID, &key, "chaobot-original");
+    let other = st.prepare_dsh_request("t-1", "original", SID, &key, "chaobot-original");
+    let (a, b) = tokio::join!(first, other);
+    assert_ne!(a.is_ok(), b.is_ok());
+    st.commit(|state, _| {
+        state.tasks[0].attempt_id = "new-owner".into();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let st = reopen(st).await;
+    let task = &disk(&st).tasks[0];
+    assert!(task.needs_review && !task.active());
+    let mut ws = connect(&st, HOME).await;
+    assert!(timeout(Duration::from_millis(200), ws.next())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn missing_final_stream_event_recovers_after_timeout_and_does_not_repeat_on_restart() {
+    let st = seed("completed").await;
+    st.config.write().await.safety.turn_timeout_secs = 1;
+    let mut ws = connect(&st, HOME).await;
+    let (_, prompt) = dispatch(&st, &mut ws).await;
+    respond(&mut ws, &prompt, json!({"accepted":true})).await;
+    let task = wait(&st, |t| t.reconciling()).await;
+    let events = history(&task.dsh_receipt.unwrap().request_id, &task.last_prompt);
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+
+    // The test router still owns the original instance. Restore only its
+    // committed snapshot in a new directory, as if the process had exited.
+    let dir = std::env::temp_dir().join(format!("chaobot-test-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::copy(st.state_path(), dir.join("state.json")).unwrap();
+    let restored = BackendState::init_at(dir).await;
+    restored.config.write().await.tools.dsh_bridge_token.clear();
+    let mut ws = connect(&restored, HOME).await;
+    assert_done(&restored, &mut ws).await;
+}
+
+#[tokio::test]
+async fn failed_terminal_commit_only_retries_reads_and_publishes_once() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let events = history("chaobot-original", "old work");
+    let blocker = st.data_dir.join("state.tmp.json");
+    std::fs::create_dir(&blocker).unwrap();
+    verify_pages(&mut ws, &st, &events).await;
+    timeout(Duration::from_secs(3), async {
+        while !st
+            .state
+            .read()
+            .await
+            .daemon_logs
+            .iter()
+            .any(|line| line.contains("未提交本轮回执"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = disk(&st);
+    assert!(state.tasks[0].active());
+    assert!(!state
+        .messages
+        .values()
+        .flatten()
+        .any(|m| m.content.contains("verified answer")));
+    std::fs::remove_dir(&blocker).unwrap();
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn replacing_bridge_between_pages_discards_old_read() {
+    let st = restarted().await;
+    let mut old = connect(&st, HOME).await;
+    let stale = history("chaobot-original", "different input");
+    let idle = sample(stale.len() - 1);
+    rpc(&mut old, "session/state", idle).await;
+    rpc(&mut old, "session/list", sessions(&st)).await;
+    rpc(&mut old, "session/events", page(&stale, 6, stale.len())).await;
+    assert_eq!(receive(&mut old).await["args"]["request"]["beforeSeq"], 6);
+    let mut current = connect(&st, HOME).await;
+    verify_pages(&mut current, &st, &history("chaobot-original", "old work")).await;
+    assert_done(&st, &mut current).await;
+}

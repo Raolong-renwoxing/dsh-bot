@@ -1,9 +1,10 @@
+use super::approval::maybe_intercept_high_risk;
 use crate::backend::dsh_bridge::{
     run_dsh_desktop_turn, sync_dsh_bridge_file_config, DshSessionSummary, DshWorkspaceInfo,
 };
 use crate::backend::llm::{chat_with_supervisor, maybe_compact_master_session, probe_model};
 use crate::backend::models::{
-    DshOptions, ActivityEvent, ApprovalRequest, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
+    DshOptions, ActivityEvent, ApprovalExecution, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
     ExecutionStep, InlineErrorCardData, RoutineItem, StoredConfig, StoredModelConfig,
     StoredWeComConfig, TaskStatus, ToolsConfig, WorkerKind, WorkerTask, WsServerEvent,
 };
@@ -13,7 +14,7 @@ use crate::backend::routing::{
 };
 use crate::backend::state::BackendState;
 use crate::backend::tools::{
-    cleanup_worktree, collect_git_diff, prepare_workspace, run_approved_shell_command,
+    cleanup_worktree, collect_git_diff, prepare_workspace,
     scan_dsh_desktop_tool,
 };
 use crate::backend::wecom::{probe_wecom, run as run_wecom};
@@ -67,13 +68,28 @@ pub async fn start_loopback_server(state: Arc<BackendState>) {
         .route("/api/dsh/disconnect", post(post_dsh_disconnect))
         .route("/api/daemon/restart", post(post_daemon_restart))
         .route("/api/daemon/logs", get(get_daemon_logs))
-        .route("/api/sessions/{id}/messages", post(post_session_message))
-        .route("/api/tasks", post(post_dispatch_task))
-        .route("/api/tasks/{id}/control", post(post_control_task))
-        .route("/api/approvals/{id}/decision", post(post_approval_decision))
+        .route(
+            "/api/sessions/{id}/messages",
+            post(post_session_message).layer(middleware::from_fn(finish_submission)),
+        )
+        .route(
+            "/api/tasks",
+            post(post_dispatch_task).layer(middleware::from_fn(finish_submission)),
+        )
+        .route(
+            "/api/tasks/{id}/control",
+            post(post_control_task).layer(middleware::from_fn(finish_submission)),
+        )
+        .route(
+            "/api/approvals/{id}/decision",
+            post(post_approval_decision).layer(middleware::from_fn(finish_submission)),
+        )
         .route("/api/routines", post(post_create_routine))
         .route("/api/routines/{id}/toggle", post(post_toggle_routine))
-        .route("/api/routines/{id}/run", post(post_run_routine))
+        .route(
+            "/api/routines/{id}/run",
+            post(post_run_routine).layer(middleware::from_fn(finish_submission)),
+        )
         .route("/ws/events", get(ws_events))
         .route("/bridge", get(ws_dsh_bridge))
         .layer(middleware::from_fn(loopback_cors_middleware))
@@ -184,17 +200,33 @@ pub(super) async fn ws_dsh_bridge(
     })
 }
 
-fn is_allowed_loopback_origin(origin: &str) -> bool {
-    let lower = origin.to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower == "http://tauri.localhost"
-        || lower == "https://tauri.localhost"
-        || lower == "tauri://localhost"
+// Once accepted, a transition that launches a background job must finish even if
+// the HTTP peer drops during commit. The client can inspect state on reconnect.
+async fn finish_submission(req: Request<axum::body::Body>, next: Next) -> Response {
+    tokio::spawn(next.run(req))
+        .await
+        .unwrap_or_else(|_| conflict("请求中断，请核对状态后再操作。"))
 }
 
-async fn loopback_cors_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let lower = origin.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+    ) {
+        return true;
+    }
+    let Ok(uri) = lower.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("http")
+        && matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+pub(super) async fn loopback_cors_middleware(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
     let origin = req
         .headers()
         .get(header::ORIGIN)
@@ -205,6 +237,15 @@ async fn loopback_cors_middleware(req: Request<axum::body::Body>, next: Next) ->
         .as_deref()
         .filter(|o| is_allowed_loopback_origin(o))
         .and_then(|o| HeaderValue::from_str(o).ok());
+
+    // WebSocket clients do not rely on CORS response headers. Check the origin
+    // before sending conversation snapshots or accepting browser decisions.
+    if req.headers().contains_key(header::ORIGIN)
+        && allowed_origin.is_none()
+        && req.uri().path() != "/bridge"
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
     if req.method() == Method::OPTIONS {
         let mut resp = Response::new(axum::body::Body::empty());
@@ -592,104 +633,6 @@ impl MasterMessageOutcome {
     }
 }
 
-async fn maybe_intercept_high_risk(
-    st: &Arc<BackendState>,
-    cfg: &StoredConfig,
-    session_id: &str,
-    content: &str,
-) -> Option<String> {
-    if !cfg.safety.require_high_risk_approval {
-        return None;
-    }
-    let RiskAssessment::HighRisk {
-        category,
-        command_preview,
-        reason,
-    } = assess_input(content)
-    else {
-        return None;
-    };
-    if !cfg.safety.high_risk_actions.contains(&category) {
-        return None;
-    }
-
-    let target_task = if session_id != "chaobot" {
-        st.state
-            .read()
-            .await
-            .tasks
-            .iter()
-            .find(|t| t.id == session_id && t.worker == WorkerKind::Dsh)
-            .cloned()
-    } else {
-        None
-    };
-
-    let (task_id, worker, target_path, branch_name) = match target_task {
-        Some(mut t) => {
-            t.status = TaskStatus::WaitingApproval;
-            t.unread = true;
-            t.updated_at = Utc::now().to_rfc3339();
-            t.last_output_preview = format!("等待审批：{}", category.label_zh());
-            let tid = t.id.clone();
-            let wk = t.worker;
-            let dir = t.working_dir.clone();
-            let br = t.branch_name.clone();
-            st.upsert_task(t).await;
-            (tid, wk, dir, br)
-        }
-        None => (
-            "chaobot".to_string(),
-            WorkerKind::Dsh,
-            cfg.tools.default_repo_root.clone(),
-            None,
-        ),
-    };
-
-    let apr_id = format!("apr-{}", &Uuid::new_v4().simple().to_string()[..6]);
-    let apr = ApprovalRequest {
-        id: apr_id.clone(),
-        task_id,
-        worker,
-        category,
-        action_label: category.label_zh().into(),
-        target_path,
-        branch_name,
-        command_preview: command_preview.clone(),
-        impact_summary: reason,
-        status: "pending".into(),
-        decided_at: None,
-        note: None,
-        created_at: Utc::now().to_rfc3339(),
-    };
-    st.insert_approval(apr).await;
-    st.push_log(format!(
-        "WARN chaobot::risk_gate — 拦截高风险操作 `{command_preview}` (approval={apr_id})"
-    ))
-    .await;
-
-    let msg = format!(
-        "检测到高风险操作 **{}**，已按安全策略暂停执行，请确认是否放行：",
-        category.label_zh()
-    );
-    st.append_message(ChatMessage {
-        id: format!("a-{}", Uuid::new_v4().simple()),
-        session_id: session_id.to_string(),
-        role: "assistant".into(),
-        source: None,
-        content: msg.clone(),
-        thinking: None,
-        created_at: Utc::now().to_rfc3339(),
-        streaming: None,
-        steps: None,
-        dispatch_task_id: None,
-        approval_id: Some(apr_id),
-        error_card: None,
-    })
-    .await;
-    Some(msg)
-}
-
 async fn clarify_dispatch(st: &Arc<BackendState>, reply: String) -> MasterMessageOutcome {
     append_assistant_reply(st, "chaobot", reply.clone(), None, None).await;
     MasterMessageOutcome::text(reply)
@@ -699,19 +642,25 @@ pub(super) async fn handle_master_message(
     st: Arc<BackendState>,
     input: MasterMessageInput,
 ) -> MasterMessageOutcome {
-    let content = input.content.trim().to_string();
-    if content.is_empty() {
-        return MasterMessageOutcome::text("消息内容不能为空。".into());
+    match accept_master_message(&st, &input).await {
+        Ok(id) => run_master_message(st, input, id).await,
+        Err(err) => MasterMessageOutcome::text(err),
     }
+}
 
+async fn accept_master_message(st: &BackendState, input: &MasterMessageInput) -> Result<String, String> {
+    let content = input.content.trim();
+    if content.is_empty() {
+        return Err("消息内容不能为空。".into());
+    }
     let now = Utc::now().to_rfc3339();
     let user_msg_id = format!("u-{}", Uuid::new_v4().simple());
-    st.append_message(ChatMessage {
+    st.save_message(ChatMessage {
         id: user_msg_id.clone(),
         session_id: "chaobot".into(),
         role: "user".into(),
         source: Some(input.source.into()),
-        content: content.clone(),
+        content: content.to_owned(),
         thinking: None,
         created_at: now,
         streaming: None,
@@ -720,8 +669,16 @@ pub(super) async fn handle_master_message(
         approval_id: None,
         error_card: None,
     })
-    .await;
+    .await?;
+    Ok(user_msg_id)
+}
 
+async fn run_master_message(
+    st: Arc<BackendState>,
+    input: MasterMessageInput,
+    user_msg_id: String,
+) -> MasterMessageOutcome {
+    let content = input.content.trim().to_string();
     if input.worker == Some(WorkerKind::Codex) || super::routing::unsupported_target(&content) {
         return clarify_dispatch(&st, "还未派单。目前仅支持 DSH，请确认后发送「DSH：任务内容」。".into()).await;
     }
@@ -747,7 +704,7 @@ pub(super) async fn handle_master_message(
         )
     );
     if !is_readonly_det {
-        if let Some(msg) = maybe_intercept_high_risk(&st, &cfg, "chaobot", &content).await {
+        if let Some(msg) = maybe_intercept_high_risk(&st, &cfg, "chaobot", &content, input.repo_root.as_deref(), None).await {
             return MasterMessageOutcome {
                 reply: msg,
                 intercepted: true,
@@ -815,7 +772,7 @@ pub(super) async fn handle_master_message(
                 session_hint.as_deref(),
                 &dsh_options,
             )
-            .await;
+            .await.unwrap_or_else(|err| err);
             append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
             MasterMessageOutcome::text(reply)
         }
@@ -987,8 +944,8 @@ pub(super) async fn handle_master_message(
                 resolved_session_title.as_deref(),
                 deliver_files_to_wecom,
             );
-            let task = spawn_worker_task(
-                st,
+            let task = match spawn_worker_task(
+                st.clone(),
                 worker,
                 polished_prompt,
                 repo_root,
@@ -998,7 +955,10 @@ pub(super) async fn handle_master_message(
                 resolved_dsh_options,
                 deliver_files_to_wecom,
             )
-            .await;
+            .await {
+                Ok(task) => task,
+                Err(err) => return clarify_dispatch(&st, err).await,
+            };
             let session_note = if task.native_session_id.is_some() { "，续接原会话" } else { "" };
             let branch_note = task
                 .branch_name
@@ -1035,23 +995,22 @@ pub(super) async fn handle_master_message(
             .await
             {
                 Ok(reply) => {
-                    append_assistant_reply(
-                        &st,
-                        "chaobot",
-                        reply.content.clone(),
-                        reply.thinking,
-                        None,
-                    )
-                    .await;
-                    let st_compact = Arc::clone(&st);
+                    let mut msg = ChatMessage::assistant("chaobot", reply.content.clone());
+                    msg.thinking = reply.thinking;
+                    if let Err(err) = st.finish_turn(&user_msg_id, msg).await {
+                        return MasterMessageOutcome::text(err);
+                    }
+                    let store = st.session_store.clone();
+                    let owner = Arc::downgrade(&st);
                     let cfg_compact = cfg.clone();
                     tokio::spawn(async move {
                         if let zeroclaw_session::CompactionOutcome::Compacted {
                             dropped_messages,
                             tokens_before,
                             tokens_after,
-                        } = maybe_compact_master_session(&cfg_compact, &st_compact.session_store).await
+                        } = maybe_compact_master_session(&cfg_compact, &store).await
                         {
+                            let Some(st_compact) = owner.upgrade() else { return };
                             st_compact
                                 .push_log(format!(
                                     "INFO chaobot::session — ZeroClaw 会话压缩完成：归档 {dropped_messages} 条消息 ({tokens_before} -> {tokens_after} tokens)"
@@ -1061,14 +1020,14 @@ pub(super) async fn handle_master_message(
                     });
                     MasterMessageOutcome {
                         reply: reply.content,
-                        intercepted: false,
+                        intercepted: reply.intercepted,
                         dispatched_task_id: reply.dispatched_task_id,
                         workspace_choices: Vec::new(),
                         outbound_files: reply.outbound_files,
                     }
                 }
                 Err(err_msg) => {
-                    st.append_message(ChatMessage {
+                    if let Err(err) = st.finish_turn(&user_msg_id, ChatMessage {
                         id: format!("e-{}", Uuid::new_v4().simple()),
                         session_id: "chaobot".into(),
                         role: "system".into(),
@@ -1088,7 +1047,9 @@ pub(super) async fn handle_master_message(
                             fix_tab: "model".into(),
                         }),
                     })
-                    .await;
+                    .await {
+                        return MasterMessageOutcome::text(err);
+                    }
                     MasterMessageOutcome::text(err_msg)
                 }
             }
@@ -1117,10 +1078,11 @@ async fn post_session_message(
             worker: body.worker,
             dsh_options: body.dsh_options,
         };
-        let st_bg = Arc::clone(&st);
-        tokio::spawn(async move {
-            let _ = handle_master_message(st_bg, input).await;
-        });
+        let id = match accept_master_message(&st, &input).await {
+            Ok(id) => id,
+            Err(err) => return Json(json!({"ok":false, "message":err})),
+        };
+        tokio::spawn(run_master_message(st, input, id));
         return Json(json!({ "ok": true }));
     }
 
@@ -1137,21 +1099,47 @@ pub(super) async fn continue_dsh_task(
     options: Option<DshOptions>,
 ) -> MasterMessageOutcome {
     let archived = st.dsh_bridge.archived_session_ids().await;
-    let task = st.state.read().await.tasks.iter().find(|t|
-        t.id == session_id && t.worker == WorkerKind::Dsh && !t.archived
-        && !t.native_session_id.as_ref().is_some_and(|id| archived.contains(id))
-    ).cloned();
+    let task = st
+        .state
+        .read()
+        .await
+        .tasks
+        .iter()
+        .find(|t| {
+            t.id == session_id
+                && t.worker == WorkerKind::Dsh
+                && !t.archived
+                && !t
+                    .native_session_id
+                    .as_ref()
+                    .is_some_and(|id| archived.contains(id))
+        })
+        .cloned();
     let Some(mut task) = task else {
         return clarify_dispatch(st, "会话已归档或不存在，请重新派单。".into()).await;
     };
-    if matches!(task.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::WaitingInput | TaskStatus::WaitingApproval | TaskStatus::Paused) {
-        return clarify_dispatch(st, format!("任务 {} 尚未结束，未重复派单。{}", task.id, task.last_output_preview)).await;
+    if let Err(err) = task.check_start() {
+        return clarify_dispatch(st, err).await;
+    }
+    if task.status == TaskStatus::Paused && !task.attempt_id.starts_with("apr-") {
+        return clarify_dispatch(
+            st,
+            format!(
+                "任务 {} 尚未结束，未重复派单。{}",
+                task.id, task.last_output_preview
+            ),
+        )
+        .await;
     }
     if source == "wecom" && (task.native_session_id.is_none() || !st.dsh_bridge.is_connected()) {
-        return clarify_dispatch(st, "未能连接原会话。请检查 DSH 桌面端和桥接，未新建任务。".into()).await;
+        return clarify_dispatch(
+            st,
+            "未能连接原会话。请检查 DSH 桌面端和桥接，未新建任务。".into(),
+        )
+        .await;
     }
     let now = Utc::now().to_rfc3339();
-    st.append_message(ChatMessage {
+    let user = ChatMessage {
         id: format!("u-{}", Uuid::new_v4().simple()),
         session_id: session_id.to_owned(),
         role: "user".into(),
@@ -1164,11 +1152,12 @@ pub(super) async fn continue_dsh_task(
         dispatch_task_id: None,
         approval_id: None,
         error_card: None,
-    })
-    .await;
+    };
 
     let cfg = st.config.read().await.clone();
-    if let Some(reply) = maybe_intercept_high_risk(st, &cfg, session_id, &content).await {
+    if let Some(reply) =
+        maybe_intercept_high_risk(st, &cfg, session_id, &content, None, Some(&user)).await
+    {
         return MasterMessageOutcome {
             reply,
             intercepted: true,
@@ -1179,15 +1168,33 @@ pub(super) async fn continue_dsh_task(
     }
     let deliver_files = crate::backend::routing::wants_wecom_file_delivery(&content);
     let polished = polish_dsh_prompt(&content, Some(&task.title), deliver_files);
-    task.status = TaskStatus::Running;
+    let previous = task.attempt_id.clone();
+    task.begin_attempt();
     task.last_prompt = polished.clone();
     task.deliver_files_to_wecom = deliver_files;
-    task.output_files.clear();
     task.last_output_preview = "正在 DSH 桌面端继续执行…".into();
-    task.updated_at = Utc::now().to_rfc3339();
-    task.error_message = None;
-    st.upsert_task(task.clone()).await;
-    let reply = format!("已续接 {} 的 DSH 会话（{}）。完成后会在这里回复。", task.project_name, task.id);
+    if let Err(err) = st
+        .commit(|state, events| {
+            state.check_session(task.native_session_id.as_deref(), &task.id)?;
+            let current = state
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == task.id && t.attempt_id == previous)
+                .ok_or("任务已更新，未重复派单。")?;
+            current.check_start()?;
+            *current = task.clone();
+            state.record_message(user, events);
+            events.push(WsServerEvent::TaskUpdated { task: task.clone() });
+            Ok(())
+        })
+        .await
+    {
+        return clarify_dispatch(st, err).await;
+    }
+    let reply = format!(
+        "已续接 {} 的 DSH 会话（{}）。完成后会在这里回复。",
+        task.project_name, task.id
+    );
     start_worker(st.clone(), task, polished, options);
     MasterMessageOutcome {
         reply,
@@ -1205,21 +1212,10 @@ async fn append_assistant_reply(
     thinking: Option<String>,
     dispatch_task_id: Option<String>,
 ) {
-    st.append_message(ChatMessage {
-        id: format!("a-{}", Uuid::new_v4().simple()),
-        session_id: session_id.to_string(),
-        role: "assistant".into(),
-        source: None,
-        content,
-        thinking,
-        created_at: Utc::now().to_rfc3339(),
-        streaming: None,
-        steps: None,
-        dispatch_task_id,
-        approval_id: None,
-        error_card: None,
-    })
-    .await;
+    let mut msg = ChatMessage::assistant(session_id, content);
+    msg.thinking = thinking;
+    msg.dispatch_task_id = dispatch_task_id;
+    st.append_message(msg).await;
 }
 
 fn normalize_workspace_key(raw: &str) -> String {
@@ -2033,6 +2029,9 @@ async fn build_dsh_options_reply(st: &Arc<BackendState>, session_hint: Option<&s
 
 pub(super) struct ToolExecOutcome {
     pub text: String,
+    pub summary: String,
+    pub status: &'static str,
+    pub intercepted: bool,
     pub dispatched_task_id: Option<String>,
     pub outbound_file: Option<std::path::PathBuf>,
 }
@@ -2040,10 +2039,17 @@ pub(super) struct ToolExecOutcome {
 impl ToolExecOutcome {
     fn text(text: String) -> Self {
         Self {
+            summary: "查询已返回".into(),
+            status: "done",
+            intercepted: false,
             text,
             dispatched_task_id: None,
             outbound_file: None,
         }
+    }
+
+    fn error(text: String) -> Self {
+        Self { status: "error", summary: "未确认成功".into(), ..Self::text(text) }
     }
 }
 
@@ -2083,7 +2089,8 @@ pub(super) async fn execute_supervisor_tool(
             let ws = opt_str("workspace");
             let q = format!("查看 DSH 对话 {}", session.as_deref().unwrap_or("最近一条"));
             let text = match fetch_workspace_context_markdown(st, ws.as_deref(), session.as_deref(), &q).await {
-                Ok(md) | Err(md) => md,
+                Ok(md) => md,
+                Err(err) => return ToolExecOutcome::error(err),
             };
             ToolExecOutcome::text(text)
         }
@@ -2101,26 +2108,23 @@ pub(super) async fn execute_supervisor_tool(
                 agent_teams: args["agent_teams"].as_bool(),
             };
             if raw_opts.is_empty() {
-                return ToolExecOutcome::text(
+                return ToolExecOutcome::error(
                     "未提供任何要修改的配置项（model / reasoning_effort / permission / agent_teams）。".into(),
                 );
             }
-            ToolExecOutcome::text(
-                apply_dsh_session_options_reply(st, ws.as_deref(), session.as_deref(), &raw_opts)
-                    .await,
-            )
+            match apply_dsh_session_options_reply(st, ws.as_deref(), session.as_deref(), &raw_opts).await {
+                Ok(text) => ToolExecOutcome {
+                    summary: "DSH 已确认设置".into(),
+                    ..ToolExecOutcome::text(text)
+                },
+                Err(err) => ToolExecOutcome::error(err),
+            }
         }
         "dsh_dispatch_or_resume" => {
             let Some(prompt) = opt_str("prompt") else {
-                return ToolExecOutcome::text("缺少 prompt 参数，未派单。".into());
+                return ToolExecOutcome::error("缺少 prompt 参数，未派单。".into());
             };
             let cfg = st.config.read().await.clone();
-            if let Some(msg) = maybe_intercept_high_risk(st, &cfg, "chaobot", &prompt).await {
-                return ToolExecOutcome::text(format!("高风险拦截：{msg}"));
-            }
-            if !st.dsh_bridge.is_connected() {
-                return ToolExecOutcome::text("还未派单。DSH 桌面端尚未连接。".into());
-            }
             let ws_hint = opt_str("workspace");
             let session_hint = opt_str("session");
             let deliver_files = args["deliver_files_to_wecom"].as_bool().unwrap_or(false);
@@ -2133,7 +2137,7 @@ pub(super) async fn execute_supervisor_tool(
             let resolved_opts = if !raw_opts.is_empty() {
                 let catalog = match st.dsh_bridge.fetch_options_catalog().await {
                     Ok(c) => c,
-                    Err(e) => return ToolExecOutcome::text(format!("还未派单。{e}")),
+                    Err(e) => return ToolExecOutcome::error(format!("还未派单。{e}")),
                 };
                 match catalog.resolve_options(
                     raw_opts.model.as_deref(),
@@ -2142,7 +2146,7 @@ pub(super) async fn execute_supervisor_tool(
                     raw_opts.agent_teams,
                 ) {
                     Ok(o) => Some(o),
-                    Err(e) => return ToolExecOutcome::text(format!("还未派单。{e}")),
+                    Err(e) => return ToolExecOutcome::error(format!("还未派单。{e}")),
                 }
             } else {
                 None
@@ -2153,7 +2157,7 @@ pub(super) async fn execute_supervisor_tool(
                 None => None,
             };
             if session_hint.is_some() && resolved_session.is_none() {
-                return ToolExecOutcome::text(
+                return ToolExecOutcome::error(
                     "还未派单。未找到指定 DSH 会话，请先调用 dsh_list_sessions 确认会话 ID。".into(),
                 );
             }
@@ -2172,8 +2176,19 @@ pub(super) async fn execute_supervisor_tool(
                 &cfg.tools.default_repo_root,
             ) {
                 Ok(p) => p,
-                Err(e) => return ToolExecOutcome::text(e),
+                Err(e) => return ToolExecOutcome::error(e),
             };
+            if let Some(msg) = maybe_intercept_high_risk(st, &cfg, "chaobot", &prompt, Some(&repo_root), None).await {
+                return ToolExecOutcome {
+                    status: "blocked",
+                    summary: "高风险操作已拦截，未派单".into(),
+                    intercepted: true,
+                    ..ToolExecOutcome::text(msg)
+                };
+            }
+            if !st.dsh_bridge.is_connected() {
+                return ToolExecOutcome::error("还未派单。DSH 桌面端尚未连接。".into());
+            }
             let polished = polish_dsh_prompt(&prompt, resolved_title.as_deref(), deliver_files);
             let options_note = resolved_opts
                 .as_ref()
@@ -2181,7 +2196,7 @@ pub(super) async fn execute_supervisor_tool(
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("，配置：{s}"))
                 .unwrap_or_default();
-            let task = spawn_worker_task(
+            let task = match spawn_worker_task(
                 Arc::clone(st),
                 WorkerKind::Dsh,
                 polished,
@@ -2192,7 +2207,10 @@ pub(super) async fn execute_supervisor_tool(
                 resolved_opts,
                 deliver_files,
             )
-            .await;
+            .await {
+                Ok(task) => task,
+                Err(err) => return ToolExecOutcome::error(err),
+            };
             let session_note = if task.native_session_id.is_some() { "，续接原会话" } else { "" };
             let file_note = if deliver_files { "，完成后自动回传文件" } else { "" };
             ToolExecOutcome {
@@ -2200,13 +2218,16 @@ pub(super) async fn execute_supervisor_tool(
                     "已真实派发给 DSH 桌面端：任务 `{}` · 工作区 `{}`{session_note}{options_note}{file_note}。",
                     task.id, task.project_name
                 ),
+                summary: format!("已派单 {}，执行结果见任务", task.id),
+                status: "done",
+                intercepted: false,
                 dispatched_task_id: Some(task.id),
                 outbound_file: None,
             }
         }
         "wecom_send_file" => {
             let Some(fp) = opt_str("file_path") else {
-                return ToolExecOutcome::text("缺少 file_path 参数。".into());
+                return ToolExecOutcome::error("缺少 file_path 参数。".into());
             };
             let ws = opt_str("workspace");
             match resolve_local_file_for_wecom(st, &fp, ws.as_deref()).await {
@@ -2214,8 +2235,11 @@ pub(super) async fn execute_supervisor_tool(
                     text: format!("已加入企业微信文件发送队列：{}", path.display()),
                     dispatched_task_id: None,
                     outbound_file: Some(path),
+                    summary: "已选取文件，送达待确认".into(),
+                    status: "done",
+                    intercepted: false,
                 },
-                Err(err) => ToolExecOutcome::text(err),
+                Err(err) => ToolExecOutcome::error(err),
             }
         }
         "memory_store" => {
@@ -2225,12 +2249,17 @@ pub(super) async fn execute_supervisor_tool(
                 .as_deref()
                 .map(MemoryCategory::parse)
                 .unwrap_or(MemoryCategory::Core);
-            let text = match st.memory.store(&key, &content, cat, None).await {
-                Ok(id) if !id.is_empty() => format!("已保存长期记忆 ({id}): [{key}] {content}"),
-                Ok(_) => "记忆内容为空，未保存。".into(),
-                Err(e) => format!("保存记忆失败：{e}"),
-            };
-            ToolExecOutcome::text(text)
+            if !st.memory_durable {
+                return ToolExecOutcome::error("记忆数据库不可用，未保存。".into());
+            }
+            match st.memory.store(&key, &content, cat, None).await {
+                Ok(id) if !id.is_empty() => ToolExecOutcome {
+                    summary: format!("已保存记忆 {id}"),
+                    ..ToolExecOutcome::text(format!("已保存长期记忆 ({id})"))
+                },
+                Ok(_) => ToolExecOutcome::error("记忆内容为空，未保存。".into()),
+                Err(e) => ToolExecOutcome::error(format!("保存记忆失败：{e}")),
+            }
         }
         "memory_recall" => {
             let query = opt_str("query").unwrap_or_default();
@@ -2242,7 +2271,7 @@ pub(super) async fn execute_supervisor_tool(
                     .map(|e| format!("- [{}] {}: {}", e.category.as_str(), e.key, e.content))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                Err(e) => format!("检索记忆失败：{e}"),
+                Err(e) => return ToolExecOutcome::error(format!("检索记忆失败：{e}")),
             };
             ToolExecOutcome::text(text)
         }
@@ -2259,11 +2288,11 @@ pub(super) async fn execute_supervisor_tool(
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
-                Err(e) => format!("检索历史对话失败：{e}"),
+                Err(e) => return ToolExecOutcome::error(format!("检索历史对话失败：{e}")),
             };
             ToolExecOutcome::text(text)
         }
-        other => ToolExecOutcome::text(format!("未知工具：{other}")),
+        other => ToolExecOutcome::error(format!("未知工具：{other}")),
     }
 }
 
@@ -2272,13 +2301,13 @@ async fn apply_dsh_session_options_reply(
     workspace_hint: Option<&str>,
     session_hint: Option<&str>,
     raw_opts: &crate::backend::routing::RouterDshOptions,
-) -> String {
+) -> Result<String, String> {
     if !st.dsh_bridge.is_connected() {
-        return "DSH 桌面端尚未连接，无法修改会话设置。".into();
+        return Err("DSH 桌面端尚未连接，无法修改会话设置。".into());
     }
     let catalog = match st.dsh_bridge.fetch_options_catalog().await {
         Ok(c) => c,
-        Err(err) => return err,
+        Err(err) => return Err(err),
     };
     let resolved_opts = match catalog.resolve_options(
         raw_opts.model.as_deref(),
@@ -2287,7 +2316,7 @@ async fn apply_dsh_session_options_reply(
         raw_opts.agent_teams,
     ) {
         Ok(o) => o,
-        Err(err) => return err,
+        Err(err) => return Err(err),
     };
     let (workspaces, sessions) = effective_workspaces(st).await;
     let target = if let Some(hint) = session_hint.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2308,13 +2337,13 @@ async fn apply_dsh_session_options_reply(
         })
     };
     let Some(target) = target else {
-        return "未找到要修改设置的 DSH 会话，请指明会话名称或先发起一个任务。".into();
+        return Err("未找到要修改设置的 DSH 会话，请指明会话名称或先发起一个任务。".into());
     };
     if let Err(err) = st.dsh_bridge.apply_options(&target.session_id, &resolved_opts).await {
-        return format!("修改 DSH 会话 `{}` 设置失败：{err}", target.session_id);
+        return Err(format!("修改 DSH 会话 `{}` 设置失败：{err}", target.session_id));
     }
     let summary = format_dsh_options_summary(&resolved_opts);
-    format!("已为 DSH 会话 `{}` 应用设置：{summary}。", target.session_id)
+    Ok(format!("已为 DSH 会话 `{}` 应用设置：{summary}。", target.session_id))
 }
 
 async fn build_workspaces_reply(st: &Arc<BackendState>) -> String {
@@ -2774,7 +2803,14 @@ pub(super) async fn post_dispatch_task(
         false,
     )
     .await;
-    Json(task).into_response()
+    match task {
+        Ok(task) => Json(task).into_response(),
+        Err(err) => conflict(err),
+    }
+}
+
+fn conflict(message: impl Into<String>) -> Response {
+    (StatusCode::CONFLICT, Json(json!({"ok": false, "message":message.into()}))).into_response()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2788,13 +2824,25 @@ async fn spawn_worker_task(
     source: &str,
     options: Option<DshOptions>,
     deliver_files_to_wecom: bool,
-) -> WorkerTask {
-    let id = {
-        let mut guard = st.state.write().await;
-        let num = guard.task_counter;
-        guard.task_counter += 1;
-        format!("t-{num}")
-    };
+) -> Result<WorkerTask, String> {
+    let bound_session = native_session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // This is the common boundary for HTTP, router-generated prompts and model tools.
+    let cfg = st.config.read().await.clone();
+    if cfg.safety.require_high_risk_approval {
+        if let RiskAssessment::HighRisk { category, .. } = assess_input(&prompt) {
+            if cfg.safety.high_risk_actions.contains(&category) {
+                return Err("高风险操作未派发，请通过主对话提交具体命令并审批。".into());
+            }
+        }
+    }
+    let id = st.commit(|state, _| {
+        state.check_session(bound_session.as_deref(), "")?;
+        let id = format!("t-{}", state.task_counter);
+        state.task_counter += 1;
+        Ok(id)
+    }).await?;
 
     let (working_dir, worktree_path, branch_name) =
         prepare_workspace(&repo_root, &id, isolate).await;
@@ -2809,12 +2857,11 @@ async fn spawn_worker_task(
     } else {
         prompt.clone()
     };
-    let bound_session = native_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
     let now = Utc::now().to_rfc3339();
     let task = WorkerTask {
+        dsh_receipt: None,
+        attempt_id: Uuid::new_v4().to_string(),
+        needs_review: false,
         id: id.clone(),
         title,
         worker,
@@ -2848,8 +2895,7 @@ async fn spawn_worker_task(
         updated_at: now.clone(),
     };
 
-    st.upsert_task(task.clone()).await;
-    st.add_activity(ActivityEvent {
+    let activity = ActivityEvent {
         id: format!("act-{}", Uuid::new_v4().simple()),
         kind: "dispatch".into(),
         title: format!("派发任务 {id} 至 {}", worker.display_name()),
@@ -2857,11 +2903,10 @@ async fn spawn_worker_task(
         session_id: Some(id.clone()),
         worker: Some(worker),
         timestamp: now.clone(),
-    })
-    .await;
+    };
 
     // Seed initial user turn inside worker thread
-    st.append_message(ChatMessage {
+    let user = ChatMessage {
         id: format!("wu-{}", Uuid::new_v4().simple()),
         session_id: id.clone(),
         role: "user".into(),
@@ -2874,8 +2919,7 @@ async fn spawn_worker_task(
         dispatch_task_id: None,
         approval_id: None,
         error_card: None,
-    })
-    .await;
+    };
 
     // Post inline dispatch card inside ChaoBot master stream
     let session_note = bound_session
@@ -2886,7 +2930,7 @@ async fn spawn_worker_task(
         .as_ref()
         .map(|b| format!("，分支 `{b}`"))
         .unwrap_or_default();
-    st.append_message(ChatMessage {
+    let ack = ChatMessage {
         id: format!("ack-{}", Uuid::new_v4().simple()),
         session_id: "chaobot".into(),
         role: "assistant".into(),
@@ -2902,11 +2946,19 @@ async fn spawn_worker_task(
         dispatch_task_id: Some(id.clone()),
         approval_id: None,
         error_card: None,
-    })
-    .await;
+    };
+    st.commit(|state, events| {
+        state.check_session(bound_session.as_deref(), "")?;
+        state.tasks.insert(0, task.clone());
+        events.push(WsServerEvent::TaskUpdated { task: task.clone() });
+        state.record_activity(activity, events);
+        state.record_message(user, events);
+        state.record_message(ack, events);
+        Ok(())
+    }).await?;
 
     start_worker(st, task.clone(), prompt, options);
-    task
+    Ok(task)
 }
 
 fn start_worker(st: Arc<BackendState>, task: WorkerTask, prompt: String, options: Option<DshOptions>) {
@@ -2916,7 +2968,7 @@ fn start_worker(st: Arc<BackendState>, task: WorkerTask, prompt: String, options
 
 async fn run_worker_in_background(
     st: Arc<BackendState>,
-    mut task: WorkerTask,
+    task: WorkerTask,
     prompt: String,
     options: Option<DshOptions>,
     route: Option<super::questions::Route>,
@@ -2931,16 +2983,31 @@ async fn run_worker_in_background(
         task.native_session_id.as_deref(),
         cfg.safety.turn_timeout_secs,
         options.as_ref(),
-        Some((&st, &task.id, route.as_ref())),
+        Some((&st, &task.id, &task.attempt_id, route.as_ref())),
     ).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
-    if let Some(current) = st.state.read().await.tasks.iter().find(|t| t.id == task.id) {
-        if current.status == TaskStatus::Cancelled { return; }
-        task.archived = current.archived;
-        task.native_session_id = current.native_session_id.clone();
+    // A modern stream is a wake-up hint. A lost prompt acknowledgement can
+    // also leave a durable request, so take this path even on transport errors.
+    if st.state.read().await.tasks.iter().any(|current| {
+        current.id == task.id && current.attempt_id == task.attempt_id && current.can_reconcile()
+    }) {
+        super::dsh_receipts::watch(&st, &task);
+        return;
     }
-    match res {
+    let _ = finish_worker(&st, task, res, elapsed_ms).await;
+}
+
+pub(super) async fn finish_worker(
+    st: &BackendState,
+    mut task: WorkerTask,
+    res: Result<super::dsh_bridge::DshTurnOutcome, String>,
+    elapsed_ms: u64,
+) -> Result<(), String> {
+    if let Some(receipt) = &mut task.dsh_receipt {
+        receipt.reconciling = false;
+    }
+    let (message, activity, report) = match res {
         Ok(out) => {
             let (diff_summary, diff_patch) = collect_git_diff(&task.working_dir).await;
             let detected_files = extract_output_files(&out.reply, &task.working_dir, &st.data_dir);
@@ -2952,6 +3019,7 @@ async fn run_worker_in_background(
             };
             task.native_session_id = Some(out.session_id.clone());
             task.status = TaskStatus::Completed;
+            task.error_message = None;
             task.unread = true;
             task.updated_at = Utc::now().to_rfc3339();
             task.diff_summary = diff_summary.clone();
@@ -2968,9 +3036,7 @@ async fn run_worker_in_background(
                 .chars()
                 .take(80)
                 .collect();
-            st.upsert_task(task.clone()).await;
-
-            st.append_message(ChatMessage {
+            let message = ChatMessage {
                 id: format!("wa-{}", Uuid::new_v4().simple()),
                 session_id: task.id.clone(),
                 role: "assistant".into(),
@@ -2982,10 +3048,19 @@ async fn run_worker_in_background(
                 steps: Some(vec![ExecutionStep {
                     id: format!("st-{}", Uuid::new_v4().simple()),
                     tool: task.worker.display_name().into(),
-                    summary: format!(
-                        "在 {} 会话 {} 完成执行 ({})", task.worker.display_name(),
-                        out.session_id, task.working_dir
-                    ),
+                    // Keep the proof with this reply even after a new attempt
+                    // replaces the task's current receipt.
+                    summary: match task.dsh_receipt.as_ref().and_then(|r| r.proof.as_ref().map(|p| (r, p))) {
+                        Some((r, p)) => format!(
+                            "DSH 会话 {} · 请求 {} · 第 {}–{} 轮 · 日志 {}–{} · 工具回执 {} 条",
+                            r.session_id, r.request_id, p.first_turn, p.final_turn, p.request_seq,
+                            p.end_seq, p.tool_results
+                        ),
+                        None => format!(
+                            "在 {} 会话 {} 完成执行 ({})", task.worker.display_name(),
+                            out.session_id, task.working_dir
+                        ),
+                    },
                     duration_ms: elapsed_ms,
                     status: "done".into(),
                     output: None,
@@ -2993,10 +3068,9 @@ async fn run_worker_in_background(
                 dispatch_task_id: None,
                 approval_id: None,
                 error_card: None,
-            })
-            .await;
+            };
 
-            st.add_activity(ActivityEvent {
+            let activity = ActivityEvent {
                 id: format!("act-{}", Uuid::new_v4().simple()),
                 kind: "completed".into(),
                 title: format!("任务 {} 执行完成", task.id),
@@ -3006,24 +3080,17 @@ async fn run_worker_in_background(
                 session_id: Some(task.id.clone()),
                 worker: Some(task.worker),
                 timestamp: Utc::now().to_rfc3339(),
-            })
-            .await;
+            };
 
             let diff_note = diff_summary
                 .as_deref()
                 .map(|d| format!(" · 变更：{d}"))
                 .unwrap_or_default();
-            append_assistant_reply(
-                &st,
-                "chaobot",
-                format!(
-                    "任务 `{}`（工作区 `{}`）已完成{diff_note}。\n\n{}",
-                    task.id, task.project_name, final_reply
-                ),
-                None,
-                Some(task.id.clone()),
-            )
-            .await;
+            let report = format!(
+                "任务 `{}`（工作区 `{}`）已完成{diff_note}。\n\n{}",
+                task.id, task.project_name, final_reply
+            );
+            (message, Some(activity), report)
         }
         Err(err_msg) => {
             task.status = TaskStatus::Failed;
@@ -3031,9 +3098,7 @@ async fn run_worker_in_background(
             task.error_message = Some(err_msg.clone());
             task.last_output_preview = err_msg.clone();
             task.updated_at = Utc::now().to_rfc3339();
-            st.upsert_task(task.clone()).await;
-
-            st.append_message(ChatMessage {
+            let message = ChatMessage {
                 id: format!("we-{}", Uuid::new_v4().simple()),
                 session_id: task.id.clone(),
                 role: "system".into(),
@@ -3052,208 +3117,221 @@ async fn run_worker_in_background(
                     fix_label: format!("检查 {}", task.worker.display_name()),
                     fix_tab: "tools".into(),
                 }),
-            })
-            .await;
-
-            let short_err: String = err_msg.chars().take(180).collect();
-            append_assistant_reply(
-                &st,
-                "chaobot",
-                format!(
-                    "任务 `{}`（工作区 `{}`）执行失败：{short_err}",
-                    task.id, task.project_name
-                ),
-                None,
-                Some(task.id.clone()),
-            )
-            .await;
+            };
+            let status = if task.dsh_receipt.is_some() { "无法确认 DSH 结果" } else { "执行失败" };
+            let report = format!("任务 `{}`（工作区 `{}`）{status}：{}",
+                task.id, task.project_name, err_msg.chars().take(180).collect::<String>());
+            (message, None, report)
         }
+    };
+
+    let result = st.commit(|state, events| {
+        // Diff collection may have raced a cancellation or a newer attempt.
+        let current = state.current_attempt(&task.id, &task.attempt_id)?;
+        let mut report = ChatMessage::assistant("chaobot", report);
+        if task.status == TaskStatus::Failed && current.native_session_id.is_some() {
+            task.native_session_id = current.native_session_id.clone();
+            task.interrupt(&task.last_output_preview.clone());
+            report.content.push_str("。执行结果待核对，未自动重试。");
+        }
+        report.dispatch_task_id = Some(task.id.clone());
+        *current = task.clone();
+        events.push(WsServerEvent::TaskUpdated { task });
+        state.record_message(message, events);
+        if let Some(activity) = activity {
+            state.record_activity(activity, events);
+        }
+        state.record_message(report, events);
+        Ok(())
+    }).await;
+    if let Err(err) = &result {
+        st.push_log(format!("WARN chaobot::worker — 未提交本轮回执：{err}")).await;
     }
+    result
 }
 
 #[derive(Deserialize)]
-struct ControlTaskBody {
+#[serde(rename_all = "camelCase")]
+pub(super) struct ControlTaskBody {
     action: String,
+    attempt_id: Option<String>,
 }
 
-async fn post_control_task(
+pub(super) async fn post_control_task(
     State(st): State<Arc<BackendState>>,
     Path(task_id): Path<String>,
     Json(body): Json<ControlTaskBody>,
-) -> impl IntoResponse {
-    let task_opt = st
-        .state
-        .read()
-        .await
-        .tasks
-        .iter()
-        .find(|t| t.id == task_id && t.worker == WorkerKind::Dsh)
-        .cloned();
-
-    let Some(mut task) = task_opt else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false }))).into_response();
-    };
-
-    if matches!(task.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::WaitingInput | TaskStatus::WaitingApproval)
-        && body.action != "cancel"
-    {
-        return (StatusCode::CONFLICT, Json(json!({"ok": false, "message":"任务尚未结束，暂时只能取消。"}))).into_response();
-    }
-    let now = Utc::now().to_rfc3339();
-    match body.action.as_str() {
-        "pause" => {
-            task.status = TaskStatus::Paused;
-            task.last_output_preview = "任务已暂停".into();
-        }
-        "cancel" => {
-            if let Some(sid) = task.native_session_id.as_deref().filter(|_| task.worker == WorkerKind::Dsh) {
-                let _ = st.dsh_bridge.session_cancel(sid).await;
+) -> Response {
+    let action = body.action.as_str();
+    let cfg = st.config.read().await.clone();
+    let result = st
+        .commit(|state, events| {
+            let index = state
+                .tasks
+                .iter()
+                .position(|t| t.id == task_id && t.worker == WorkerKind::Dsh)
+                .ok_or("未找到任务")?;
+            let task = &state.tasks[index];
+            if body
+                .attempt_id
+                .as_ref()
+                .is_some_and(|id| id != &task.attempt_id)
+            {
+                return Err("任务已更新，请刷新后核对。".into());
             }
-            task.status = TaskStatus::Cancelled;
-            task.last_output_preview = "任务已取消".into();
-        }
-        "archive" => {
-            task.archived = true;
-        }
-        "unarchive" => {
-            task.archived = false;
+            if task.active() && action != "cancel" {
+                return Err("任务尚未结束，暂时只能取消。".into());
+            }
+            if state.approvals.values().any(|a| {
+                a.task_id == task_id
+                    && (a.status == "pending" || a.execution == Some(ApprovalExecution::Running))
+            }) {
+                return Err(
+                    "请在本机审批卡处理请求。已放行的命令不能通过取消 DSH 任务撤回。".into(),
+                );
+            }
+            if matches!(action, "retry" | "resume") {
+                task.check_start()?;
+                state.check_session(task.native_session_id.as_deref(), &task.id)?;
+                if state.approvals.contains_key(&task.attempt_id)
+                    || !matches!(
+                        (action, task.status),
+                        ("retry", TaskStatus::Failed | TaskStatus::Cancelled)
+                            | ("resume", TaskStatus::Paused)
+                    )
+                {
+                    return Err("此状态不能重放原提示词，请提交新的指令。".into());
+                }
+                if let RiskAssessment::HighRisk { category, .. } = assess_input(&task.last_prompt) {
+                    if cfg.safety.require_high_risk_approval
+                        && cfg.safety.high_risk_actions.contains(&category)
+                    {
+                        return Err("该指令需要重新审批，请通过对话提交。".into());
+                    }
+                }
+            }
+            let task = &mut state.tasks[index];
+            let detach = task.reconciling();
+            match action {
+                "acknowledge" if task.needs_review && body.attempt_id.is_some() => {
+                    task.needs_review = false;
+                    task.last_output_preview = "已人工核对，未重发指令。可指定后续步骤。".into();
+                }
+                "pause"
+                    if !task.needs_review
+                        && matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) =>
+                {
+                    task.status = TaskStatus::Paused;
+                    task.last_output_preview = "任务已暂停".into();
+                }
+                "cancel" if task.active() => {
+                    task.status = TaskStatus::Cancelled;
+                    if let Some(receipt) = &mut task.dsh_receipt {
+                        receipt.reconciling = false;
+                    }
+                    task.needs_review = task.native_session_id.is_some();
+                    task.last_output_preview =
+                        "已停止本机跟踪，远端执行结果请在原会话核对。".into();
+                }
+                "archive" => task.archived = true,
+                "unarchive" => task.archived = false,
+                "cleanup_worktree" if !task.needs_review && task.worktree_path.is_some() => {}
+                "resume" | "retry" => {
+                    task.begin_attempt();
+                    task.last_output_preview =
+                        format!("正在 {} 重新执行任务…", task.worker.display_name());
+                }
+                _ => return Err("当前任务不允许此操作，请核对执行状态。".into()),
+            }
+            task.updated_at = Utc::now().to_rfc3339();
+            let task = task.clone();
+            events.push(WsServerEvent::TaskUpdated { task: task.clone() });
+            if action == "acknowledge" {
+                state.record_message(
+                    ChatMessage::assistant(&task.id, task.last_output_preview.clone()),
+                    events,
+                );
+            }
+            Ok((task, detach))
+        })
+        .await;
+    let (mut task, detach) = match result {
+        Ok(task) => task,
+        Err(err) => return conflict(err),
+    };
+    match action {
+        "retry" | "resume" => start_worker(st, task.clone(), task.last_prompt.clone(), None),
+        // Reconciliation only observes the original request. The session may
+        // now be owned by another DSH turn, so never cancel it on detach.
+        "cancel" if detach => {}
+        "cancel" => {
+            if let Some(sid) = task.native_session_id.as_deref() {
+                if let Err(err) = st.dsh_bridge.session_cancel(sid, task.dsh_receipt.as_ref()).await {
+                    st.push_log(format!(
+                        "WARN chaobot::worker — {} 远端取消未确认：{err}",
+                        task.id
+                    ))
+                    .await;
+                }
+            }
         }
         "cleanup_worktree" => {
-            if let Some(wt) = task.worktree_path.clone() {
-                let _ = cleanup_worktree(&task.repo_root, &wt).await;
-                task.worktree_path = None;
-                task.last_output_preview = "隔离 git worktree 已清理释放".into();
+            if let Some(path) = &task.worktree_path {
+                if let Err(err) = cleanup_worktree(&task.repo_root, path).await {
+                    return conflict(err);
+                }
+                let updated = st
+                    .commit(|state, events| {
+                        let current = state
+                            .tasks
+                            .iter_mut()
+                            .find(|t| t.id == task.id && t.attempt_id == task.attempt_id)
+                            .ok_or("任务已更新")?;
+                        current.worktree_path = None;
+                        current.last_output_preview = "隔离 git worktree 已清理释放".into();
+                        events.push(WsServerEvent::TaskUpdated {
+                            task: current.clone(),
+                        });
+                        Ok(current.clone())
+                    })
+                    .await;
+                task = match updated {
+                    Ok(updated) => updated,
+                    Err(err) => return conflict(err),
+                };
             }
-        }
-        "resume" | "retry" => {
-            task.status = TaskStatus::Running;
-            task.last_output_preview = format!("正在 {} 重新执行任务…", task.worker.display_name());
-            task.updated_at = now.clone();
-            st.upsert_task(task.clone()).await;
-            let prompt = task.last_prompt.clone();
-            start_worker(st, task.clone(), prompt, None);
-            return Json(task).into_response();
         }
         _ => {}
     }
-
-    task.updated_at = now;
-    st.upsert_task(task.clone()).await;
     Json(task).into_response()
 }
 
 #[derive(Deserialize)]
-struct ApprovalDecisionBody {
+pub(super) struct ApprovalDecisionBody {
     decision: String,
     note: Option<String>,
 }
 
-async fn post_approval_decision(
+pub(super) async fn post_approval_decision(
     State(st): State<Arc<BackendState>>,
-    Path(approval_id): Path<String>,
+    Path(id): Path<String>,
     Json(body): Json<ApprovalDecisionBody>,
-) -> impl IntoResponse {
-    let apr_opt = {
-        let mut guard = st.state.write().await;
-        if let Some(apr) = guard.approvals.get_mut(&approval_id) {
-            if apr.status != "pending" {
-                return Json(json!({ "ok": true, "alreadyResolved": true }));
-            }
-            apr.status = body.decision.clone();
-            apr.decided_at = Some(Utc::now().to_rfc3339());
-            apr.note = body.note.clone().filter(|s| !s.trim().is_empty());
-            Some(apr.clone())
-        } else {
-            None
+) -> Response {
+    let approved = match body.decision.as_str() {
+        "approved" => true,
+        "rejected" => false,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"message":"审批决策无效"})),
+            )
+                .into_response()
         }
     };
-
-    let Some(apr) = apr_opt else {
-        return Json(json!({ "ok": false, "message": "未找到对应的审批记录" }));
-    };
-
-    st.persist_state().await;
-    let _ = st
-        .events_tx
-        .send(WsServerEvent::ApprovalResolved { approval: apr.clone() });
-
-    let approved = body.decision == "approved";
-    st.push_log(format!(
-        "INFO chaobot::audit — 审批 {} 决策：{} ({})",
-        apr.id,
-        if approved { "同意执行" } else { "拒绝拦截" },
-        apr.command_preview
-    ))
-    .await;
-
-    let target_task = st
-        .state
-        .read()
-        .await
-        .tasks
-        .iter()
-        .find(|t| t.id == apr.task_id)
-        .cloned();
-    if let Some(mut task) = target_task {
-        task.status = if approved {
-            TaskStatus::Running
-        } else {
-            TaskStatus::Paused
-        };
-        task.updated_at = Utc::now().to_rfc3339();
-        task.last_output_preview = if approved {
-            format!("已放行执行 {}", apr.action_label)
-        } else {
-            format!("已拒绝拦截 {}", apr.action_label)
-        };
-        st.upsert_task(task).await;
+    match super::approval::decide(st, id, approved, body.note).await {
+        Ok(already) => Json(json!({"ok":true,"alreadyResolved":already})).into_response(),
+        Err(err) => conflict(err),
     }
-
-    if approved {
-        let st_bg = st.clone();
-        let apr_bg = apr.clone();
-        tokio::spawn(async move {
-            let result =
-                run_approved_shell_command(&apr_bg.command_preview, &apr_bg.target_path).await;
-            let task = st_bg.state.read().await.tasks.iter()
-                .find(|t| t.id == apr_bg.task_id && t.status == TaskStatus::Running).cloned();
-            if let Some(mut task) = task {
-                task.status = if result.is_ok() { TaskStatus::Completed } else { TaskStatus::Failed };
-                task.updated_at = Utc::now().to_rfc3339();
-                task.last_output_preview = if result.is_ok() { "已执行审批命令" } else { "审批命令执行失败" }.into();
-                st_bg.upsert_task(task).await;
-            }
-            let reply_text = match result {
-                Ok(out) => format!(
-                    "已按你的审批放行并执行完成：\n\n`{}`\n\n输出摘要：{}",
-                    apr_bg.command_preview,
-                    out.chars().take(600).collect::<String>()
-                ),
-                Err(err) => format!(
-                    "已放行但命令返回异常：`{}`\n\n原因：{}",
-                    apr_bg.command_preview, err
-                ),
-            };
-            st_bg
-                .append_message(ChatMessage {
-                    id: format!("ap-{}", Uuid::new_v4().simple()),
-                    session_id: apr_bg.task_id.clone(),
-                    role: "assistant".into(),
-                    source: None,
-                    content: reply_text,
-                    thinking: None,
-                    created_at: Utc::now().to_rfc3339(),
-                    streaming: None,
-                    steps: None,
-                    dispatch_task_id: None,
-                    approval_id: None,
-                    error_card: None,
-                })
-                .await;
-        });
-    }
-
-    Json(json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]
@@ -3287,15 +3365,19 @@ async fn post_create_routine(
         last_summary: "尚未运行，点击「立即执行」可立即验证。".into(),
         next_run_label: body.cron_label,
     };
+    match st
+        .commit(|state, events| {
+            state.routines.insert(0, item.clone());
+            events.push(WsServerEvent::RoutineUpdated {
+                routine: item.clone(),
+            });
+            Ok(())
+        })
+        .await
     {
-        let mut guard = st.state.write().await;
-        guard.routines.insert(0, item.clone());
+        Ok(()) => Json(item).into_response(),
+        Err(err) => conflict(err),
     }
-    st.persist_state().await;
-    let _ = st
-        .events_tx
-        .send(WsServerEvent::RoutineUpdated { routine: item.clone() });
-    Json(item)
 }
 
 #[derive(Deserialize)]
@@ -3308,26 +3390,26 @@ async fn post_toggle_routine(
     Path(id): Path<String>,
     Json(body): Json<ToggleRoutineBody>,
 ) -> impl IntoResponse {
-    let updated = {
-        let mut guard = st.state.write().await;
-        guard.routines.iter_mut().find(|r| r.id == id).map(|r| {
+    match st
+        .commit(|state, events| {
+            let r = state
+                .routines
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or("找不到例行任务")?;
             r.enabled = body.enabled;
             r.next_run_label = if body.enabled {
                 r.cron_label.clone()
             } else {
                 "已暂停".into()
             };
-            r.clone()
+            events.push(WsServerEvent::RoutineUpdated { routine: r.clone() });
+            Ok(r.clone())
         })
-    };
-    if let Some(item) = updated {
-        st.persist_state().await;
-        let _ = st
-            .events_tx
-            .send(WsServerEvent::RoutineUpdated { routine: item.clone() });
-        Json(json!({ "ok": true, "routine": item }))
-    } else {
-        Json(json!({ "ok": false }))
+        .await
+    {
+        Ok(item) => Json(json!({ "ok": true, "routine": item })).into_response(),
+        Err(err) => conflict(err),
     }
 }
 
@@ -3335,71 +3417,105 @@ async fn post_run_routine(
     State(st): State<Arc<BackendState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let routine_opt = {
-        let mut guard = st.state.write().await;
-        guard.routines.iter_mut().find(|r| r.id == id).map(|r| {
-            r.running = true;
-            r.clone()
+    let routine = match st
+        .commit(|state, events| {
+            let routine = state
+                .routines
+                .iter_mut()
+                .find(|r| r.id == id && !r.running)
+                .ok_or("例行任务不存在或正在运行")?;
+            routine.running = true;
+            events.push(WsServerEvent::RoutineUpdated {
+                routine: routine.clone(),
+            });
+            Ok(routine.clone())
         })
+        .await
+    {
+        Ok(routine) => routine,
+        Err(err) => return conflict(err),
     };
-
-    let Some(routine) = routine_opt else {
-        return Json(json!({ "ok": false }));
-    };
-
-    let _ = st.events_tx.send(WsServerEvent::RoutineUpdated {
-        routine: routine.clone(),
-    });
 
     let st_bg = st.clone();
     tokio::spawn(async move {
         let prompt = format!("例行检查任务「{}」：{}", routine.name, routine.description);
-        let outcome =
-            run_dsh_desktop_turn(&st_bg.dsh_bridge, &prompt, &routine.repo_root, None, 300, None, None).await;
+        let outcome = run_dsh_desktop_turn(
+            &st_bg.dsh_bridge,
+            &prompt,
+            &routine.repo_root,
+            None,
+            300,
+            None,
+            None,
+        )
+        .await;
         let now = Utc::now().to_rfc3339();
-        let updated = {
-            let mut guard = st_bg.state.write().await;
-            guard.routines.iter_mut().find(|r| r.id == routine.id).map(|r| {
-                r.running = false;
-                r.last_run_at = Some(now.clone());
-                match &outcome {
-                    Ok(out) => {
-                        r.last_status = "success".into();
-                        r.last_summary = out
-                            .reply
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("巡检完成")
-                            .chars()
-                            .take(90)
-                            .collect();
+        let saved = st_bg
+            .commit(|state, events| {
+                if let Some(r) = state.routines.iter_mut().find(|r| r.id == routine.id) {
+                    r.running = false;
+                    r.last_run_at = Some(now.clone());
+                    match &outcome {
+                        Ok(out) => {
+                            r.last_status = "success".into();
+                            r.last_summary = out
+                                .reply
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("巡检完成")
+                                .chars()
+                                .take(90)
+                                .collect();
+                        }
+                        Err(e) => {
+                            r.last_status = "warning".into();
+                            r.last_summary = e.chars().take(90).collect();
+                        }
                     }
-                    Err(e) => {
-                        r.last_status = "warning".into();
-                        r.last_summary = e.chars().take(90).collect();
-                    }
+                    events.push(WsServerEvent::RoutineUpdated { routine: r.clone() });
                 }
-                r.clone()
+                Ok(())
             })
-        };
-        if let Some(item) = updated {
-            st_bg.persist_state().await;
-            let _ = st_bg
-                .events_tx
-                .send(WsServerEvent::RoutineUpdated { routine: item });
+            .await;
+        if let Err(err) = saved {
+            st_bg
+                .push_log(format!("WARN chaobot::routine — {err}"))
+                .await;
         }
     });
 
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true })).into_response()
 }
 
-async fn ws_events(ws: WebSocketUpgrade, State(st): State<Arc<BackendState>>) -> impl IntoResponse {
+pub(super) async fn ws_events(
+    ws: WebSocketUpgrade,
+    State(st): State<Arc<BackendState>>,
+) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws_client(socket, st))
 }
 
 async fn handle_ws_client(socket: WebSocket, st: Arc<BackendState>) {
     let (mut sender, mut receiver) = socket.split();
-    let mut rx = st.events_tx.subscribe();
+    // Subscribe under the same lock as commit. A reconnect cannot miss a change
+    // between the snapshot and the first incremental update.
+    let (initial, mut rx) = {
+        let state = st.state.read().await;
+        let rx = st.events_tx.subscribe();
+        let snapshot = json!({
+            "type":"execution_snapshot",
+            "tasks": state.tasks.iter().filter(|t| t.worker == WorkerKind::Dsh).collect::<Vec<_>>(),
+            "approvals": state.approvals, "messages": state.messages,
+            "activities": state.activities, "routines": state.routines,
+        });
+        (snapshot, rx)
+    };
+    if sender
+        .send(Message::Text(initial.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
 
     // Immediately push current health & DSH bridge snapshot upon connect
     let initial_health = WsServerEvent::HealthUpdate {
@@ -3415,23 +3531,20 @@ async fn handle_ws_client(socket: WebSocket, st: Arc<BackendState>) {
         let _ = sender.send(Message::Text(payload.into())).await;
     }
 
-    let send_task = tokio::spawn(async move {
-        while let Ok(evt) = rx.recv().await {
-            if let Ok(payload) = serde_json::to_string(&evt) {
-                if sender.send(Message::Text(payload.into())).await.is_err() {
-                    break;
+    loop {
+        tokio::select! {
+            // On lag, close the socket so the client resubscribes with a fresh snapshot.
+            result = rx.recv() => {
+                let Ok(evt) = result else { break };
+                if let Ok(payload) = serde_json::to_string(&evt) {
+                    if sender.send(Message::Text(payload.into())).await.is_err() { break; }
                 }
             }
-        }
-    });
-
-    while let Some(Ok(msg)) = receiver.next().await {
-        if matches!(msg, Message::Close(_)) {
-            break;
+            msg = receiver.next() => {
+                if !matches!(msg, Some(Ok(ref msg)) if !matches!(msg, Message::Close(_))) { break; }
+            }
         }
     }
-
-    send_task.abort();
 }
 
 #[allow(dead_code)]

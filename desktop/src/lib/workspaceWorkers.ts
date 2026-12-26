@@ -109,6 +109,7 @@ function isTerminalTaskStatus(status: TaskStatus): boolean {
 }
 
 function taskPriority(task: WorkerTask): number {
+  if (task.needsReview) return 5;
   if (task.status === "waiting_approval") return 4;
   if (task.status === "waiting_input") return 3;
   if (task.status === "running" || task.status === "queued") return 2;
@@ -194,6 +195,7 @@ export function buildWorkspaceWorkers(
       if (hidden.has(task.nativeSessionId)) continue;
       if (
         pruneStaleDshTasks &&
+        !task.needsReview &&
         isTerminalTaskStatus(task.status) &&
         !liveDshById.has(task.nativeSessionId)
       ) {
