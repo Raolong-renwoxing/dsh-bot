@@ -9,6 +9,37 @@ use tauri_plugin_notification::NotificationExt;
 
 const TRAY_ID: &str = "chaobot-tray";
 
+#[cfg(target_os = "windows")]
+fn apply_restrained_window_corners(window: &tauri::WebviewWindow) {
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    if let Ok(hwnd) = window.hwnd() {
+        let preference = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as *mut std::ffi::c_void,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&preference as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_restrained_window_corners(_window: &tauri::WebviewWindow) {}
+
 fn reveal_main_window(app: &AppHandle, target_session: Option<&str>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -77,6 +108,10 @@ pub fn run() {
         .setup(|app| {
             // Boot embedded loopback backend (127.0.0.1:8787) automatically in-process
             backend::spawn_embedded_backend();
+
+            if let Some(window) = app.get_webview_window("main") {
+                apply_restrained_window_corners(&window);
+            }
 
             let show_item = MenuItem::with_id(app, "show", "打开 ChaoBot 主窗口", true, None::<&str>)?;
             let approvals_item =

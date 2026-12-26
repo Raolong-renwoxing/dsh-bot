@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -65,15 +65,27 @@ const WORKSPACE_STARTER_PROMPTS = [
 ];
 
 function HistoryMessages({ messages }: { messages: NonNullable<DshTranscriptResponse["messages"]> }) {
+  const deferThreshold = Math.max(0, messages.length - 6);
   return (
     <div className="space-y-5">
       {messages.map(({ role, content }, i) => (
-        <div key={i} className={role === "user" ? "ml-auto w-fit max-w-[85%]" : ""}>
-          <p className={cn("mb-1 text-xs text-[var(--on-surface-muted)]", role === "user" && "text-right")}>
+        <div
+          key={i}
+          className={cn(
+            role === "user" ? "ml-auto w-fit max-w-[85%]" : "",
+            messages.length > 8 && i < deferThreshold && "chat-turn-deferred"
+          )}
+        >
+          <p
+            className={cn(
+              "mb-1 text-[length:var(--fs-xs)] text-[var(--on-surface-muted)]",
+              role === "user" && "text-right"
+            )}
+          >
             {role === "user" ? "你" : role === "assistant" ? "DSH 桌面端" : "系统"}
           </p>
           {role === "user" ? (
-            <div className="whitespace-pre-wrap break-words rounded-2xl bg-[var(--surface-bubble-user)] px-4 py-2.5">
+            <div className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[var(--r-card)] bg-[var(--surface-bubble-user)] px-3.5 py-2.5 text-[length:var(--fs-base)]">
               {content}
             </div>
           ) : (
@@ -104,7 +116,6 @@ export function ChatCanvas() {
   } = useChaoBot();
 
   const [workerSubView, setWorkerSubView] = useState<WorkerSubView>("transcript");
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [copied, setCopied] = useState<string>();
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [transcriptState, setTranscriptState] = useState<{
@@ -114,10 +125,11 @@ export function ChatCanvas() {
   }>({ loading: false, error: "" });
   const [transcriptReloadKey, setTranscriptReloadKey] = useState(0);
 
+  const moreMenuId = useId();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const morePopoverRef = useRef<HTMLDivElement | null>(null);
 
   const { workspace, sessionItem, isNewSession } = useMemo(
     () => resolveWorkspaceContext(activeSessionId, workspaceWorkers),
@@ -196,21 +208,10 @@ export function ChatCanvas() {
 
   useEffect(() => {
     setWorkerSubView("transcript");
-    setMoreMenuOpen(false);
+    morePopoverRef.current?.hidePopover?.();
     pinnedToBottomRef.current = true;
     setShowJumpBottom(false);
   }, [activeSessionId]);
-
-  useEffect(() => {
-    if (!moreMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setMoreMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    return () => window.removeEventListener("mousedown", onPointerDown);
-  }, [moreMenuOpen]);
 
   useEffect(() => {
     if (!activeDshSessionId) {
@@ -303,38 +304,38 @@ export function ChatCanvas() {
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       {!isMasterView && workspace && (
         <div
-          className="z-20 mt-[62px] border-b border-[var(--hairline)] px-5 pt-2.5 pb-2"
+          className="z-20 mt-[var(--topbar-height)] border-b border-[var(--hairline)] px-[var(--canvas-px)] py-2.5"
           style={{
             background: "var(--surface-glass)",
             backdropFilter: "blur(18px)",
             WebkitBackdropFilter: "blur(18px)",
           }}
         >
-          <div className="mx-auto max-w-[820px]">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="mx-auto max-w-[min(52rem,100%)]">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex min-w-0 items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => selectSession("chaobot")}
                   title="返回 ChaoBot 主管家"
                   aria-label="返回 ChaoBot 主管家"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+                  className="flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded-[var(--r-sm)] border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
                 >
                   <ArrowLeft className="h-4 w-4" />
                 </button>
                 <BotAvatar kind={workspace.worker} size="sm" />
                 <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="truncate text-[14.5px] font-medium text-[var(--on-surface)]">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                    <h2 className="break-words text-[length:var(--fs-base)] font-medium text-[var(--on-surface)]">
                       {sessionItem?.title || `${workspace.displayName} · 新会话`}
                     </h2>
-                    <span className="rounded-full bg-[var(--surface-high)] px-2 py-0.5 text-[11px] font-medium text-[var(--on-surface-variant)]">
+                    <span className="rounded-full bg-[var(--surface-high)] px-2 py-0.5 text-[length:var(--fs-2xs)] font-medium text-[var(--on-surface-variant)]">
                       {workspace.displayName}
                     </span>
                     {activeTask && (
                       <span
                         className={cn(
-                          "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                          "rounded-full px-2 py-0.5 text-[length:var(--fs-2xs)] font-medium",
                           TASK_STATUS_META[activeTask.status].tone === "amber" &&
                             "bg-[var(--amber-bg)] text-[var(--amber)]",
                           TASK_STATUS_META[activeTask.status].tone === "emerald" &&
@@ -351,18 +352,18 @@ export function ChatCanvas() {
                       </span>
                     )}
                     {nonDefaultDshPermission && (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--amber)]">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2 py-0.5 font-mono text-[length:var(--fs-2xs)] font-medium text-[var(--amber)]">
                         <ShieldAlert className="h-3 w-3" />
                         权限：{nonDefaultDshPermission}
                       </span>
                     )}
                   </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--on-surface-muted)]">
-                    <span className="truncate font-mono">{workspace.path}</span>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[length:var(--fs-2xs)] text-[var(--on-surface-muted)]">
+                    <span className="break-all font-mono">{workspace.path}</span>
                     {activeTask?.branchName && (
                       <span className="inline-flex items-center gap-1 font-mono text-[var(--on-surface-variant)]">
-                        <GitBranch className="h-3 w-3" />
-                        {activeTask.branchName}
+                        <GitBranch className="h-3 w-3 shrink-0" />
+                        <span className="break-all">{activeTask.branchName}</span>
                       </span>
                     )}
                   </div>
@@ -371,7 +372,7 @@ export function ChatCanvas() {
 
               {activeTask && (
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="inline-flex items-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] p-0.5 text-[12px]">
+                  <div className="inline-flex flex-wrap items-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] p-0.5 text-[length:var(--fs-xs)]">
                     {(
                       [
                         { id: "transcript", label: "对话", icon: MessageSquare },
@@ -385,7 +386,7 @@ export function ChatCanvas() {
                         type="button"
                         onClick={() => setWorkerSubView(id)}
                         className={cn(
-                          "inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-medium transition-colors",
+                          "inline-flex min-h-7 items-center gap-1 rounded-full px-2.5 py-1 font-medium transition-colors",
                           workerSubView === id
                             ? "bg-[var(--surface-active)] text-[var(--on-surface)]"
                             : "text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]"
@@ -403,7 +404,7 @@ export function ChatCanvas() {
                         type="button"
                         title="按上次提示词重新执行此任务"
                         onClick={() => void controlTask(activeTask.id, "resume")}
-                        className="inline-flex h-8 items-center gap-1 rounded-xl border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 text-[12px] text-[var(--on-surface)] transition-colors hover:bg-[var(--surface-active)]"
+                        className="inline-flex min-h-8 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--on-surface)] transition-colors hover:bg-[var(--surface-active)]"
                       >
                         <Play className="h-3 w-3" />
                         重新执行
@@ -426,52 +427,57 @@ export function ChatCanvas() {
                       />
                     )}
 
-                    <div ref={moreMenuRef} className="relative">
-                      <IconActionButton
-                        title="更多操作"
-                        onClick={() => setMoreMenuOpen((v) => !v)}
-                        icon={<MoreHorizontal className="h-3.5 w-3.5" />}
-                      />
-                      {moreMenuOpen && (
-                        <div className="glass-modal absolute right-0 z-40 mt-1.5 w-44 rounded-[14px] p-1.5 text-[12.5px] shadow-xl">
-                          {activeTask.worktreePath && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMoreMenuOpen(false);
-                                void controlTask(activeTask.id, "cleanup_worktree");
-                              }}
-                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--on-surface)] hover:bg-[var(--surface-high)]"
-                            >
-                              <Trash2 className="h-3.5 w-3.5 text-[var(--on-surface-variant)]" />
-                              清理隔离 worktree
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMoreMenuOpen(false);
-                              void controlTask(
-                                activeTask.id,
-                                activeTask.archived ? "unarchive" : "archive"
-                              );
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[var(--on-surface)] hover:bg-[var(--surface-high)]"
-                          >
-                            {activeTask.archived ? (
-                              <>
-                                <ArchiveRestore className="h-3.5 w-3.5 text-[var(--on-surface-variant)]" />
-                                移回活跃会话
-                              </>
-                            ) : (
-                              <>
-                                <Archive className="h-3.5 w-3.5 text-[var(--on-surface-variant)]" />
-                                归档会话
-                              </>
-                            )}
-                          </button>
-                        </div>
+                    <button
+                      type="button"
+                      title="更多操作"
+                      aria-label="更多操作"
+                      popoverTarget={moreMenuId}
+                      className="flex min-h-8 min-w-8 items-center justify-center rounded-[var(--r-sm)] border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+                    >
+                      <MoreHorizontal className="h-3.5 w-3.5" />
+                    </button>
+                    <div
+                      id={moreMenuId}
+                      ref={morePopoverRef}
+                      popover="auto"
+                      className="glass-modal chaobot-popover w-44 max-w-[calc(100dvw-2rem)] rounded-[var(--r-md)] text-[length:var(--fs-xs)] shadow-xl"
+                    >
+                      {activeTask.worktreePath && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            morePopoverRef.current?.hidePopover?.();
+                            void controlTask(activeTask.id, "cleanup_worktree");
+                          }}
+                          className="flex min-h-8 w-full items-center gap-2 rounded-[var(--r-xs)] px-2.5 py-2 text-left text-[var(--on-surface)] hover:bg-[var(--surface-high)]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-[var(--on-surface-variant)]" />
+                          清理隔离 worktree
+                        </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          morePopoverRef.current?.hidePopover?.();
+                          void controlTask(
+                            activeTask.id,
+                            activeTask.archived ? "unarchive" : "archive"
+                          );
+                        }}
+                        className="flex min-h-8 w-full items-center gap-2 rounded-[var(--r-xs)] px-2.5 py-2 text-left text-[var(--on-surface)] hover:bg-[var(--surface-high)]"
+                      >
+                        {activeTask.archived ? (
+                          <>
+                            <ArchiveRestore className="h-3.5 w-3.5 text-[var(--on-surface-variant)]" />
+                            移回活跃会话
+                          </>
+                        ) : (
+                          <>
+                            <Archive className="h-3.5 w-3.5 text-[var(--on-surface-variant)]" />
+                            归档会话
+                          </>
+                        )}
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -486,41 +492,45 @@ export function ChatCanvas() {
         onScroll={handleScroll}
         key={`${activeSessionId}-${workerSubView}`}
         className={cn(
-          "animate-session-enter flex-1 overflow-y-auto px-5 pb-3",
-          !isMasterView && workspace ? "pt-5" : "pt-[86px]"
+          "animate-session-enter flex-1 overflow-y-auto px-[var(--canvas-px)] pb-3",
+          !isMasterView && workspace
+            ? "pt-4 scroll-pt-4"
+            : "pt-[var(--master-top-offset)] scroll-pt-[var(--master-top-offset)]"
         )}
       >
-        <div className="mx-auto w-full max-w-[780px]">
+        <div className="chaobot-chat-stream mx-auto w-full max-w-[min(50rem,100%)]">
           {!isMasterView && !workspace ? (
-            <div className="flex min-h-[44vh] flex-col items-center justify-center text-center">
+            <div className="flex min-h-[42dvh] flex-col items-center justify-center text-center">
               <BotAvatar kind="dsh" size="lg" className="mb-4" />
-              <h2 className="text-[20px] font-medium text-[var(--on-surface)]">
+              <h2 className="text-[length:var(--fs-lg)] font-medium text-[var(--on-surface)]">
                 未找到对应的工作区会话
               </h2>
-              <p className="mt-2 max-w-[420px] text-[13.5px] text-[var(--on-surface-variant)]">
+              <p className="mt-2 max-w-[28rem] text-[length:var(--fs-sm)] text-[var(--on-surface-variant)]">
                 该会话可能已结束或 DSH 桌面端桥接已断开。
               </p>
               <button
                 type="button"
                 onClick={() => selectSession("chaobot")}
-                className="glass-card glass-card-interactive mt-5 inline-flex items-center gap-2 rounded-full px-4 py-2 text-[13px] text-[var(--on-surface)]"
+                className="glass-card glass-card-interactive mt-5 inline-flex min-h-9 items-center gap-2 rounded-full px-4 py-2 text-[length:var(--fs-sm)] text-[var(--on-surface)]"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 返回 ChaoBot 主管家
               </button>
             </div>
           ) : activeTask && workerSubView === "diff" ? (
-            <div className="glass-card rounded-[20px] p-5">
+            <div className="glass-card rounded-[var(--r-card)] p-4 sm:p-5">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] pb-3">
-                <div>
-                  <h3 className="text-[14.5px] font-medium text-[var(--on-surface)]">工作区代码变更摘要</h3>
-                  <p className="mt-0.5 font-mono text-[12px] text-[var(--on-surface-variant)]">
+                <div className="min-w-0">
+                  <h3 className="text-[length:var(--fs-base)] font-medium text-[var(--on-surface)]">
+                    工作区代码变更摘要
+                  </h3>
+                  <p className="mt-0.5 break-all font-mono text-[length:var(--fs-xs)] text-[var(--on-surface-variant)]">
                     {activeTask.diffSummary ?? "当前暂无代码文件变更"}
                   </p>
                 </div>
                 <span
                   className={cn(
-                    "rounded-full px-2.5 py-1 font-mono text-[11.5px] font-medium",
+                    "rounded-full px-2.5 py-1 font-mono text-[length:var(--fs-2xs)] font-medium",
                     TASK_STATUS_META[activeTask.status].tone === "amber" &&
                       "bg-[var(--amber-bg)] text-[var(--amber)]",
                     TASK_STATUS_META[activeTask.status].tone === "emerald" &&
@@ -538,7 +548,7 @@ export function ChatCanvas() {
               </div>
 
               {activeTask.diffPatch ? (
-                <pre className="overflow-x-auto rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-code)] p-4 font-mono text-[12px] leading-[1.65] whitespace-pre-wrap break-words">
+                <pre className="overflow-x-auto rounded-[var(--r-md)] border border-[var(--hairline)] bg-[var(--surface-code)] p-3.5 font-mono text-[length:var(--fs-xs)] leading-[1.65] whitespace-pre-wrap break-words">
                   {activeTask.diffPatch.split("\n").map((line, i) => (
                     <div
                       key={i}
@@ -555,33 +565,33 @@ export function ChatCanvas() {
                   ))}
                 </pre>
               ) : (
-                <p className="py-10 text-center text-[13.5px] text-[var(--on-surface-muted)]">
+                <p className="py-10 text-center text-[length:var(--fs-sm)] text-[var(--on-surface-muted)]">
                   该任务为只读分析或尚未生成 diff 补丁。
                 </p>
               )}
             </div>
           ) : activeTask && workerSubView === "terminal" ? (
-            <div className="glass-card rounded-[20px] p-5">
-              <div className="mb-3 flex items-center justify-between border-b border-[var(--hairline)] pb-3">
-                <div className="flex items-center gap-2">
+            <div className="glass-card rounded-[var(--r-card)] p-4 sm:p-5">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] pb-3">
+                <div className="flex min-w-0 items-center gap-2">
                   <StatusDot variant={activeTask.status === "running" ? "running" : "online"} />
-                  <span className="font-mono text-[12.5px] text-[var(--on-surface)]/82">
+                  <span className="break-all font-mono text-[length:var(--fs-xs)] text-[var(--on-surface)]/82">
                     native_session: {activeTask.nativeSessionId ?? "pending"}
                   </span>
                 </div>
-                <span className="font-mono text-[11.5px] text-[var(--on-surface-muted)]">
+                <span className="font-mono text-[length:var(--fs-2xs)] text-[var(--on-surface-muted)]">
                   只读输出日志
                 </span>
               </div>
-              <pre className="overflow-x-auto rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-code)] p-4 font-mono text-[12.5px] leading-[1.7] text-[var(--on-surface)]/80">
+              <pre className="overflow-x-auto rounded-[var(--r-md)] border border-[var(--hairline)] bg-[var(--surface-code)] p-3.5 font-mono text-[length:var(--fs-xs)] leading-[1.7] text-[var(--on-surface)]/80">
                 {(activeTask.terminalTail ?? ["等待本机输出…"]).join("\n")}
               </pre>
             </div>
           ) : activeDshSession ? (
             <div>
-              <div className="mb-3 flex items-center justify-end gap-2">
+              <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
                 {activeDshSession.active && (
-                  <span className="mr-auto flex items-center gap-2 text-xs">
+                  <span className="mr-auto flex items-center gap-2 text-[length:var(--fs-xs)]">
                     <StatusDot variant="running" />
                     DSH 正在运行此会话
                   </span>
@@ -616,17 +626,17 @@ export function ChatCanvas() {
               </div>
 
               {transcriptState.loading ? (
-                <div className="flex items-center justify-center gap-2 py-12 text-[13.5px] text-[var(--on-surface-variant)]">
+                <div className="flex items-center justify-center gap-2 py-12 text-[length:var(--fs-sm)] text-[var(--on-surface-variant)]">
                   <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
                   正在读取 DSH 会话记录…
                 </div>
               ) : transcriptState.error ? (
                 <div className="flex flex-col items-center gap-3 py-10 text-center">
-                  <p className="text-[13.5px] text-[var(--amber)]">{transcriptState.error}</p>
+                  <p className="text-[length:var(--fs-sm)] text-[var(--amber)]">{transcriptState.error}</p>
                   <button
                     type="button"
                     onClick={() => setTranscriptReloadKey((k) => k + 1)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-3.5 py-1.5 text-[12.5px] text-[var(--on-surface)] hover:bg-[var(--surface-active)]"
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-3.5 py-1.5 text-[length:var(--fs-xs)] text-[var(--on-surface)] hover:bg-[var(--surface-active)]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
                     重试
@@ -644,92 +654,91 @@ export function ChatCanvas() {
               )}
             </div>
           ) : isNewSession && workspace ? (
-            <div className="flex min-h-[44vh] flex-col items-center justify-center text-center">
+            <div className="flex min-h-[42dvh] flex-col items-center justify-center text-center">
               <BotAvatar kind={workspace.worker} size="lg" className="mb-4" />
-              <h1 className="text-[24px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
+              <h1 className="text-[length:var(--fs-xl)] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
                 在 {workspace.displayName} 开始新会话
               </h1>
-              <p className="mt-2 max-w-[460px] text-[13.5px] leading-relaxed text-[var(--on-surface-variant)]">
+              <p className="mt-2 max-w-[30rem] text-[length:var(--fs-sm)] leading-relaxed text-[var(--on-surface-variant)]">
                 目标目录{" "}
-                <span className="font-mono text-[12.5px] text-[var(--on-surface)]">
+                <span className="break-all font-mono text-[length:var(--fs-xs)] text-[var(--on-surface)]">
                   {workspace.path}
                 </span>
                 。直接输入即可启动新会话。
               </p>
 
-              <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
                 {WORKSPACE_STARTER_PROMPTS.map((item) => (
                   <button
                     key={item.label}
                     type="button"
                     onClick={() => prefillDraft(workspace.key, item.prompt)}
-                    className="glass-card glass-card-interactive inline-flex items-center gap-2 rounded-full px-4 py-2 text-[13px] text-[var(--on-surface)]/88"
+                    className="glass-card glass-card-interactive inline-flex min-h-9 items-center gap-2 rounded-full px-3.5 py-1.5 text-[length:var(--fs-sm)] text-[var(--on-surface)]/88"
                   >
                     <span
-                      className="h-2 w-2 rounded-full"
+                      className="h-2 w-2 shrink-0 rounded-full"
                       style={{ backgroundColor: getWorkerMeta(workspace.worker).color }}
                     />
-                    {item.label}
+                    <span>{item.label}</span>
                   </button>
                 ))}
               </div>
-              <p className="mt-3 text-[12px] text-[var(--on-surface-muted)]">
+              <p className="mt-3 text-[length:var(--fs-xs)] text-[var(--on-surface-muted)]">
                 点击示例仅填入输入框，确认目标后再发送
               </p>
             </div>
           ) : messages.length === 0 && !priorHistory.length && !activeTask ? (
-            <div className="flex min-h-[48vh] flex-col items-center justify-center text-center">
-              <BotAvatar kind="chaobot" size="lg" className="mb-4" />
-              <h1 className="text-[28px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
+            <div className="flex min-h-[44dvh] flex-col items-center justify-center text-center">
+              <h1 className="text-[length:var(--fs-2xl)] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
                 今天想做什么？
               </h1>
-              <p className="mt-2 max-w-[460px] text-[14px] leading-relaxed text-[var(--on-surface-variant)]">
+              <p className="mt-2 max-w-[30rem] text-[length:var(--fs-base)] leading-relaxed text-[var(--on-surface-variant)]">
                 一句话交代任务，或直接追问当前进展。
               </p>
 
-              <div className="mt-7 flex flex-wrap items-center justify-center gap-2.5">
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
                 {STARTER_PROMPTS.map((item) => (
                   <button
                     key={item.label}
                     type="button"
                     onClick={() => prefillDraft("chaobot", item.prompt)}
-                    className="glass-card glass-card-interactive inline-flex items-center gap-2 rounded-full px-4 py-2 text-[13.5px] text-[var(--on-surface)]/88"
+                    className="glass-card glass-card-interactive inline-flex min-h-9 items-center gap-2 rounded-full px-3.5 py-1.5 text-[length:var(--fs-sm)] text-[var(--on-surface)]/88"
                   >
                     <span
-                      className="h-2 w-2 rounded-full"
+                      className="h-2 w-2 shrink-0 rounded-full"
                       style={{ backgroundColor: getWorkerMeta("dsh").color }}
                     />
-                    {item.label}
+                    <span>{item.label}</span>
                   </button>
                 ))}
               </div>
-              <p className="mt-3 text-[12px] text-[var(--on-surface-muted)]">
+              <p className="mt-3 text-[length:var(--fs-xs)] text-[var(--on-surface-muted)]">
                 点击示例仅填入输入框，确认目标后再发送
               </p>
             </div>
           ) : (
-            <div className="flex flex-col gap-6">
+            <div className="flex flex-col gap-5 sm:gap-6">
               {activeTask && isWaitingDshApproval && (
                 <div
                   id="dsh-approval-banner"
                   role="status"
-                  className="approval-card-surface rounded-[18px] p-4"
+                  className="approval-card-surface rounded-[var(--r-approval)] p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--amber)]">
+                    <div className="flex items-center gap-2 text-[length:var(--fs-sm)] font-medium text-[var(--amber)]">
                       <ShieldAlert className="h-4 w-4 shrink-0" />
                       <span>等待 DSH 桌面端处理审批</span>
                     </div>
                     <button
                       type="button"
                       onClick={() => void handleRefreshState()}
-                      className="inline-flex items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] text-[var(--amber)] hover:opacity-90"
+                      className="inline-flex min-h-7 items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--amber)] hover:opacity-90"
                     >
                       <RefreshCw className="h-3 w-3" />
                       刷新状态
                     </button>
                   </div>
-                  <p className="mt-1.5 text-[13px] text-[var(--on-surface)]/85">
+                  <p className="mt-1.5 text-[length:var(--fs-sm)] text-[var(--on-surface)]/85">
                     {activeTask.lastOutputPreview || "请在 DSH 桌面端处理审批"}。企微回复和此处输入均不会替代授权。
                   </p>
                 </div>
@@ -739,23 +748,23 @@ export function ChatCanvas() {
                 <div
                   id="dsh-question-banner"
                   role="status"
-                  className="rounded-[18px] border border-[var(--amber-border)] bg-[var(--amber-bg)] p-4"
+                  className="rounded-[var(--r-approval)] border border-[var(--amber-border)] bg-[var(--amber-bg)] p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--amber)]">
+                    <div className="flex items-center gap-2 text-[length:var(--fs-sm)] font-medium text-[var(--amber)]">
                       <MessageCircleQuestion className="h-4 w-4 shrink-0" />
                       <span>等你回答</span>
                     </div>
                     <button
                       type="button"
                       onClick={() => void handleRefreshState()}
-                      className="inline-flex items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] text-[var(--amber)] hover:opacity-90"
+                      className="inline-flex min-h-7 items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--amber)] hover:opacity-90"
                     >
                       <RefreshCw className="h-3 w-3" />
                       刷新状态
                     </button>
                   </div>
-                  <p className="mt-1.5 text-[13px] text-[var(--on-surface)]/85">
+                  <p className="mt-1.5 text-[length:var(--fs-sm)] text-[var(--on-surface)]/85">
                     普通问题可在企微原聊天或 DSH 桌面端回答，回答后原任务将继续执行。
                   </p>
                 </div>
@@ -772,20 +781,20 @@ export function ChatCanvas() {
               )}
 
               {activeTask && activeTask.status === "completed" && (activeTask.diffSummary || (activeTask.outputFiles?.length ?? 0) > 0) && (
-                <div className="glass-card rounded-[16px] px-4 py-3">
+                <div className="glass-card rounded-[var(--r-card)] px-4 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="text-[12px] font-medium text-[var(--emerald)]">交付摘要</p>
-                      <p className="mt-0.5 text-[13.5px] text-[var(--on-surface)]">
+                      <p className="text-[length:var(--fs-xs)] font-medium text-[var(--emerald)]">交付摘要</p>
+                      <p className="mt-0.5 text-[length:var(--fs-sm)] text-[var(--on-surface)]">
                         {activeTask.lastOutputPreview || activeTask.diffSummary}
                       </p>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                       {activeTask.diffPatch && (
                         <button
                           type="button"
                           onClick={() => setWorkerSubView("diff")}
-                          className="inline-flex items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[12px] text-[var(--on-surface-variant)] hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+                          className="inline-flex min-h-7 items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
                         >
                           <FileCode2 className="h-3 w-3" />
                           查看变更
@@ -795,7 +804,7 @@ export function ChatCanvas() {
                         <button
                           type="button"
                           onClick={() => setWorkerSubView("terminal")}
-                          className="inline-flex items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[12px] text-[var(--on-surface-variant)] hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+                          className="inline-flex min-h-7 items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
                         >
                           <Terminal className="h-3 w-3" />
                           查看终端
@@ -808,10 +817,10 @@ export function ChatCanvas() {
                       {activeTask.outputFiles.map((file) => (
                         <span
                           key={file}
-                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--hairline)] bg-[var(--surface-dim)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--on-surface)]"
+                          className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--hairline)] bg-[var(--surface-dim)] px-2 py-0.5 font-mono text-[length:var(--fs-2xs)] text-[var(--on-surface)]"
                         >
-                          <FileText className="h-3 w-3 text-[var(--accent)]" />
-                          {file}
+                          <FileText className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                          <span className="break-all">{file}</span>
                         </span>
                       ))}
                     </div>
@@ -820,9 +829,11 @@ export function ChatCanvas() {
               )}
 
               {messages.length === 0 && !priorHistory.length && activeTask && (
-                <div className="glass-card rounded-[20px] p-6 text-center">
-                  <p className="text-[14px] font-medium text-[var(--on-surface)]">{activeTask.title}</p>
-                  <p className="mt-2 text-[13px] text-[var(--on-surface-variant)]">
+                <div className="glass-card rounded-[var(--r-card)] p-5 text-center">
+                  <p className="text-[length:var(--fs-base)] font-medium text-[var(--on-surface)]">
+                    {activeTask.title}
+                  </p>
+                  <p className="mt-2 text-[length:var(--fs-sm)] text-[var(--on-surface-variant)]">
                     {activeTask.lastOutputPreview || activeTask.lastPrompt || "暂无对话消息，在下方继续提问即可。"}
                   </p>
                 </div>
@@ -830,24 +841,29 @@ export function ChatCanvas() {
 
               {priorHistory.length > 0 && <HistoryMessages messages={priorHistory} />}
 
-              {messages.map((msg) => {
+              {messages.map((msg, msgIndex) => {
+                const deferTurn = messages.length > 8 && msgIndex < messages.length - 6;
                 if (msg.role === "system" && msg.errorCard) {
                   return (
-                    <ErrorCard
-                      key={msg.id}
-                      data={msg.errorCard}
-                      onFix={(tab) => openSettings(tab, false)}
-                    />
+                    <div key={msg.id} className={deferTurn ? "chat-turn-deferred" : undefined}>
+                      <ErrorCard
+                        data={msg.errorCard}
+                        onFix={(tab) => openSettings(tab, false)}
+                      />
+                    </div>
                   );
                 }
 
                 if (msg.role === "user") {
                   return (
-                    <div key={msg.id} className="flex flex-col items-end">
-                      <div className="max-w-[82%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[18px] border border-[var(--hairline)] bg-[var(--surface-bubble-user)] px-4 py-2.5 text-[14.5px] leading-[1.58] text-[var(--on-surface)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
+                    <div
+                      key={msg.id}
+                      className={cn("flex flex-col items-end", deferTurn && "chat-turn-deferred")}
+                    >
+                      <div className="max-w-[88%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[var(--r-card)] border border-[var(--hairline)] bg-[var(--surface-bubble-user)] px-3.5 py-2.5 text-[length:var(--fs-base)] leading-[1.58] text-[var(--on-surface)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] sm:max-w-[82%]">
                         {msg.content}
                       </div>
-                      <div className="mt-1.5 flex items-center gap-2 px-1 text-[11.5px] text-[var(--on-surface-muted)]">
+                      <div className="mt-1.5 flex items-center gap-2 px-1 text-[length:var(--fs-2xs)] text-[var(--on-surface-muted)]">
                         {msg.source === "wecom" && (
                           <span className="inline-flex items-center gap-1 text-[var(--emerald)]/80">
                             <Smartphone className="h-3 w-3" />
@@ -865,18 +881,21 @@ export function ChatCanvas() {
                 const parsed = splitThinkingContent(msg.content, msg.thinking);
 
                 return (
-                  <div key={msg.id} className="flex items-start gap-3.5">
+                  <div
+                    key={msg.id}
+                    className={cn("flex items-start gap-2.5 sm:gap-3.5", deferTurn && "chat-turn-deferred")}
+                  >
                     <BotAvatar
                       kind={activeTask ? activeTask.worker : "chaobot"}
                       size="sm"
                       className="mt-0.5"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="mb-1.5 flex items-center gap-2">
-                        <span className="text-[13px] font-medium text-[var(--on-surface)]/90">
+                      <div className="mb-1.5 flex flex-wrap items-center gap-2">
+                        <span className="text-[length:var(--fs-sm)] font-medium text-[var(--on-surface)]/90">
                           {activeTask ? getWorkerMeta(activeTask.worker).name : "ChaoBot"}
                         </span>
-                        <span className="tnum text-[11.5px] text-[var(--on-surface-muted)]">
+                        <span className="tnum text-[length:var(--fs-2xs)] text-[var(--on-surface-muted)]">
                           {formatClockTime(msg.createdAt)}
                         </span>
                       </div>
@@ -922,7 +941,7 @@ export function ChatCanvas() {
                               1500
                             );
                           }}
-                          className="mt-1 -ml-1.5 rounded-lg p-1.5 text-[var(--on-surface-muted)] hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
+                          className="mt-1 -ml-1.5 inline-flex min-h-7 min-w-7 items-center justify-center rounded-[var(--r-xs)] p-1.5 text-[var(--on-surface-muted)] hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
                         >
                           {copied === msg.id ? <Check size={14} /> : <Copy size={14} />}
                         </button>
@@ -945,7 +964,7 @@ export function ChatCanvas() {
             setShowJumpBottom(false);
             bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
           }}
-          className="glass-surface absolute right-6 bottom-4 z-20 inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] text-[var(--on-surface)] shadow-md hover:bg-[var(--surface-active)]"
+          className="glass-surface absolute right-[var(--canvas-px)] bottom-4 z-20 inline-flex min-h-8 items-center gap-1.5 rounded-full px-3 py-1.5 text-[length:var(--fs-xs)] text-[var(--on-surface)] shadow-md hover:bg-[var(--surface-active)]"
         >
           <ArrowDown className="h-3.5 w-3.5" />
           回到底部
@@ -970,7 +989,7 @@ function IconActionButton({
       title={title}
       aria-label={title}
       onClick={onClick}
-      className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+      className="flex min-h-8 min-w-8 items-center justify-center rounded-[var(--r-sm)] border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
     >
       {icon}
     </button>

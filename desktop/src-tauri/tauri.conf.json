@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ChaoBot",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "identifier": "dev.chaobot.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -17,8 +17,8 @@
         "title": "ChaoBot — AI 工程主管",
         "width": 1320,
         "height": 840,
-        "minWidth": 980,
-        "minHeight": 640,
+        "minWidth": 420,
+        "minHeight": 500,
         "resizable": true,
         "decorations": false,
         "center": true,

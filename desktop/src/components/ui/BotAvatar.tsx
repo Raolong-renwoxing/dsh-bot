@@ -17,10 +17,10 @@ const DEFAULT_Q_AVATAR_BY_KIND: Record<"chaobot" | WorkerKind, string> = {
 export function BotAvatar({ kind, avatarId, size = "md", className }: BotAvatarProps) {
   const dims =
     size === "lg"
-      ? "h-12 w-12 rounded-[16px]"
+      ? "h-11 w-11 rounded-[var(--r-card)]"
       : size === "md"
-      ? "h-9 w-9 rounded-[12px]"
-      : "h-7 w-7 rounded-[9px]";
+      ? "h-9 w-9 rounded-[var(--r-md)]"
+      : "h-7 w-7 rounded-[var(--r-sm)]";
 
   const avatar = resolveAvatar(avatarId ?? DEFAULT_Q_AVATAR_BY_KIND[kind] ?? "penguin-detective");
   const ringColor = kind === "chaobot" ? "var(--accent)" : (WORKER_META[kind] ?? WORKER_META.dsh).color;

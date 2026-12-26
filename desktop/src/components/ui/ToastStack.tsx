@@ -20,14 +20,14 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
 
   return (
     <div
-      className="pointer-events-none fixed right-5 bottom-5 z-50 flex w-[348px] max-w-[calc(100vw-2rem)] flex-col gap-2.5"
+      className="pointer-events-none fixed right-4 bottom-4 z-50 flex w-[min(21.75rem,calc(100dvw-2rem))] flex-col gap-2.5"
       aria-live="polite"
     >
       {toasts.map((toast) => (
         <div
           key={toast.id}
           className={cn(
-            "glass-modal pointer-events-auto animate-modal-enter flex items-start gap-3 rounded-[18px] p-3.5 text-left",
+            "glass-modal pointer-events-auto animate-modal-enter flex items-start gap-3 rounded-[var(--r-modal)] p-3.5 text-left",
             toast.tone === "warning" && "border-[var(--amber-border)]",
             toast.tone === "error" && "border-[var(--coral-border)]"
           )}
@@ -39,9 +39,9 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
             {toast.tone === "info" && <Bell className="h-4 w-4 text-[var(--accent)]" />}
           </div>
           <div className="min-w-0 flex-1">
-            <p className="text-[13.5px] font-medium text-[var(--on-surface)]">{toast.title}</p>
+            <p className="text-[length:var(--fs-sm)] font-medium text-[var(--on-surface)]">{toast.title}</p>
             {toast.description && (
-              <p className="mt-0.5 text-[12.5px] leading-relaxed text-[var(--on-surface-variant)]">
+              <p className="mt-0.5 text-[length:var(--fs-xs)] leading-relaxed text-[var(--on-surface-variant)]">
                 {toast.description}
               </p>
             )}
@@ -52,7 +52,7 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
                   toast.onAction?.();
                   onDismiss(toast.id);
                 }}
-                className="mt-2 inline-flex items-center rounded-full bg-[var(--surface-active)] px-2.5 py-1 text-[12px] font-medium text-[var(--on-surface)] transition-colors hover:opacity-90"
+                className="mt-2 inline-flex min-h-7 items-center rounded-full bg-[var(--surface-active)] px-2.5 py-1 text-[length:var(--fs-xs)] font-medium text-[var(--on-surface)] transition-colors hover:opacity-90"
               >
                 {toast.actionLabel}
               </button>
@@ -61,7 +61,7 @@ export function ToastStack({ toasts, onDismiss }: ToastStackProps) {
           <button
             type="button"
             onClick={() => onDismiss(toast.id)}
-            className="rounded-lg p-1 text-[var(--on-surface-muted)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
+            className="flex min-h-7 min-w-7 items-center justify-center rounded-[var(--r-xs)] p-1 text-[var(--on-surface-muted)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
             aria-label="关闭通知"
           >
             <X className="h-3.5 w-3.5" />

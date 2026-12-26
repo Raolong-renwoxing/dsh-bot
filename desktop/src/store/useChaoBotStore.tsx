@@ -337,10 +337,6 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCommandPaletteOpen((open) => !open);
-      } else if (e.key === "Escape") {
-        setCommandPaletteOpen(false);
-        setSettingsOpen(false);
-        setWizardMode(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);

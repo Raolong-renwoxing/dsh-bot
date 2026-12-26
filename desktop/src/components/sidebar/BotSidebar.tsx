@@ -114,7 +114,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
 
   return (
     <aside
-      className="flex h-full w-[276px] shrink-0 flex-col border-r border-[var(--hairline)] select-none"
+      className="flex h-full w-[var(--sidebar-width)] max-w-[84dvw] shrink-0 flex-col border-r border-[var(--hairline)] select-none"
       style={{
         background: "var(--surface-sidebar)",
         backdropFilter: "blur(24px)",
@@ -125,7 +125,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
       <div className="px-3 pt-3.5 pb-2.5">
         <div className="mb-2.5 flex items-center justify-between px-1.5 max-md:pr-10">
           <div data-tauri-drag-region className="flex flex-1 items-center gap-2">
-            <span className="text-[12px] font-medium tracking-[0.04em] text-[var(--on-surface-muted)] uppercase">
+            <span className="text-[length:var(--fs-xs)] font-medium tracking-[0.04em] text-[var(--on-surface-muted)] uppercase">
               ChaoBot
             </span>
           </div>
@@ -136,7 +136,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
           type="button"
           onClick={() => selectSession("chaobot", true)}
           className={cn(
-            "group relative flex w-full items-center gap-3 rounded-[16px] p-2.5 text-left transition-all duration-150",
+            "group relative flex w-full items-center gap-2.5 rounded-[var(--r-card)] p-2.5 text-left transition-all duration-150",
             isMasterSelected
               ? "bg-[var(--surface-active)] shadow-[inset_0_1px_0_rgba(255,255,255,0.09),inset_0_0_0_1px_rgba(255,255,255,0.10)]"
               : "hover:bg-[var(--surface-dim)]"
@@ -157,14 +157,16 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1.5">
-              <span className="truncate text-[14px] font-medium text-[var(--on-surface)]">ChaoBot 主管家</span>
+              <span className="truncate text-[length:var(--fs-sm)] font-medium text-[var(--on-surface)]">
+                ChaoBot 主管家
+              </span>
               {pendingApprovals.length > 0 && (
-                <span className="tnum inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--amber-bg)] px-1.5 text-[11px] font-medium text-[var(--amber)]">
+                <span className="tnum inline-flex min-h-[1.125rem] min-w-[1.125rem] items-center justify-center rounded-full bg-[var(--amber-bg)] px-1.5 py-0.5 text-[length:var(--fs-2xs)] leading-none font-medium text-[var(--amber)]">
                   {pendingApprovals.length}
                 </span>
               )}
             </div>
-            <p className="mt-0.5 truncate text-[12px] text-[var(--on-surface-variant)]">
+            <p className="mt-0.5 truncate text-[length:var(--fs-xs)] text-[var(--on-surface-variant)]">
               自然语言交代任务与追问
             </p>
           </div>
@@ -175,11 +177,13 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
         {needsAttention.length > 0 && (
           <div className="mt-2 mb-3.5">
             <div className="mb-1.5 flex items-center justify-between px-2">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--amber)]">
+              <span className="inline-flex items-center gap-1.5 text-[length:var(--fs-2xs)] font-medium text-[var(--amber)]">
                 <ShieldAlert className="h-3.5 w-3.5" />
                 需要你处理
               </span>
-              <span className="tnum text-[11px] text-[var(--amber)]/80">{needsAttention.length}</span>
+              <span className="tnum text-[length:var(--fs-2xs)] text-[var(--amber)]/80">
+                {needsAttention.length}
+              </span>
             </div>
             <div className="flex flex-col gap-1">
               {needsAttention.map((task) => (
@@ -196,14 +200,16 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
 
         <div className="mt-1">
           <div className="mb-1.5 flex items-center justify-between px-2">
-            <span className="text-[11.5px] font-medium text-[var(--on-surface-muted)]">工作区</span>
+            <span className="text-[length:var(--fs-2xs)] font-medium text-[var(--on-surface-muted)]">
+              工作区
+            </span>
             {connectionMode === "live" && (
               <button
                 type="button"
                 title={dshBridge.connected ? "刷新工作区与会话" : "连接 DSH 桌面端"}
                 aria-label={dshBridge.connected ? "刷新工作区与会话" : "连接 DSH 桌面端"}
                 onClick={() => (dshBridge.connected ? refreshDshSessions() : openSettings("tools"))}
-                className="inline-flex items-center justify-center rounded-md p-1 text-[var(--on-surface-muted)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
+                className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-[var(--r-xs)] p-1 text-[var(--on-surface-muted)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
               >
                 <RefreshCw className="h-3 w-3" />
               </button>
@@ -212,7 +218,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
 
           <div className="flex flex-col gap-1">
             {!workspaceWorkers.length ? (
-              <p className="px-2 py-2 text-xs text-[var(--on-surface-muted)]">
+              <p className="px-2 py-2 text-[length:var(--fs-xs)] text-[var(--on-surface-muted)]">
                 暂无工作区，可在设置中检查 DSH 桥接或默认目录
               </p>
             ) : (
@@ -223,7 +229,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
                   <div key={ws.key}>
                     <div
                       className={cn(
-                        "flex items-center rounded-xl transition-colors",
+                        "flex items-center rounded-[var(--r-sm)] transition-colors",
                         isNewSelected
                           ? "bg-[var(--surface-active)] text-[var(--on-surface)]"
                           : "hover:bg-[var(--surface-high)]"
@@ -234,7 +240,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
                         title={ws.path}
                         aria-expanded={isExpanded}
                         onClick={() => toggleWorkspace(ws.key)}
-                        className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-[13px] font-medium text-[var(--on-surface)]"
+                        className="flex min-h-8 min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-[length:var(--fs-sm)] font-medium text-[var(--on-surface)]"
                       >
                         <ChevronDown
                           size={13}
@@ -251,7 +257,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
                         title={`在 ${ws.displayName} 新建会话`}
                         aria-label={`在 ${ws.displayName} 新建会话`}
                         onClick={() => selectSession(ws.key, true)}
-                        className="rounded-lg p-2 text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+                        className="flex min-h-8 min-w-8 items-center justify-center rounded-[var(--r-sm)] p-1.5 text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
                       >
                         <Plus size={14} />
                       </button>
@@ -269,7 +275,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
                               aria-current={isSelected ? "page" : undefined}
                               onClick={() => selectSession(item.id, true)}
                               className={cn(
-                                "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors",
+                                "flex min-h-8 w-full items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-[length:var(--fs-sm)] transition-colors",
                                 isSelected
                                   ? "bg-[var(--surface-active)] text-[var(--on-surface)]"
                                   : "text-[var(--on-surface-variant)] hover:bg-[var(--surface-dim)]"
@@ -287,7 +293,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
                               <span className="min-w-0 flex-1 truncate">{item.title || "未命名会话"}</span>
                               {item.kind === "task" &&
                                 (item.status === "waiting_approval" || item.status === "waiting_input") && (
-                                  <span className="shrink-0 rounded-full bg-[var(--amber-bg)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--amber)]">
+                                  <span className="shrink-0 rounded-full bg-[var(--amber-bg)] px-1.5 py-0.5 text-[length:var(--fs-2xs)] leading-none font-medium text-[var(--amber)]">
                                     {TASK_STATUS_META[item.status].label}
                                   </span>
                                 )}
@@ -303,7 +309,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
           </div>
 
           {connectionMode === "live" && dshSessionsError && (
-            <p role="alert" className="mt-1.5 px-2 text-[11.5px] text-[var(--amber)]">
+            <p role="alert" className="mt-1.5 px-2 text-[length:var(--fs-2xs)] text-[var(--amber)]">
               {dshSessionsError}
             </p>
           )}
@@ -316,23 +322,23 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
             id="open-onboarding-btn"
             type="button"
             onClick={() => openSettings(missingSetupItem.tab, true)}
-            className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--amber-border)] bg-[var(--amber-bg)] py-1.5 text-[12px] font-medium text-[var(--amber)] transition-opacity hover:opacity-90"
+            className="mb-2 flex min-h-8 w-full items-center justify-center gap-1.5 rounded-[var(--r-sm)] border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2 py-1.5 text-[length:var(--fs-xs)] font-medium text-[var(--amber)] transition-opacity hover:opacity-90"
           >
-            <Sparkles className="h-3.5 w-3.5" />
-            待完成：{missingSetupItem.label}
+            <Sparkles className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">待完成：{missingSetupItem.label}</span>
           </button>
         )}
 
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <button
             id="open-settings-btn"
             type="button"
             onClick={() => openSettings("model", false)}
             title="打开设置（模型 / 企微 / DSH / 主题与诊断）"
-            className="inline-flex items-center gap-2 rounded-xl border border-[var(--hairline)] bg-[var(--surface-dim)] px-3 py-1.5 text-[12.5px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+            className="inline-flex min-h-8 items-center gap-2 rounded-[var(--r-sm)] border border-[var(--hairline)] bg-[var(--surface-dim)] px-3 py-1.5 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
             aria-label="打开设置"
           >
-            <Settings className="h-[14px] w-[14px]" />
+            <Settings className="h-3.5 w-3.5 shrink-0" />
             <span>设置</span>
           </button>
 
@@ -342,7 +348,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
               type="button"
               onClick={() => openSettings(firstIssueService.fixTab ?? "tools", false)}
               title={`${firstIssueService.label}：${firstIssueService.detail}`}
-              className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--amber)] transition-opacity hover:opacity-90"
+              className="inline-flex min-h-7 min-w-0 items-center gap-1.5 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2.5 py-1 text-[length:var(--fs-2xs)] font-medium text-[var(--amber)] transition-opacity hover:opacity-90"
             >
               <AlertTriangle className="h-3 w-3 shrink-0" />
               <span className="truncate">
@@ -374,7 +380,7 @@ function AttentionRow({
       type="button"
       onClick={onSelect}
       className={cn(
-        "group flex w-full items-center gap-2.5 rounded-[14px] px-2.5 py-2 text-left transition-all duration-150",
+        "group flex w-full items-center gap-2.5 rounded-[var(--r-md)] px-2.5 py-2 text-left transition-all duration-150",
         selected
           ? "bg-[var(--surface-active)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.09)]"
           : "bg-[var(--amber-bg)] shadow-[inset_0_0_0_1px_rgba(251,191,36,0.18)] hover:bg-[var(--amber-solid)]/[0.12]"
@@ -390,12 +396,14 @@ function AttentionRow({
 
       <div className="min-w-0 flex-1">
         <div className="flex items-center justify-between gap-1.5">
-          <span className="truncate text-[13px] font-medium text-[var(--on-surface)]">{task.title}</span>
-          <span className="tnum shrink-0 text-[11px] text-[var(--on-surface-muted)]">
+          <span className="truncate text-[length:var(--fs-sm)] font-medium text-[var(--on-surface)]">
+            {task.title}
+          </span>
+          <span className="tnum shrink-0 text-[length:var(--fs-2xs)] text-[var(--on-surface-muted)]">
             {formatRelativeTime(task.updatedAt)}
           </span>
         </div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-[11px]">
+        <div className="mt-0.5 flex items-center gap-1.5 text-[length:var(--fs-2xs)]">
           <span className="shrink-0 font-medium text-[var(--amber)]">
             {TASK_STATUS_META[task.status].label}
           </span>

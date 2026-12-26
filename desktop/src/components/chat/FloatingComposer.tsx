@@ -44,11 +44,12 @@ export function FloatingComposer() {
   const [catalog, setCatalog] = useState<DshCatalog>();
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  const formRef = useRef<HTMLFormElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const activeSessionRef = useRef(activeSessionId);
   const inFlightSessionsRef = useRef<Set<string>>(new Set());
-  const composingRef = useRef(false);
-  const compositionEndedAtRef = useRef(0);
+  const lastCompositionEndAtRef = useRef<number | null>(null);
+  const suppressLineBreakUntilRef = useRef(0);
 
   activeSessionRef.current = activeSessionId;
 
@@ -138,6 +139,24 @@ export function FloatingComposer() {
   }, [composerFocusTick, activeSessionId]);
 
   useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const onBeforeInput = (e: InputEvent) => {
+      if (
+        e.inputType === "insertLineBreak" &&
+        e.timeStamp <= suppressLineBreakUntilRef.current
+      ) {
+        e.preventDefault();
+      }
+    };
+    el.addEventListener("beforeinput", onBeforeInput);
+    return () => el.removeEventListener("beforeinput", onBeforeInput);
+  }, []);
+
+  useEffect(() => {
+    if (typeof CSS !== "undefined" && CSS.supports?.("field-sizing", "content")) {
+      return;
+    }
     const el = textareaRef.current;
     if (!el) return;
     if (!text) {
@@ -246,12 +265,12 @@ export function FloatingComposer() {
                 : "直接交代任务或提问，主管家会按目标工作区处理…";
 
   return (
-    <div className="relative z-30 flex shrink-0 justify-center px-5 pt-2 pb-5">
-      <div className="pointer-events-auto relative w-full max-w-[780px]">
+    <div className="relative z-30 flex shrink-0 justify-center px-[var(--canvas-px)] pt-2 pb-[clamp(0.75rem,2.2dvh,1.25rem)]">
+      <div className="chaobot-chat-stream pointer-events-auto relative w-full max-w-[min(50rem,100%)]">
         {sendState.kind === "rejected" && (
           <div
             role="alert"
-            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-[var(--coral-border)] bg-[var(--coral-bg)] px-3.5 py-2 text-[12.5px] text-[var(--coral)]"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--coral-border)] bg-[var(--coral-bg)] px-3.5 py-2 text-[length:var(--fs-xs)] text-[var(--coral)]"
           >
             <span className="inline-flex min-w-0 items-center gap-1.5">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
@@ -261,7 +280,7 @@ export function FloatingComposer() {
               type="button"
               disabled={!text.trim() || !canSendInContext}
               onClick={() => void handleSubmit()}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--coral-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] font-medium text-[var(--coral)] hover:opacity-90 disabled:opacity-45"
+              className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-full border border-[var(--coral-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[length:var(--fs-xs)] font-medium text-[var(--coral)] hover:opacity-90 disabled:opacity-45"
             >
               <RotateCcw className="h-3 w-3" />
               重新发送
@@ -272,7 +291,7 @@ export function FloatingComposer() {
         {sendState.kind === "unknown" && (
           <div
             role="alert"
-            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-[var(--amber-border)] bg-[var(--amber-bg)] px-3.5 py-2 text-[12.5px] text-[var(--amber)]"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--amber-border)] bg-[var(--amber-bg)] px-3.5 py-2 text-[length:var(--fs-xs)] text-[var(--amber)]"
           >
             <span className="inline-flex min-w-0 items-center gap-1.5">
               <HelpCircle className="h-3.5 w-3.5 shrink-0" />
@@ -281,7 +300,7 @@ export function FloatingComposer() {
             <button
               type="button"
               onClick={() => void handleCheckStatus()}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] font-medium text-[var(--amber)] hover:opacity-90"
+              className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[length:var(--fs-xs)] font-medium text-[var(--amber)] hover:opacity-90"
             >
               <RefreshCw className="h-3 w-3" />
               核对状态
@@ -292,14 +311,24 @@ export function FloatingComposer() {
         {sendState.kind === "blocked" && (
           <div
             role="status"
-            className="mb-2 flex items-center gap-1.5 rounded-[14px] border border-[var(--amber-border)] bg-[var(--amber-bg)] px-3.5 py-2 text-[12.5px] text-[var(--amber)]"
+            className="mb-2 flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--amber-border)] bg-[var(--amber-bg)] px-3.5 py-2 text-[length:var(--fs-xs)] text-[var(--amber)]"
           >
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
             <span>{sendState.label}</span>
           </div>
         )}
 
-        <div className="rounded-[22px] border border-[var(--hairline-strong)] bg-[var(--surface-input)] px-3 py-2.5 shadow-[0_4px_18px_rgba(0,0,0,0.08)] transition-colors focus-within:border-[var(--accent)]/60">
+        <form
+          ref={formRef}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSubmit();
+          }}
+          className="rounded-[var(--r-approval)] border border-[var(--hairline-strong)] bg-[var(--surface-input)] px-3 py-2.5 shadow-[0_4px_18px_rgba(0,0,0,0.08)] transition-colors focus-within:border-[var(--accent)]/60"
+        >
+          <label htmlFor="composer-input" className="sr-only">
+            消息内容
+          </label>
           <textarea
             id="composer-input"
             aria-label="消息内容"
@@ -312,33 +341,28 @@ export function FloatingComposer() {
                 setSessionSendState(activeSessionId, { kind: "idle" });
               }
             }}
-            onCompositionStart={() => {
-              composingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              composingRef.current = false;
-              compositionEndedAtRef.current = Date.now();
+            onCompositionEnd={(e) => {
+              lastCompositionEndAtRef.current = e.timeStamp;
             }}
             onKeyDown={(e) => {
-              const justEndedComposition = Date.now() - compositionEndedAtRef.current < 80;
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !composingRef.current &&
-                !justEndedComposition &&
-                e.nativeEvent.keyCode !== 229 &&
-                !e.nativeEvent.isComposing
-              ) {
+              if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
-                void handleSubmit();
+                const nearCompositionEnd =
+                  lastCompositionEndAtRef.current !== null &&
+                  Math.abs(e.timeStamp - lastCompositionEndAtRef.current) < 50;
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || nearCompositionEnd) {
+                  return;
+                }
+                suppressLineBreakUntilRef.current = e.timeStamp + 100;
+                formRef.current?.requestSubmit();
               }
             }}
             placeholder={placeholderText}
-            className="my-1.5 block max-h-[136px] min-h-[24px] w-full resize-none bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
+            className="composer-autosize my-1 block w-full resize-none bg-transparent px-1.5 text-[length:var(--fs-base)] leading-[1.58] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
           />
 
           {settingsOpen && target === "dsh" && (
-            <div className="grid grid-cols-2 gap-2 border-t border-[var(--hairline)] py-2 text-xs text-[var(--on-surface-variant)] [&_select]:mt-1 [&_select]:block [&_select]:w-full [&_select]:rounded-lg [&_select]:bg-[var(--surface-high)] [&_select]:p-2">
+            <div className="chaobot-dsh-options border-t border-[var(--hairline)] py-2 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] [&_select]:mt-1 [&_select]:block [&_select]:w-full [&_select]:rounded-[var(--r-sm)] [&_select]:bg-[var(--surface-high)] [&_select]:p-2">
               <label>
                 模型
                 <select
@@ -410,7 +434,7 @@ export function FloatingComposer() {
                   <option value="false">关闭</option>
                 </select>
               </label>
-              <p className="col-span-2">
+              <p className="col-span-full">
                 {!catalog
                   ? "正在读取 DSH 选项…"
                   : !models.length || !catalog.permissions?.length
@@ -420,11 +444,11 @@ export function FloatingComposer() {
             </div>
           )}
 
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <span
               id="composer-target-indicator"
               title={workspace?.path || config.tools.defaultRepoRoot || sendTargetLabel}
-              className="inline-flex min-w-0 max-w-[60%] items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[12px] font-medium text-[var(--on-surface)]"
+              className="inline-flex min-h-7 min-w-0 max-w-full items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[length:var(--fs-xs)] font-medium text-[var(--on-surface)] sm:max-w-[65%]"
             >
               <StatusDot
                 variant={
@@ -443,7 +467,7 @@ export function FloatingComposer() {
             {nonDefaultPermission && (
               <span
                 title={`当前权限：${nonDefaultPermission}`}
-                className="inline-flex items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--amber)]"
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2 py-0.5 font-mono text-[length:var(--fs-2xs)] font-medium text-[var(--amber)]"
               >
                 <ShieldAlert className="h-3 w-3" />
                 {nonDefaultPermission}
@@ -455,7 +479,7 @@ export function FloatingComposer() {
                 type="button"
                 aria-expanded={settingsOpen}
                 onClick={() => setSettingsOpen((v) => !v)}
-                className="truncate rounded-lg px-2 py-1 text-xs text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
+                className="min-h-7 truncate rounded-[var(--r-sm)] px-2 py-1 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
               >
                 {selectedModel?.name || "会话选项"} {settingsOpen ? "⌃" : "⌄"}
               </button>
@@ -466,7 +490,7 @@ export function FloatingComposer() {
             {sendState.kind === "sending" && (
               <span
                 role="status"
-                className="inline-flex items-center gap-1 text-[12px] text-[var(--on-surface-variant)]"
+                className="inline-flex items-center gap-1 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)]"
               >
                 <Loader2 className="h-3 w-3 animate-spin" />
                 正在发送…
@@ -475,39 +499,38 @@ export function FloatingComposer() {
             {(sendState.kind === "received" || sendState.kind === "started") && (
               <span
                 role="status"
-                className="inline-flex items-center gap-1 text-[12px] text-[var(--emerald)]"
+                className="inline-flex items-center gap-1 text-[length:var(--fs-xs)] text-[var(--emerald)]"
               >
                 <Check className="h-3 w-3" />
                 {sendState.label}
               </span>
             )}
             {sendState.kind === "idle" && connectionMode === "demo" && (
-              <span className="hidden text-[11.5px] text-[var(--amber)] sm:inline">
+              <span className="hidden text-[length:var(--fs-2xs)] text-[var(--amber)] sm:inline">
                 仅预览，不执行
               </span>
             )}
 
             <button
               id="composer-send-btn"
-              type="button"
+              type="submit"
               disabled={!text.trim() || !canSendInContext}
-              onClick={() => void handleSubmit()}
               aria-label="发送消息"
               className={cn(
-                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-all duration-150",
+                "flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-full transition-all duration-150",
                 text.trim() && canSendInContext
                   ? "bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] shadow-[0_4px_16px_rgba(244,244,246,0.22)] hover:scale-[1.03] active:scale-[0.97]"
                   : "bg-[var(--surface-high)] text-[var(--on-surface-muted)]"
               )}
             >
               {isSending ? (
-                <Loader2 className="h-[16px] w-[16px] animate-spin" />
+                <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <ArrowUp className="h-[18px] w-[18px] stroke-[2.2]" />
+                <ArrowUp className="h-[1.125rem] w-[1.125rem] stroke-[2.2]" />
               )}
             </button>
           </div>
-        </div>
+        </form>
       </div>
     </div>
   );

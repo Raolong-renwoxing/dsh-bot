@@ -6,29 +6,51 @@ const THEME_KEY = "chaobot_ui_theme";
 
 function readInitialTheme(): EyeCareTheme {
   if (typeof window === "undefined") return "warm-dark";
+  const attr = document.documentElement.getAttribute("data-theme");
+  if (attr === "warm-light" || attr === "warm-dark") return attr;
   try {
     const saved = window.localStorage.getItem(THEME_KEY);
     if (saved === "warm-light" || saved === "warm-dark") return saved;
   } catch {
     return "warm-dark";
   }
-  return "warm-dark";
+  return window.matchMedia?.("(prefers-color-scheme: light)").matches
+    ? "warm-light"
+    : "warm-dark";
 }
 
 let currentTheme: EyeCareTheme = readInitialTheme();
 const listeners = new Set<() => void>();
 
-function applyTheme(next: EyeCareTheme) {
-  currentTheme = next;
-  if (typeof document !== "undefined") {
-    document.documentElement.setAttribute("data-theme", next);
+function syncDocumentTheme(next: EyeCareTheme) {
+  if (typeof document === "undefined") return;
+  document.documentElement.setAttribute("data-theme", next);
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) {
+    meta.setAttribute("content", next === "warm-light" ? "light" : "dark");
   }
-  try {
-    window.localStorage.setItem(THEME_KEY, next);
-  } catch {
-    void next;
+}
+
+function applyTheme(next: EyeCareTheme, persist = true) {
+  currentTheme = next;
+  syncDocumentTheme(next);
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_KEY, next);
+    } catch {
+      void next;
+    }
   }
   listeners.forEach((listener) => listener());
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== THEME_KEY) return;
+    if (event.newValue === "warm-light" || event.newValue === "warm-dark") {
+      applyTheme(event.newValue, false);
+    }
+  });
 }
 
 function subscribe(listener: () => void) {
@@ -46,7 +68,7 @@ export function useEyeCareTheme() {
   const theme = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
+    syncDocumentTheme(theme);
   }, [theme]);
 
   const setTheme = useCallback(

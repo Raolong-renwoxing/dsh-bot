@@ -22,13 +22,13 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-code)]">
-      <div className="flex items-center justify-between border-b border-[var(--hairline)] px-3.5 py-1.5 text-[11.5px] text-[var(--on-surface-muted)]">
+    <div className="my-3 overflow-hidden rounded-[var(--r-md)] border border-[var(--hairline)] bg-[var(--surface-code)]">
+      <div className="flex items-center justify-between border-b border-[var(--hairline)] px-3.5 py-1.5 text-[length:var(--fs-2xs)] text-[var(--on-surface-muted)]">
         <span className="font-mono uppercase tracking-[0.04em]">{language || "code"}</span>
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
+          className="inline-flex min-h-6 items-center gap-1 rounded-[var(--r-xs)] px-1.5 py-0.5 text-[length:var(--fs-2xs)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
         >
           {copied ? (
             <>
@@ -43,7 +43,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           )}
         </button>
       </div>
-      <pre className="m-0 overflow-x-auto px-3.5 py-3 font-mono text-[12.5px] leading-[1.65] text-[var(--on-surface)]/92">
+      <pre className="m-0 overflow-x-auto px-3.5 py-3 font-mono text-[0.86em] leading-[1.65] text-[var(--on-surface)]/92">
         <code>{code}</code>
       </pre>
     </div>
@@ -61,27 +61,27 @@ export function MessageProse({ content, streaming }: MessageProseProps) {
   }
 
   return (
-    <div className="chaobot-markdown text-[14.5px] leading-[1.64] text-[var(--on-surface)]/92 break-words">
+    <div className="chaobot-markdown text-[length:var(--fs-base)] leading-[1.64] text-[var(--on-surface)]/92 break-words">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
           h1: ({ children }) => (
-            <h1 className="mt-4 mb-2 text-[19px] font-semibold tracking-[-0.015em] text-[var(--on-surface)] first:mt-0">
+            <h1 className="mt-4 mb-2 text-[1.28em] font-semibold tracking-[-0.015em] text-[var(--on-surface)] first:mt-0">
               {children}
             </h1>
           ),
           h2: ({ children }) => (
-            <h2 className="mt-4 mb-2 text-[16.5px] font-semibold tracking-[-0.01em] text-[var(--on-surface)] first:mt-0">
+            <h2 className="mt-4 mb-2 text-[1.14em] font-semibold tracking-[-0.01em] text-[var(--on-surface)] first:mt-0">
               {children}
             </h2>
           ),
           h3: ({ children }) => (
-            <h3 className="mt-3.5 mb-1.5 text-[15px] font-semibold text-[var(--on-surface)] first:mt-0">
+            <h3 className="mt-3.5 mb-1.5 text-[1.04em] font-semibold text-[var(--on-surface)] first:mt-0">
               {children}
             </h3>
           ),
           h4: ({ children }) => (
-            <h4 className="mt-3 mb-1 text-[14px] font-semibold text-[var(--on-surface)]/90 first:mt-0">
+            <h4 className="mt-3 mb-1 text-[0.96em] font-semibold text-[var(--on-surface)]/90 first:mt-0">
               {children}
             </h4>
           ),
@@ -95,7 +95,7 @@ export function MessageProse({ content, streaming }: MessageProseProps) {
           ),
           hr: () => <hr className="my-4 border-t border-[var(--hairline)]" />,
           blockquote: ({ children }) => (
-            <blockquote className="my-3 rounded-r-[12px] border-l-[3px] border-[var(--accent)] bg-[var(--surface-card)] py-2 pr-3.5 pl-3.5 text-[13.5px] text-[var(--on-surface-variant)]">
+            <blockquote className="my-3 rounded-r-[var(--r-sm)] border-l-[3px] border-[var(--accent)] bg-[var(--surface-card)] py-2 pr-3.5 pl-3.5 text-[0.93em] text-[var(--on-surface-variant)]">
               {children}
             </blockquote>
           ),
@@ -115,20 +115,25 @@ export function MessageProse({ content, streaming }: MessageProseProps) {
             </ul>
           ),
           ol: ({ children }) => (
-            <ol className="tnum my-2 list-decimal space-y-1.5 pl-5 marker:font-mono marker:text-[13px] marker:text-[var(--on-surface-muted)] first:mt-0 last:mb-0">
+            <ol className="tnum my-2 list-decimal space-y-1.5 pl-5 marker:font-mono marker:text-[0.9em] marker:text-[var(--on-surface-muted)] first:mt-0 last:mb-0">
               {children}
             </ol>
           ),
           li: ({ children }) => <li className="pl-0.5 leading-[1.6]">{children}</li>,
           table: ({ children }) => (
-            <div className="my-3 overflow-x-auto rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-card)]">
-              <table className="w-full border-collapse text-left text-[13px] leading-[1.5]">
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label="数据表格"
+              className="my-3 overflow-x-auto rounded-[var(--r-md)] border border-[var(--hairline)] bg-[var(--surface-card)]"
+            >
+              <table className="w-full border-collapse text-left text-[0.9em] leading-[1.5]">
                 {children}
               </table>
             </div>
           ),
           thead: ({ children }) => (
-            <thead className="border-b border-[var(--hairline)] bg-[var(--surface-dim)] text-[12.5px] font-medium text-[var(--on-surface)]">
+            <thead className="border-b border-[var(--hairline)] bg-[var(--surface-dim)] text-[0.92em] font-medium text-[var(--on-surface)]">
               {children}
             </thead>
           ),
@@ -151,7 +156,7 @@ export function MessageProse({ content, streaming }: MessageProseProps) {
           code: ({ children, ...rest }) => (
             <code
               {...rest}
-              className="mx-0.5 rounded-[6px] border border-[var(--hairline)] bg-[var(--surface-dim)] px-1.5 py-[1px] font-mono text-[12.5px] text-[var(--on-surface)]"
+              className="mx-0.5 rounded-[var(--r-xs)] border border-[var(--hairline)] bg-[var(--surface-dim)] px-1.5 py-[1px] font-mono text-[0.86em] text-[var(--on-surface)]"
             >
               {children}
             </code>
@@ -174,7 +179,7 @@ export function MessageProse({ content, streaming }: MessageProseProps) {
         {content}
       </ReactMarkdown>
       {streaming && (
-        <span className="animate-cursor-breathe ml-1 inline-block h-[14px] w-[2px] translate-y-[2px] rounded-full bg-[var(--accent)]" />
+        <span className="animate-cursor-breathe ml-1 inline-block h-[1em] w-[2px] translate-y-[2px] rounded-full bg-[var(--accent)]" />
       )}
     </div>
   );

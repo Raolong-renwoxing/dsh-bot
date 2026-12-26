@@ -13,6 +13,7 @@ import {
   Sun,
 } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
+import { ModalDialog } from "@/components/ui/ModalDialog";
 import { useEyeCareTheme } from "@/lib/theme";
 import { cn, TASK_STATUS_META } from "@/lib/utils";
 import { getPreferredWorkspaceSessionId } from "@/lib/workspaceWorkers";
@@ -47,12 +48,13 @@ export function CommandPalette() {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const lastCompositionEndAtRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (commandPaletteOpen) {
       setQuery("");
       setSelectedIndex(0);
-      window.setTimeout(() => inputRef.current?.focus(), 20);
+      window.requestAnimationFrame(() => inputRef.current?.focus());
     }
   }, [commandPaletteOpen]);
 
@@ -254,26 +256,26 @@ export function CommandPalette() {
     setSelectedIndex(0);
   }, [query]);
 
-  if (!commandPaletteOpen) return null;
-
   return (
-    <div
-      className="animate-backdrop-enter fixed inset-0 z-50 flex items-start justify-center bg-black/58 px-4 pt-[14vh] backdrop-blur-[6px]"
-      role="dialog"
-      aria-modal="true"
-      aria-label="快捷命令面板"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) setCommandPaletteOpen(false);
-      }}
+    <ModalDialog
+      open={commandPaletteOpen}
+      onClose={() => setCommandPaletteOpen(false)}
+      ariaLabel="快捷命令面板"
+      alignTop
+      className="w-[min(35rem,calc(100dvw-1.5rem))]"
     >
-      <div className="glass-modal animate-modal-enter w-full max-w-[560px] overflow-hidden rounded-[22px]">
-        <div className="flex items-center gap-3 border-b border-[var(--hairline)] px-4 py-3.5">
+      <div className="glass-modal flex max-h-[min(80dvh,32rem)] w-full flex-col overflow-hidden rounded-[var(--r-modal)]">
+        <div className="flex items-center gap-3 border-b border-[var(--hairline)] px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-[var(--on-surface-muted)]" />
           <input
             ref={inputRef}
             id="cmdk-search-input"
+            autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onCompositionEnd={(e) => {
+              lastCompositionEndAtRef.current = e.timeStamp;
+            }}
             onKeyDown={(e) => {
               if (e.key === "ArrowDown") {
                 e.preventDefault();
@@ -283,22 +285,26 @@ export function CommandPalette() {
                 setSelectedIndex((i) => Math.max(0, i - 1));
               } else if (e.key === "Enter" && filtered[selectedIndex]) {
                 e.preventDefault();
+                const nearCompositionEnd =
+                  lastCompositionEndAtRef.current !== null &&
+                  Math.abs(e.timeStamp - lastCompositionEndAtRef.current) < 50;
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || nearCompositionEnd) {
+                  return;
+                }
                 filtered[selectedIndex].run();
-              } else if (e.key === "Escape") {
-                setCommandPaletteOpen(false);
               }
             }}
             placeholder="搜索会话、选择工作区新建，或打开设置…"
-            className="flex-1 bg-transparent text-[14.5px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
+            className="min-w-0 flex-1 bg-transparent text-[length:var(--fs-base)] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
           />
-          <kbd className="rounded-md border border-[var(--hairline)] bg-[var(--surface-dim)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--on-surface-muted)]">
+          <kbd className="shrink-0 rounded-[var(--r-xs)] border border-[var(--hairline)] bg-[var(--surface-dim)] px-1.5 py-0.5 font-mono text-[length:var(--fs-2xs)] text-[var(--on-surface-muted)]">
             ESC
           </kbd>
         </div>
 
-        <div className="max-h-[380px] overflow-y-auto p-2">
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {filtered.length === 0 ? (
-            <div className="py-10 text-center text-[13.5px] text-[var(--on-surface-muted)]">
+            <div className="py-10 text-center text-[length:var(--fs-sm)] text-[var(--on-surface-muted)]">
               没有匹配的会话或命令
             </div>
           ) : (
@@ -308,7 +314,7 @@ export function CommandPalette() {
               return (
                 <div key={item.id}>
                   {showGroup && (
-                    <div className="px-2.5 pt-2.5 pb-1 text-[11px] font-medium text-[var(--on-surface-muted)]">
+                    <div className="px-2.5 pt-2.5 pb-1 text-[length:var(--fs-2xs)] font-medium text-[var(--on-surface-muted)]">
                       {item.group}
                     </div>
                   )}
@@ -317,19 +323,21 @@ export function CommandPalette() {
                     onMouseEnter={() => setSelectedIndex(idx)}
                     onClick={item.run}
                     className={cn(
-                      "flex w-full items-center gap-3 rounded-[13px] px-2.5 py-2 text-left transition-colors",
+                      "flex min-h-10 w-full items-center gap-3 rounded-[var(--r-sm)] px-2.5 py-2 text-left transition-colors",
                       isSelected ? "bg-white/[0.1]" : "hover:bg-[var(--surface-high)]"
                     )}
                   >
-                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-dim)]">
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--r-sm)] bg-[var(--surface-dim)]">
                       {item.icon}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-[13.5px] font-medium text-[var(--on-surface)]">
+                      <p className="truncate text-[length:var(--fs-sm)] font-medium text-[var(--on-surface)]">
                         {item.title}
                       </p>
                       {item.subtitle && (
-                        <p className="truncate text-[12px] text-[var(--on-surface-muted)]">{item.subtitle}</p>
+                        <p className="truncate text-[length:var(--fs-xs)] text-[var(--on-surface-muted)]">
+                          {item.subtitle}
+                        </p>
                       )}
                     </div>
                   </button>
@@ -339,6 +347,6 @@ export function CommandPalette() {
           )}
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

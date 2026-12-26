@@ -41,24 +41,28 @@ export function TaskDispatchCard({
       type="button"
       onClick={() => onDrillIn(task.id)}
       className={cn(
-        "glass-card glass-card-interactive group mt-2.5 flex w-full items-center justify-between gap-3 rounded-[16px] px-3.5 py-3 text-left"
+        "glass-card glass-card-interactive chaobot-task-card group mt-2.5 w-full rounded-[var(--r-card)] px-3.5 py-3 text-left"
       )}
     >
-      <div className="flex min-w-0 items-center gap-3">
-        <BotAvatar kind={task.worker} size="sm" />
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="truncate text-[14px] font-medium text-[var(--on-surface)]">{task.title}</span>
+      <div className="flex min-w-0 items-start gap-2.5 sm:items-center sm:gap-3">
+        <BotAvatar kind={task.worker} size="sm" className="mt-0.5 sm:mt-0" />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <span className="break-words text-[length:var(--fs-sm)] font-medium text-[var(--on-surface)]">
+              {task.title}
+            </span>
             <span
-              className="rounded-full px-2 py-0.5 font-mono text-[11px] font-medium"
+              className="rounded-full px-2 py-0.5 font-mono text-[length:var(--fs-2xs)] font-medium"
               style={{ color: workerMeta.color, backgroundColor: workerMeta.bg }}
             >
               {task.projectName} · {task.id}
             </span>
           </div>
-          <p className="mt-1 truncate text-[12.5px] text-[var(--on-surface-variant)]">{subtitle}</p>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--on-surface-muted)]">
-            {task.diffSummary && <span className="truncate font-mono">{task.diffSummary}</span>}
+          <p className="mt-1 break-words text-[length:var(--fs-xs)] text-[var(--on-surface-variant)]">
+            {subtitle}
+          </p>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[length:var(--fs-2xs)] text-[var(--on-surface-muted)]">
+            {task.diffSummary && <span className="break-all font-mono">{task.diffSummary}</span>}
             {task.outputFiles && task.outputFiles.length > 0 && (
               <span className="inline-flex shrink-0 items-center gap-1 text-[var(--on-surface-variant)]">
                 <FileText className="h-3 w-3" />
@@ -75,10 +79,10 @@ export function TaskDispatchCard({
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2.5">
+      <div className="chaobot-task-card-status flex shrink-0 items-center gap-2">
         <span
           className={cn(
-            "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium",
+            "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[length:var(--fs-xs)] font-medium",
             statusMeta.tone === "amber" && "bg-[var(--amber-bg)] text-[var(--amber)]",
             statusMeta.tone === "emerald" && "bg-[var(--emerald-bg)] text-[var(--emerald)]",
             statusMeta.tone === "coral" && "bg-[var(--coral-bg)] text-[var(--coral)]",
