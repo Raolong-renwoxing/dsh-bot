@@ -4,7 +4,7 @@ use crate::backend::dsh_bridge::{
 use crate::backend::models::{
     ActivityEvent, ApprovalRequest, BootstrapResponse, ChatMessage, HealthServiceItem,
     HealthSnapshot, PersistedState, RoutineItem, StoredConfig, ToolScanItem, WorkerKind,
-    WorkerTask, WsServerEvent,
+    TaskStatus, WorkerTask, WsServerEvent,
 };
 use crate::backend::tools::scan_dsh_desktop_tool;
 use chrono::Utc;
@@ -208,6 +208,23 @@ impl BackendState {
         let _ = self.events_tx.send(WsServerEvent::MessageAdded { message: msg });
     }
 
+    pub async fn update_dsh_progress(&self, task_id: &str, session: &str, waiting: bool) {
+        let task = {
+            let mut state = self.state.write().await;
+            let Some(task) = state.tasks.iter_mut().find(|t| t.id == task_id) else { return };
+            if !matches!(task.status, TaskStatus::Running | TaskStatus::WaitingApproval) {
+                return;
+            }
+            task.native_session_id = Some(session.to_owned());
+            task.status = if waiting { TaskStatus::WaitingApproval } else { TaskStatus::Running };
+            task.last_output_preview = if waiting { "请在 DSH 桌面端处理审批" } else { "DSH 执行中" }.into();
+            task.updated_at = Utc::now().to_rfc3339();
+            task.clone()
+        };
+        self.persist_state().await;
+        let _ = self.events_tx.send(WsServerEvent::TaskUpdated { task });
+    }
+
     pub async fn upsert_task(&self, task: WorkerTask) {
         {
             let mut st = self.state.write().await;
@@ -320,7 +337,7 @@ impl BackendState {
             config,
             tool_scans,
             dsh_bridge,
-            tasks: st.tasks,
+            tasks: st.tasks.into_iter().filter(|task| task.worker == WorkerKind::Dsh).collect(),
             messages: st.messages,
             approvals: st.approvals,
             routines: st.routines,

@@ -42,6 +42,7 @@ function ChaoBotShell() {
         >
           <div className="relative h-full">
             <BotSidebar
+              onNavigate={() => setMobileDrawerOpen(false)}
               onQuickDispatchOpen={() => {
                 setMobileDrawerOpen(false);
                 setQuickDispatchTrigger(true);

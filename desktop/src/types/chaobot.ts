@@ -1,4 +1,17 @@
 export type WorkerKind = "dsh";
+export interface DshOptions {
+  provider?: string;
+  model?: string;
+  reasoningEffort?: string;
+  permission?: string;
+  agentTeams?: boolean;
+}
+export interface DshCatalog {
+  models?: { id: string; name: string; models: {
+    id: string; name: string; reasoning?: { efforts: { id: string; name: string }[] }
+  }[] }[];
+  permissions?: { value: string; name: string; description?: string }[];
+}
 
 export type TaskStatus =
   | "queued"
@@ -65,6 +78,7 @@ export interface DshTranscriptResponse {
   title?: string;
   cwd?: string;
   transcript?: string;
+  messages?: { role: "user" | "assistant" | "system"; content: string }[];
   error?: string;
 }
 

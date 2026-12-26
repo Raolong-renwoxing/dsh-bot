@@ -3,6 +3,7 @@ import type {
   DshWorkspaceInfo,
   TaskStatus,
   WorkerTask,
+  WorkerKind,
 } from "@/types/chaobot";
 
 export const WORKSPACE_KEY_PREFIX = "ws:";
@@ -33,7 +34,7 @@ export interface WorkspaceWorker {
   name: string;
   path: string;
   sessions: WorkspaceSessionItem[];
-  archivedTasks: WorkerTask[];
+  worker: WorkerKind;
   runningCount: number;
   waitingApprovalCount: number;
   unread: boolean;
@@ -104,16 +105,18 @@ export function buildWorkspaceWorkers(
   workspaces: DshWorkspaceInfo[],
   dshSessions: DshSessionSummary[],
   tasks: WorkerTask[],
-  defaultRepoRoot: string
+  defaultRepoRoot: string,
+  archivedIds: string[] = []
 ): WorkspaceWorker[] {
   const buckets = new Map<string, WorkspaceWorker>();
 
-  const ensureBucket = (rawPath: string, explicitName?: string): WorkspaceWorker | undefined => {
+  const ensureBucket = (rawPath: string, explicitName?: string, worker: WorkerKind = "dsh"): WorkspaceWorker | undefined => {
     const candidatePath = rawPath.trim() || defaultRepoRoot.trim();
     const norm = normalizeWorkspacePath(candidatePath);
     if (!norm) return undefined;
 
-    const existing = buckets.get(norm);
+    const key = worker + ":" + norm;
+    const existing = buckets.get(key);
     if (existing) {
       if (!existing.name && explicitName?.trim()) {
         existing.name = explicitName.trim();
@@ -122,16 +125,16 @@ export function buildWorkspaceWorkers(
     }
 
     const bucket: WorkspaceWorker = {
-      key: `${WORKSPACE_KEY_PREFIX}${norm}`,
+      key: `${WORKSPACE_KEY_PREFIX}${key}`,
       name: explicitName?.trim() || getWorkspaceBasename(candidatePath) || candidatePath,
       path: candidatePath.replace(/[\\/]+$/, "") || candidatePath,
       sessions: [],
-      archivedTasks: [],
+      worker,
       runningCount: 0,
       waitingApprovalCount: 0,
       unread: false,
     };
-    buckets.set(norm, bucket);
+    buckets.set(key, bucket);
     return bucket;
   };
 
@@ -139,17 +142,16 @@ export function buildWorkspaceWorkers(
     ensureBucket(ws.path, ws.name);
   }
 
+  const hidden = new Set(archivedIds);
   const boundNativeIds = new Set<string>();
   for (const task of tasks) {
-    const bucket = ensureBucket(task.repoRoot || task.workingDir, task.projectName);
-    if (!bucket) continue;
-    if (task.archived) {
-      bucket.archivedTasks.push(task);
-      continue;
-    }
-    if (task.nativeSessionId) {
+    if (task.worker === "dsh" && task.nativeSessionId) {
       boundNativeIds.add(task.nativeSessionId);
+      if (hidden.has(task.nativeSessionId)) continue;
     }
+    if (task.archived) continue;
+    const bucket = ensureBucket(task.repoRoot || task.workingDir, task.projectName, task.worker);
+    if (!bucket) continue;
     bucket.sessions.push({
       kind: "task",
       id: task.id,
@@ -162,7 +164,7 @@ export function buildWorkspaceWorkers(
   }
 
   for (const session of dshSessions) {
-    if (session.isSubagent || boundNativeIds.has(session.id)) continue;
+    if (hidden.has(session.id) || session.isSubagent || boundNativeIds.has(session.id)) continue;
     const bucket = ensureBucket(session.cwd ?? defaultRepoRoot);
     if (!bucket) continue;
     bucket.sessions.push({
@@ -244,22 +246,6 @@ export function resolveWorkspaceContext(
     const sessionItem = workspace.sessions.find((item) => item.id === activeSessionId);
     if (sessionItem) {
       return { workspace, sessionItem, isNewSession: false };
-    }
-    const archivedTask = workspace.archivedTasks.find((t) => t.id === activeSessionId);
-    if (archivedTask) {
-      return {
-        workspace,
-        sessionItem: {
-          kind: "task",
-          id: archivedTask.id,
-          nativeSessionId: archivedTask.nativeSessionId,
-          title: archivedTask.title,
-          status: archivedTask.status,
-          updatedAt: archivedTask.updatedAt,
-          task: archivedTask,
-        },
-        isNewSession: false,
-      };
     }
   }
 

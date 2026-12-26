@@ -3,13 +3,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
 /// Active engineering worker type.
-/// Currently only DSH Desktop (`dsh`) is supported; legacy persisted values
-/// (`claude`, `codex`) gracefully normalize to `Dsh` so existing configs/state stay intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerKind {
     #[default]
     Dsh,
+    Codex,
 }
 
 impl<'de> Deserialize<'de> for WorkerKind {
@@ -17,8 +16,11 @@ impl<'de> Deserialize<'de> for WorkerKind {
     where
         D: Deserializer<'de>,
     {
-        let _raw = Option::<String>::deserialize(deserializer)?;
-        Ok(Self::Dsh)
+        match Option::<String>::deserialize(deserializer)?.as_deref() {
+            Some("codex") => Ok(Self::Codex),
+            Some("dsh" | "claude") | None => Ok(Self::Dsh),
+            Some(_) => Err(serde::de::Error::custom("unknown worker")),
+        }
     }
 }
 
@@ -26,6 +28,7 @@ impl WorkerKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Dsh => "DSH 桌面端",
+            Self::Codex => "Codex",
         }
     }
 }
@@ -486,12 +489,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_worker_kinds_normalize_to_dsh() {
+    fn codex_is_distinct_from_legacy_dsh_values() {
         let w1: WorkerKind = serde_json::from_str("\"claude\"").unwrap();
         let w2: WorkerKind = serde_json::from_str("\"codex\"").unwrap();
         let w3: WorkerKind = serde_json::from_str("\"dsh\"").unwrap();
         assert_eq!(w1, WorkerKind::Dsh);
-        assert_eq!(w2, WorkerKind::Dsh);
+        assert_eq!(w2, WorkerKind::Codex);
         assert_eq!(w3, WorkerKind::Dsh);
     }
 
@@ -535,4 +538,14 @@ mod tests {
         assert_eq!(parsed.tools.default_worker, WorkerKind::Dsh);
         assert_eq!(parsed.tools.default_repo_root, "E:/dsh-bot");
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DshOptions {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub permission: Option<String>,
+    pub agent_teams: Option<bool>,
 }

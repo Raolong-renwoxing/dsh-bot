@@ -1,3 +1,4 @@
+import type { DshOptions } from "@/types/chaobot";
 import { isLoopbackUrl, isTauriDesktop } from "@/services/platform";
 import type {
   BootstrapResponse,
@@ -114,10 +115,15 @@ export class ZeroClawApiClient {
     return this.request("/api/dsh/status", undefined, 5000);
   }
 
+  async fetchDshCatalog(): Promise<import("@/types/chaobot").DshCatalog> {
+    return this.request("/api/dsh/options", undefined, 15000);
+  }
+
   async fetchDshSessions(): Promise<{
     ok: boolean;
     connected: boolean;
     sessions: DshSessionSummary[];
+    archivedSessionIds?: string[];
     runningCount: number;
     error?: string;
   }> {
@@ -128,7 +134,7 @@ export class ZeroClawApiClient {
     return this.request<DshTranscriptResponse>(
       `/api/dsh/sessions/${encodeURIComponent(sessionId)}/transcript`,
       undefined,
-      12000
+      70000
     );
   }
 
@@ -147,7 +153,7 @@ export class ZeroClawApiClient {
   async sendChatMessage(
     sessionId: string,
     content: string,
-    opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean }
+    opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean; dshOptions?: DshOptions }
   ): Promise<unknown> {
     return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
@@ -156,6 +162,7 @@ export class ZeroClawApiClient {
         worker: opts?.worker,
         repoRoot: opts?.repoRoot,
         forceDispatch: opts?.forceDispatch,
+        dshOptions: opts?.dshOptions,
       }),
     });
   }
@@ -166,6 +173,7 @@ export class ZeroClawApiClient {
     repoRoot?: string;
     isolateWorktree?: boolean;
     nativeSessionId?: string;
+    dshOptions?: DshOptions;
   }): Promise<WorkerTask> {
     return this.request("/api/tasks", {
       method: "POST",

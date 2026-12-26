@@ -3,7 +3,7 @@ use chrono::DateTime;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,53 @@ pub struct DshWorkspaceInfo {
     pub id: String,
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing)]
+    session_ids: Vec<String>,
+    #[serde(default, skip_serializing)]
+    archived: bool,
+}
+
+#[derive(Default)]
+struct WorkspaceCache {
+    items: Vec<DshWorkspaceInfo>,
+    archived: HashSet<String>,
+}
+
+impl WorkspaceCache {
+    fn apply(&mut self, frame: &Value) {
+        let baseline = matches!(frame["type"].as_str(), Some("baseline" | "replace") | None);
+        if baseline || frame["type"] == "archived" {
+            self.archived = frame["value"]["archivedSessionIds"]
+                .as_array()
+                .or_else(|| frame["archivedSessionIds"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        apply_workspace_follow_frame(&mut self.items, frame);
+    }
+
+    fn visible(&self) -> Vec<DshWorkspaceInfo> {
+        self.items
+            .iter()
+            .filter(|w| {
+                !w.archived
+                    && (w.session_ids.is_empty()
+                        || w.session_ids.iter().any(|id| !self.archived.contains(id)))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn archived_ids(&self) -> HashSet<String> {
+        let mut ids = self.archived.clone();
+        for workspace in self.items.iter().filter(|w| w.archived) {
+            ids.extend(workspace.session_ids.iter().cloned());
+        }
+        ids
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,7 +194,7 @@ pub struct DshDesktopBridge {
     stream_seq: AtomicU64,
     bridge_seq: AtomicU64,
     follow_streams: Arc<Mutex<HashMap<String, String>>>,
-    workspaces_cache: Arc<RwLock<Vec<DshWorkspaceInfo>>>,
+    workspaces_cache: Arc<RwLock<WorkspaceCache>>,
     last_error: Arc<RwLock<Option<String>>>,
 }
 
@@ -161,7 +208,7 @@ impl DshDesktopBridge {
             stream_seq: AtomicU64::new(1),
             bridge_seq: AtomicU64::new(1),
             follow_streams: Arc::new(Mutex::new(HashMap::new())),
-            workspaces_cache: Arc::new(RwLock::new(Vec::new())),
+            workspaces_cache: Arc::new(RwLock::new(WorkspaceCache::default())),
             last_error: Arc::new(RwLock::new(None)),
         })
     }
@@ -183,7 +230,11 @@ impl DshDesktopBridge {
     }
 
     pub async fn workspaces_snapshot(&self) -> Vec<DshWorkspaceInfo> {
-        self.workspaces_cache.read().await.clone()
+        self.workspaces_cache.read().await.visible()
+    }
+
+    pub async fn archived_session_ids(&self) -> HashSet<String> {
+        self.workspaces_cache.read().await.archived_ids()
     }
 
     pub async fn status_snapshot(&self, bridge_port: u16, has_token: bool) -> DshBridgeStatus {
@@ -386,7 +437,7 @@ impl DshDesktopBridge {
                                             }
                                         } else if stream_id == "$workspaces" {
                                             let mut guard = me.workspaces_cache.write().await;
-                                            apply_workspace_follow_frame(&mut guard, &value);
+                                            guard.apply(&value);
                                         } else if !stream_id.is_empty() {
                                             let _ = me.events_tx.send(DshBridgeEvent::StreamItem {
                                                 stream_id: stream_id.to_string(),
@@ -579,6 +630,23 @@ impl DshDesktopBridge {
         self.follow_streams.lock().unwrap().remove(session_id);
     }
 
+    pub async fn apply_options(&self, id: &str, opts: &crate::backend::models::DshOptions) -> Result<(), String> {
+        if let (Some(provider), Some(model)) = (&opts.provider, &opts.model) {
+            let mut request = json!({"sessionId":id, "provider":provider, "model":model});
+            if let Some(effort) = &opts.reasoning_effort {
+                request["reasoningEffort"] = json!(effort);
+            }
+            self.call_unary("session/selectModel", json!({"request":request})).await?;
+        }
+        if let Some(enabled) = opts.agent_teams {
+            self.call_unary("agentTeams/setEnabled", json!({"agentId":id,"enabled":enabled})).await?;
+        }
+        if let Some(preset) = &opts.permission {
+            self.call_unary("permissionPresets/set", json!({"request":{"sessionId":id,"preset":preset}})).await?;
+        }
+        Ok(())
+    }
+
     pub async fn session_activity(&self) -> Result<Vec<DshSessionSummary>, String> {
         let val = self
             .call_unary("session/list", json!({ "_request": {} }))
@@ -586,18 +654,45 @@ impl DshDesktopBridge {
         if !(val.is_array() || val["sessions"].is_array() || val["items"].is_array()) {
             return Err("DSH 桌面端未返回有效的会话列表".to_string());
         }
-        Ok(parse_session_list(&val, usize::MAX))
+        let archived = self.archived_session_ids().await;
+        let mut sessions = parse_session_list(&val, usize::MAX);
+        sessions.retain(|s| !archived.contains(&s.id)
+            && !s.parent_session_id.as_ref().is_some_and(|id| archived.contains(id)));
+        Ok(sessions)
     }
 
     pub async fn transcript(&self, id: &str) -> Result<String, String> {
-        let request = json!({"request": {
-            "address": {"kind":"session", "sessionId":id}, "maxMessages":32
+        Ok(render_transcript(&self.transcript_messages(id).await?))
+    }
+
+    pub async fn transcript_messages(&self, id: &str) -> Result<Vec<TranscriptMessage>, String> {
+        let mut request = json!({"request": {
+            "address": {"kind":"session", "sessionId":id}, "maxMessages":128
         }});
-        let page = match self.call_unary("session/events", request.clone()).await {
-            Ok(page) => page,
-            Err(_) => self.call_unary("session/page", request).await?,
-        };
-        render_transcript(&page)
+        let mut endpoint = "session/events";
+        let mut pages = Vec::new();
+        loop {
+            let page = match self.call_unary(endpoint, request.clone()).await {
+                Ok(page) => page,
+                Err(_) if pages.is_empty() => {
+                    endpoint = "session/page";
+                    self.call_unary(endpoint, request.clone()).await?
+                }
+                Err(err) => return Err(err),
+            };
+            let records = page["records"]
+                .as_array()
+                .ok_or("无法识别 DSH 历史记录格式")?;
+            pages.push(transcript_edits(records));
+            if page["hasMore"] != true {
+                break;
+            }
+            let first = records.iter().find_map(|r| r["event"]["seq"].as_u64())
+                .filter(|seq| request["request"]["beforeSeq"].as_u64().is_none_or(|prev| *seq < prev))
+                .ok_or("DSH 未返回更早的历史记录，请重试")?;
+            request["request"]["beforeSeq"] = json!(first);
+        }
+        Ok(replay_transcript(pages))
     }
 
     pub async fn session_list(&self, limit: usize) -> Result<Vec<DshSessionSummary>, String> {
@@ -704,6 +799,9 @@ pub struct DshTurnOutcome {
     pub terminal_tail: Vec<String>,
 }
 
+#[path = "../../../../crates/chaobot-supervisor/src/dsh/activity.rs"]
+mod activity;
+
 /// Execute a single user turn against the connected DSH Desktop session via reverse WebSocket bridge.
 pub async fn run_dsh_desktop_turn(
     bridge: &Arc<DshDesktopBridge>,
@@ -711,6 +809,8 @@ pub async fn run_dsh_desktop_turn(
     working_dir: &str,
     existing_session_id: Option<&str>,
     timeout_secs: u64,
+    options: Option<&crate::backend::models::DshOptions>,
+    progress: Option<(&super::state::BackendState, &str)>,
 ) -> Result<DshTurnOutcome, String> {
     if !bridge.is_connected() {
         return Err(
@@ -743,6 +843,12 @@ pub async fn run_dsh_desktop_turn(
         }
     };
 
+    if let Some((state, task_id)) = progress {
+        state.update_dsh_progress(task_id, &session_id, false).await;
+    }
+    if let Some(options) = options {
+        bridge.apply_options(&session_id, options).await?;
+    }
     let follow_stream_id = bridge.ensure_follow_session(&session_id).await?;
     let mut rx = bridge.subscribe();
 
@@ -763,11 +869,28 @@ pub async fn run_dsh_desktop_turn(
     let wait_res = tokio::time::timeout(dur, async {
         let mut accumulated = String::new();
         let mut thinking_chunks = Vec::<String>::new();
+        let mut approvals = std::collections::HashSet::new();
         let mut last_final_text = String::new();
         let mut last_final_thinking: Option<String> = None;
 
         loop {
             match rx.recv().await {
+                Ok(DshBridgeEvent::Waterfall { event, agent_id, event_id, .. })
+                    if event == "approval/request" && agent_id == session_id =>
+                {
+                    if approvals.insert(event_id) {
+                        if let Some((state, task_id)) = progress {
+                            state.update_dsh_progress(task_id, &session_id, true).await;
+                        }
+                    }
+                }
+                Ok(DshBridgeEvent::CancelWaterfall { event_id }) => {
+                    if approvals.remove(&event_id) && approvals.is_empty() {
+                        if let Some((state, task_id)) = progress {
+                            state.update_dsh_progress(task_id, &session_id, false).await;
+                        }
+                    }
+                }
                 Ok(DshBridgeEvent::StreamItem { stream_id, value })
                     if stream_id == follow_stream_id =>
                 {
@@ -831,12 +954,22 @@ pub async fn run_dsh_desktop_turn(
                             if let Some(err) = err_msg {
                                 return Err(format!("DSH 桌面端执行中断：{err}"));
                             }
+                            let sessions = bridge.call_unary("session/list", json!({"_request": {}})).await?;
+                            if activity::has_running_descendants(&sessions, &session_id)? {
+                                // DSH wakes the parent for each child result on this same stream.
+                                tail.push("子任务仍在运行，等待主智能体汇总。".into());
+                                accumulated.clear();
+                                thinking_chunks.clear();
+                                last_final_text.clear();
+                                last_final_thinking = None;
+                                continue;
+                            }
                             let raw_reply = if !last_final_text.trim().is_empty() {
                                 last_final_text
                             } else if !accumulated.trim().is_empty() {
                                 accumulated
                             } else {
-                                "DSH 桌面端已完成本轮执行。".to_string()
+                                return Err("DSH 主智能体结束本轮但未返回正文。".into());
                             };
                             let combined_thinking = last_final_thinking.or_else(|| {
                                 let joined = thinking_chunks.join("");
@@ -863,14 +996,7 @@ pub async fn run_dsh_desktop_turn(
                     if let Some(err) = error {
                         return Err(format!("DSH 桌面端会话流异常结束：{err}"));
                     }
-                    let raw_reply = if !last_final_text.trim().is_empty() {
-                        last_final_text
-                    } else if !accumulated.trim().is_empty() {
-                        accumulated
-                    } else {
-                        "DSH 桌面端会话流已结束。".to_string()
-                    };
-                    return Ok((raw_reply, last_final_thinking));
+                    return Err("DSH 会话流提前结束，未收到主智能体最终回复。".into());
                 }
                 Ok(DshBridgeEvent::Disconnected { reason }) => {
                     return Err(format!("DSH 桌面端桥接断开：{reason}"));
@@ -889,13 +1015,12 @@ pub async fn run_dsh_desktop_turn(
         Ok(Ok((raw_reply, raw_thinking))) => {
             let (clean_reply, extracted_thinking) =
                 crate::backend::llm::split_thinking_and_content(&raw_reply, raw_thinking.as_deref());
+            if clean_reply.trim().is_empty() {
+                return Err("DSH 主智能体结束本轮但未返回正文。".into());
+            }
             Ok(DshTurnOutcome {
                 session_id,
-                reply: if clean_reply.trim().is_empty() {
-                    "DSH 桌面端已完成本轮执行。".to_string()
-                } else {
-                    clean_reply
-                },
+                reply: clean_reply,
                 thinking: extracted_thinking,
                 terminal_tail: tail,
             })
@@ -1190,6 +1315,14 @@ fn parse_workspace_entry(w: &Value) -> Option<DshWorkspaceInfo> {
         id,
         name,
         path: path.to_string(),
+        session_ids: w["sessionIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        archived: is_archived(w),
     })
 }
 
@@ -1255,17 +1388,25 @@ pub fn apply_workspace_follow_frame(list: &mut Vec<DshWorkspaceInfo>, frame: &Va
 
 // Only surface text belongs in the supervisor transcript. Never include tool inputs,
 // results, internal reasoning or events replaced by later edits.
-fn render_transcript(page: &Value) -> Result<String, String> {
-    let records = page["records"]
-        .as_array()
-        .ok_or("无法识别 DSH 历史记录格式")?;
-    let mut lines: Vec<(u64, String)> = Vec::new();
+#[derive(Debug, Serialize)]
+pub struct TranscriptMessage {
+    role: &'static str,
+    content: String,
+}
+
+enum TranscriptEdit {
+    Replace(u64, u64),
+    Append(u64, TranscriptMessage),
+}
+
+fn transcript_edits(records: &[Value]) -> Vec<TranscriptEdit> {
+    let mut edits = Vec::new();
     for record in records {
         let e = &record["event"];
         let op = &e["surfaceOp"];
         if op["op"] == "replace" {
             if let (Some(a), Some(b)) = (op["startSeq"].as_u64(), op["endSeq"].as_u64()) {
-                lines.retain(|(n, _)| !(a..=b).contains(n));
+                edits.push(TranscriptEdit::Replace(a, b));
             }
         }
         let (role, msg) = match e["type"].as_str() {
@@ -1274,38 +1415,57 @@ fn render_transcript(page: &Value) -> Result<String, String> {
                     .as_str()
                     .is_none_or(|kind| kind == "user") =>
             {
-                ("用户", &e["data"])
+                ("user", &e["data"])
             }
-            Some("assistant/message") => ("DSH", e),
+            Some("assistant/message") => ("assistant", e),
             _ => continue,
         };
         let (text, _) = extract_assistant_parts(msg);
-        let text = if role == "DSH" {
+        let text = if role == "assistant" {
             super::llm::split_thinking_and_content(&text, None).0
         } else {
             text
         };
         if !text.trim().is_empty() {
-            lines.push((
+            edits.push(TranscriptEdit::Append(
                 e["seq"].as_u64().unwrap_or_default(),
-                format!("**{role}**\n\n{}", text.trim()),
+                TranscriptMessage {
+                    role,
+                    content: text,
+                },
             ));
         }
     }
-    if lines.is_empty() {
-        return Ok("这段 DSH 历史中没有可显示的文字消息。".into());
+    edits
+}
+
+fn replay_transcript(pages: Vec<Vec<TranscriptEdit>>) -> Vec<TranscriptMessage> {
+    let mut messages = Vec::new();
+    for edit in pages.into_iter().rev().flatten() {
+        match edit {
+            TranscriptEdit::Replace(a, b) => messages.retain(|(n, _)| !(a..=b).contains(n)),
+            TranscriptEdit::Append(seq, msg) => messages.push((seq, msg)),
+        }
     }
-    let text = lines
-        .into_iter()
-        .map(|(_, line)| line)
+    messages.into_iter().map(|(_, msg)| msg).collect()
+}
+
+pub fn render_transcript(messages: &[TranscriptMessage]) -> String {
+    if messages.is_empty() {
+        return "这段 DSH 历史中没有可显示的文字消息。".into();
+    }
+    messages
+        .iter()
+        .map(|msg| {
+            let role = if msg.role == "user" { "用户" } else { "DSH" };
+            format!("**{role}**\n\n{}", msg.content)
+        })
         .collect::<Vec<_>>()
-        .join("\n\n");
-    let start = text.ceil_char_boundary(text.len().saturating_sub(24000));
-    Ok(if start > 0 || page["hasMore"] == true {
-        format!("（仅显示最近的对话）\n\n{}", &text[start..])
-    } else {
-        text
-    })
+        .join("\n\n")
+}
+
+fn is_archived(value: &Value) -> bool {
+    value["archived"] == true || value["isArchived"] == true || !value["archivedAt"].is_null()
 }
 
 fn session_id(value: &Value) -> Option<&str> {
@@ -1323,6 +1483,7 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
         .map(Vec::as_slice)
         .unwrap_or_default();
 
+    let running_parents = activity::running_parents(arr);
     let mut catalog = HashMap::new();
     for parent in arr {
         let Some(parent_id) = session_id(parent) else {
@@ -1341,6 +1502,9 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
         .filter_map(|s| {
             let id = session_id(s)?;
             let values = &s["projections"]["values"];
+            if is_archived(s) || is_archived(values) {
+                return None;
+            }
             let parent = catalog.get(id);
             let is_subagent = match s["origin"].as_str() {
                 Some(origin) => origin == "subagent",
@@ -1396,7 +1560,7 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
                     .or_else(|| s["projectPath"].as_str())
                     .map(str::to_string),
                 updated_at,
-                active: s["running"]
+                active: running_parents.contains(id) || s["running"]
                     .as_bool()
                     .or_else(|| s["active"].as_bool())
                     .unwrap_or(false),
@@ -1418,7 +1582,7 @@ mod tests {
                     "sessionId": "session-abc",
                     "cwd": "E:\\dsh-bot",
                     "updatedAt": 1797692631000i64,
-                    "running": true,
+                    "running": false,
                     "projections": {
                         "values": {
                             "title": "修复切换工作目录的 bug",
@@ -1442,6 +1606,48 @@ mod tests {
         assert_eq!(list[1].title, "排查子任务");
         assert!(list[1].is_subagent);
         assert_eq!(list[1].parent_session_id.as_deref(), Some("session-abc"));
+    }
+
+    #[test]
+    fn archived_workspace_members_remain_hidden_until_restored() {
+        let mut cache = WorkspaceCache::default();
+        cache.apply(&json!({"type":"baseline","value":{
+            "archivedSessionIds":["a"],
+            "items":[{"workspaceId":"one","path":"p","sessionIds":["a"]},
+                     {"workspaceId":"two","path":"q","sessionIds":["b"]}]
+        }}));
+        assert_eq!(cache.visible().len(), 1);
+        assert_eq!(cache.visible()[0].id, "two");
+        cache.apply(&json!({"type":"archived","archivedSessionIds":["a","b"]}));
+        assert!(cache.visible().is_empty());
+        cache.apply(&json!({"type":"archived","archivedSessionIds":[]}));
+        assert_eq!(cache.visible().len(), 2);
+        let sessions = parse_session_list(
+            &json!([
+                {"sessionId":"a","archived":true},{"sessionId":"b"}
+            ]),
+            1,
+        );
+        assert_eq!(sessions[0].id, "b");
+    }
+
+    #[test]
+    fn history_preserves_roles_and_long_messages_across_page_edits() {
+        let content = "甲".repeat(10000);
+        let earlier = transcript_edits(&[
+            json!({"event":{"seq":1,"type":"user/message","data":{"content":content}}}),
+            json!({"event":{"seq":2,"type":"assistant/message","message":{"content":"old"}}}),
+        ]);
+        let latest = transcript_edits(&[json!({"event":{"seq":3,"type":"assistant/message",
+                "surfaceOp":{"op":"replace","startSeq":2,"endSeq":2},
+                "message":{"content":"new"}}})]);
+        let messages = replay_transcript(vec![latest, earlier]);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content, content);
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].content, "new");
+        assert!(render_transcript(&messages).contains(&content));
     }
 
     #[test]

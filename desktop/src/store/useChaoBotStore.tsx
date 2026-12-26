@@ -1,3 +1,4 @@
+import type { DshOptions } from "@/types/chaobot";
 import {
   createContext,
   useCallback,
@@ -80,7 +81,7 @@ interface ChaoBotContextValue {
   dismissToast: (id: string) => void;
   sendMessage: (
     content: string,
-    opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean }
+    opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean; dshOptions?: DshOptions }
   ) => Promise<void>;
   dispatchQuickTask: (payload: {
     worker: WorkerKind;
@@ -88,6 +89,7 @@ interface ChaoBotContextValue {
     repoRoot: string;
     isolateWorktree: boolean;
     nativeSessionId?: string;
+    dshOptions?: DshOptions;
   }) => Promise<WorkerTask | undefined>;
   fetchDshTranscript: (nativeSessionId: string) => Promise<DshTranscriptResponse>;
   decideApproval: (
@@ -146,6 +148,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const [toolScans, setToolScans] = useState<ToolScanItem[]>(initial.toolScans);
   const [dshBridge, setDshBridge] = useState<DshBridgeStatus>(initial.dshBridge);
   const [dshSessionsError, setDshSessionsError] = useState("");
+  const [archivedIds, setArchivedIds] = useState<string[]>([]);
   const [dshSessions, setDshSessions] = useState<DshSessionSummary[]>(initial.dshSessions);
   const [tasks, setTasks] = useState<WorkerTask[]>(initial.tasks);
   const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>(
@@ -316,6 +319,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         }
         setDshSessionsError("");
         setDshSessions(res.sessions);
+        setArchivedIds(res.archivedSessionIds ?? []);
       } catch {
         if (!cancelled) setDshSessionsError("读取超时，请刷新重试");
       }
@@ -403,9 +407,10 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         dshBridge.workspaces,
         dshSessions,
         tasks,
-        config.tools.defaultRepoRoot
+        config.tools.defaultRepoRoot,
+        archivedIds
       ),
-    [config.tools.defaultRepoRoot, dshBridge.workspaces, dshSessions, tasks]
+    [config.tools.defaultRepoRoot, dshBridge.workspaces, dshSessions, tasks, archivedIds]
   );
 
   const pendingApprovals = useMemo(
@@ -465,14 +470,15 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       repoRoot: string;
       isolateWorktree: boolean;
       nativeSessionId?: string;
+    dshOptions?: DshOptions;
     }): Promise<WorkerTask | undefined> => {
       if (connectionMode === "live") {
         try {
-          const created = await apiClient.dispatchTask({ ...payload, worker: "dsh" });
+          const created = await apiClient.dispatchTask(payload);
           setTasks((prev) => {
             const exists = prev.some((t) => t.id === created.id);
             return exists
-              ? prev.map((t) => (t.id === created.id ? created : t))
+              ? prev
               : [created, ...prev];
           });
           return created;
@@ -495,10 +501,11 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       const now = new Date().toISOString();
       const boundSessionId = payload.nativeSessionId ?? `dsh_${Date.now().toString(36)}`;
 
+      const workerName = "DSH 桌面端";
       const newTask: WorkerTask = {
         id,
         title: payload.prompt.length > 26 ? `${payload.prompt.slice(0, 26)}…` : payload.prompt,
-        worker: "dsh",
+        worker: payload.worker,
         projectName: getWorkspaceBasename(payload.repoRoot) || "workspace",
         repoRoot: payload.repoRoot,
         workingDir,
@@ -509,9 +516,9 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         archived: false,
         unread: false,
         lastPrompt: payload.prompt,
-        lastOutputPreview: "正在通过 DSH 桌面端桥接执行任务…",
+        lastOutputPreview: workerName + " 正在执行任务…",
         terminalTail: [
-          `[${new Date().toTimeString().slice(0, 8)}] dsh> 已连接 DSH 桌面端会话 ${boundSessionId} (${branch})`,
+          `[${new Date().toTimeString().slice(0, 8)}] ${workerName}> 已连接会话 ${boundSessionId} (${branch})`,
         ],
         createdAt: now,
         updatedAt: now,
@@ -534,7 +541,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         await streamTextIntoMessage(
           "chaobot",
           ackId,
-          `已派发给 **DSH 桌面端** 在后台执行（\`${branch}\`），点击下方任务卡可查看实时会话。`
+          `已派发给 **${workerName}** 在后台执行（\`${branch}\`），点击下方任务卡可查看实时会话。`
         );
       } else {
         appendMessage(id, {
@@ -551,7 +558,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           role: "assistant",
           content: payload.nativeSessionId
             ? `已续接 DSH 会话 \`${payload.nativeSessionId}\` 并接收你的消息（离线预览模式）。`
-            : `已在工作区 **${newTask.projectName}** 启动新的 DSH 会话 \`${boundSessionId}\`（离线预览模式）。`,
+            : `已在工作区 **${newTask.projectName}** 启动新的 ${workerName} 会话 \`${boundSessionId}\`（离线预览模式）。`,
           createdAt: now,
         });
       }
@@ -564,7 +571,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const sendMessage = useCallback(
     async (
       content: string,
-      opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean }
+      opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean; dshOptions?: DshOptions }
     ) => {
       const trimmed = content.trim();
       if (!trimmed) return;
@@ -712,6 +719,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         try {
           const updated = await apiClient.controlTask(taskId, action);
           setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
+          if (action === "archive" && activeSessionId === taskId) setActiveSessionId("chaobot");
           pushToast({ tone: "info", title: `已执行任务操作 (${taskId})` });
           return;
         } catch {
@@ -734,7 +742,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         })
       );
     },
-    [connectionMode, pushToast]
+    [activeSessionId, connectionMode, pushToast]
   );
 
   const toggleRoutine = useCallback(

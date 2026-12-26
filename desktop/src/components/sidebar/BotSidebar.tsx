@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
-  Archive,
+  Folder,
   ChevronDown,
   Command,
   Moon,
@@ -17,7 +17,6 @@ import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
 import { useEyeCareTheme } from "@/lib/theme";
 import { cn, formatRelativeTime, WORKER_META } from "@/lib/utils";
 import {
-  getPreferredWorkspaceSessionId,
   resolveWorkspaceContext,
   type WorkspaceWorker,
 } from "@/lib/workspaceWorkers";
@@ -47,23 +46,12 @@ function workspaceStatusToDot(workspace: WorkspaceWorker): DotVariant {
   return "muted";
 }
 
-function formatWorkspaceSummary(workspace: WorkspaceWorker): string {
-  const count = workspace.sessions.length;
-  if (count === 0) return "空闲";
-  if (workspace.waitingApprovalCount > 0) {
-    return `${count} 个会话 · ${workspace.waitingApprovalCount} 待审批`;
-  }
-  if (workspace.runningCount > 0) {
-    return `${count} 个会话 · ${workspace.runningCount} 运行中`;
-  }
-  return `${count} 个会话`;
-}
-
 interface BotSidebarProps {
   onQuickDispatchOpen: () => void;
+  onNavigate?: () => void;
 }
 
-export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
+export function BotSidebar({ onQuickDispatchOpen, onNavigate }: BotSidebarProps) {
   const {
     config,
     dshBridge,
@@ -72,7 +60,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
     connectionMode,
     activeView,
     activeSessionId,
-    selectSession,
+    selectSession: activate,
     tasks,
     workspaceWorkers,
     health,
@@ -81,26 +69,18 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
     setCommandPaletteOpen,
   } = useChaoBot();
 
-  const [archivedOpen, setArchivedOpen] = useState(false);
+  const selectSession = (id: string) => { activate(id); onNavigate?.(); };
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({ dsh: true });
   const { theme, toggleTheme } = useEyeCareTheme();
 
-  const { needsAttention, archivedWorkers } = useMemo(() => {
-    const attention: WorkerTask[] = [];
-    const archived: WorkerTask[] = [];
-    for (const task of tasks) {
-      if (task.archived) {
-        archived.push(task);
-      } else if (task.status === "waiting_approval") {
-        attention.push(task);
-      }
-    }
-    return { needsAttention: attention, archivedWorkers: archived };
-  }, [tasks]);
-
-  const activeWorkspaceKey = useMemo(
-    () => resolveWorkspaceContext(activeSessionId, workspaceWorkers).workspace?.key,
-    [activeSessionId, workspaceWorkers]
-  );
+  const needsAttention = tasks.filter(t => t.status === "waiting_approval" &&
+    workspaceWorkers.some(w => w.sessions.some(item => item.id === t.id)));
+  const current = resolveWorkspaceContext(activeSessionId, workspaceWorkers).workspace;
+  const toggle = (key: string) => setExpanded(prev => ({ ...prev, [key]: !prev[key] }));
+  useEffect(() => {
+    if (!current) return;
+    setExpanded(prev => ({ ...prev, [current.worker]: true, [current.key]: true }));
+  }, [current?.key, activeSessionId]);
 
   const toolServices = useMemo(
     () => health.services.filter((s) => s.id === "wecom" || s.id === "dsh"),
@@ -127,7 +107,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
     >
       {/* Top Pinned ChaoBot Master Entry */}
       <div className="px-3 pt-3.5 pb-2.5">
-        <div className="mb-2.5 flex items-center justify-between px-1.5">
+        <div className="mb-2.5 flex items-center justify-between px-1.5 max-md:pr-10">
           <div data-tauri-drag-region className="flex flex-1 items-center gap-2">
             <span className="text-[12px] font-medium tracking-[0.04em] text-[var(--on-surface-muted)] uppercase">
               ChaoBot
@@ -211,7 +191,7 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
         {/* Workspace Workers: 1 Worker Bot = 1 DSH Workspace */}
         <div className="mt-1">
           <div className="mb-1.5 flex items-center justify-between px-2">
-            <span className="text-[11.5px] font-medium text-[var(--on-surface-muted)]">工作区 Worker</span>
+            <span className="text-[11.5px] font-medium text-[var(--on-surface-muted)]">工作区</span>
             <div className="flex items-center gap-0.5">
               {connectionMode === "live" && (
                 <button
@@ -227,8 +207,8 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
               <button
                 id="sidebar-new-task-btn"
                 type="button"
-                onClick={onQuickDispatchOpen}
-                title="快速派发新任务"
+                onClick={() => { selectSession("chaobot"); onQuickDispatchOpen(); }}
+                title="派单给 DSH"
                 className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
               >
                 <Plus className="h-3 w-3" />
@@ -238,29 +218,44 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
           </div>
 
           <div className="flex flex-col gap-1">
-            {workspaceWorkers.map((workspace) => (
-              <WorkspaceWorkerRow
-                key={workspace.key}
-                workspace={workspace}
-                selected={activeView === "chat" && activeWorkspaceKey === workspace.key}
-                onSelect={() => selectSession(getPreferredWorkspaceSessionId(workspace))}
-              />
-            ))}
-            {workspaceWorkers.length === 0 && (
-              <div className="rounded-[14px] border border-dashed border-[var(--hairline)] px-3 py-3 text-[12px] text-[var(--on-surface-muted)]">
-                {connectionMode === "live" && !dshBridge.connected ? (
-                  <button
-                    type="button"
-                    onClick={() => openSettings("tools")}
-                    className="text-[var(--accent)] hover:underline"
-                  >
-                    连接 DSH 桌面端以同步工作区
-                  </button>
-                ) : (
-                  <span>暂无工作区，点击右上「派单」开始</span>
-                )}
-              </div>
-            )}
+            <section>
+              <button className="flex w-full items-center gap-2 rounded-xl p-2 text-sm font-medium hover:bg-[var(--surface-high)]"
+                aria-expanded={!!expanded.dsh} onClick={() => toggle("dsh")}>
+                <ChevronDown size={14} className={expanded.dsh ? "" : "-rotate-90"} />
+                <BotAvatar kind="dsh" size="sm" />
+                DeepSeek Harness
+              </button>
+              {expanded.dsh && !workspaceWorkers.length && (
+                <p className="ml-8 py-1 text-xs text-[var(--on-surface-muted)]">暂无工作区</p>
+              )}
+              {expanded.dsh && workspaceWorkers.map(ws => (
+                <div key={ws.key} className="ml-4">
+                  <div className="flex items-center rounded-lg hover:bg-[var(--surface-high)]">
+                    <button title={ws.path} aria-expanded={!!expanded[ws.key]} onClick={() => toggle(ws.key)}
+                      className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-[13px]">
+                      <ChevronDown size={13} className={expanded[ws.key] ? "" : "-rotate-90"} />
+                      <Folder size={14} className="shrink-0" />
+                      <span className="truncate">{ws.name}</span>
+                      {ws.runningCount > 0 && <StatusDot variant={workspaceStatusToDot(ws)} />}
+                    </button>
+                    <button title={"在 " + ws.name + " 新建会话"} onClick={() => selectSession(ws.key)}
+                      className="rounded-lg p-2 hover:bg-[var(--surface-active)]"><Plus size={14} /></button>
+                  </div>
+                  {expanded[ws.key] && <div className="ml-4 border-l border-[var(--hairline)] pl-1.5">
+                    {ws.sessions.map(item => (
+                      <button key={item.id} title={item.title} aria-current={item.id === activeSessionId}
+                        onClick={() => selectSession(item.id)}
+                        className={cn("flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px]",
+                          item.id === activeSessionId ? "bg-[var(--surface-active)] text-[var(--on-surface)]" :
+                          "text-[var(--on-surface-variant)] hover:bg-[var(--surface-dim)]")}>
+                        <StatusDot variant={item.kind === "task" ? taskStatusToDot(item.status) : item.active ? "running" : "muted"} />
+                        <span className="truncate">{item.title || "未命名会话"}</span>
+                      </button>
+                    ))}
+                  </div>}
+                </div>
+              ))}
+            </section>
           </div>
 
           {connectionMode === "live" && dshSessionsError && (
@@ -270,42 +265,6 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
           )}
         </div>
 
-        {/* Collapsible Archived Sessions */}
-        {archivedWorkers.length > 0 && (
-          <div className="mt-4 border-t border-[var(--hairline)] pt-2.5">
-            <button
-              id="toggle-archived-btn"
-              type="button"
-              onClick={() => setArchivedOpen((v) => !v)}
-              className="flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-[12px] text-[var(--on-surface-muted)] transition-colors hover:bg-[var(--surface-dim)] hover:text-[var(--on-surface)]/76"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Archive className="h-3.5 w-3.5" />
-                已归档会话
-                <span className="tnum text-[11px] text-[var(--on-surface-muted)]">({archivedWorkers.length})</span>
-              </span>
-              <ChevronDown
-                className={cn(
-                  "h-3.5 w-3.5 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                  archivedOpen && "rotate-180"
-                )}
-              />
-            </button>
-            {archivedOpen && (
-              <div className="mt-1 flex flex-col gap-1">
-                {archivedWorkers.map((task) => (
-                  <WorkerRow
-                    key={task.id}
-                    task={task}
-                    selected={activeView === "chat" && activeSessionId === task.id}
-                    onSelect={() => selectSession(task.id)}
-                    muted
-                  />
-                ))}
-              </div>
-            )}
-          </div>
-        )}
       </div>
 
       {/* Bottom Utility Rail: Avatar / Settings Gear / Tool Status Quick Capsule */}
@@ -401,73 +360,6 @@ export function BotSidebar({ onQuickDispatchOpen }: BotSidebarProps) {
         </button>
       </div>
     </aside>
-  );
-}
-
-function WorkspaceWorkerRow({
-  workspace,
-  selected,
-  onSelect,
-}: {
-  workspace: WorkspaceWorker;
-  selected: boolean;
-  onSelect: () => void;
-}) {
-  const dotVariant = workspaceStatusToDot(workspace);
-  const summary = formatWorkspaceSummary(workspace);
-
-  return (
-    <button
-      id={`nav-workspace-${workspace.name.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
-      type="button"
-      title={workspace.path}
-      onClick={onSelect}
-      className={cn(
-        "group flex w-full items-center gap-2.5 rounded-[14px] px-2.5 py-2 text-left transition-all duration-150",
-        selected
-          ? "bg-[var(--surface-active)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.09)]"
-          : "hover:bg-[var(--surface-dim)]"
-      )}
-    >
-      <div className="relative">
-        <BotAvatar kind="dsh" size="sm" />
-        <StatusDot
-          variant={dotVariant}
-          className="absolute -right-0.5 -bottom-0.5 ring-2 ring-[var(--surface-ring)]"
-        />
-      </div>
-
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center justify-between gap-1.5">
-          <span className="truncate text-[13.5px] font-medium text-[var(--on-surface)]">
-            {workspace.name}
-          </span>
-          {workspace.latestUpdatedAt && (
-            <span className="tnum shrink-0 text-[11px] text-[var(--on-surface-muted)]">
-              {formatRelativeTime(workspace.latestUpdatedAt)}
-            </span>
-          )}
-        </div>
-        <div className="mt-0.5 flex items-center gap-1.5">
-          <span
-            className={cn(
-              "truncate text-[11.5px]",
-              workspace.waitingApprovalCount > 0
-                ? "text-[var(--amber)]"
-                : workspace.runningCount > 0
-                ? "text-[var(--emerald)]"
-                : "text-[var(--on-surface-muted)]"
-            )}
-          >
-            {summary}
-          </span>
-        </div>
-      </div>
-
-      {workspace.unread && !selected && (
-        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" aria-hidden="true" />
-      )}
-    </button>
   );
 }
 

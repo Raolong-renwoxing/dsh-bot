@@ -1,3 +1,5 @@
+pub(crate) mod activity;
+
 use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;

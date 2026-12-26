@@ -1,5 +1,5 @@
 use crate::backend::llm::call_router_json;
-use crate::backend::models::StoredConfig;
+use crate::backend::models::{StoredConfig, WorkerKind};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -114,6 +114,15 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         });
     }
 
+    // Explicit dispatch prefix (e.g. "派单给 DSH：..." or "让 DSH 帮我...").
+    if is_explicit_dispatch_directive(trimmed) {
+        return Some(MasterIntent::DispatchDshTask {
+            task_prompt: trimmed.to_string(),
+            workspace_hint: extract_workspace_hint(trimmed),
+            session_hint: None,
+        });
+    }
+
     // 3. Control-plane queries about running DSH sessions/tasks.
     let asks_running = (trimmed.contains("运行")
         || trimmed.contains("在跑")
@@ -185,15 +194,6 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         && !has_explicit_engineering_action(trimmed);
     if asks_dsh_status {
         return Some(MasterIntent::DshStatus);
-    }
-
-    // 8. Explicit dispatch prefix (e.g. "派单给 DSH：..." or "让 DSH 帮我...").
-    if is_explicit_dispatch_directive(trimmed) {
-        return Some(MasterIntent::DispatchDshTask {
-            task_prompt: trimmed.to_string(),
-            workspace_hint: extract_workspace_hint(trimmed),
-            session_hint: None,
-        });
     }
 
     None
@@ -293,6 +293,8 @@ fn extract_workspace_hint(trimmed: &str) -> Option<String> {
     const STOP_WORDS: &[&str] = &[
         "",
         "dsh",
+        "codex",
+        "deepseekharness",
         "desktop",
         "这个",
         "那个",
@@ -437,23 +439,62 @@ fn has_explicit_engineering_action(text: &str) -> bool {
         .any(|kw| text.contains(kw) || lower.contains(kw))
 }
 
+/// Match the addressee, not tool names or repository names inside the task.
+fn addressed_worker(text: &str) -> Option<WorkerKind> {
+    let lower = text.trim().to_ascii_lowercase();
+    let mut rest = lower.trim_start_matches("请").trim_start_matches("帮我").trim_start();
+    for prefix in ["派单给", "派给", "派单", "分配给", "指派给", "指派", "交给", "让", "叫", "用", "给", "请", "安排"] {
+        if let Some(tail) = rest.strip_prefix(prefix) {
+            rest = tail.trim_start_matches([' ', '：', ':', '@']);
+            break;
+        }
+    }
+    let names = [
+        ("codex", WorkerKind::Codex),
+        ("deepseekharness", WorkerKind::Dsh),
+        ("deepseek harness", WorkerKind::Dsh),
+        ("dsh", WorkerKind::Dsh),
+    ];
+    for (name, kind) in names {
+        if let Some(tail) = rest.trim_start_matches('@').strip_prefix(name) {
+            if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                continue;
+            }
+            let task = tail.trim_start_matches([' ', ':', '：', '，', ',']);
+            if task.is_empty() {
+                return None;
+            }
+            for separator in ["和", "或", "还是", "或者", "、", "/"] {
+                if let Some(second) = task.strip_prefix(separator) {
+                    if names.iter().any(|(name, _)| second.trim_start().starts_with(*name)) {
+                        return None;
+                    }
+                }
+            }
+            return Some(kind);
+        }
+    }
+    None
+}
+
+pub(super) fn unsupported_target(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    addressed_worker(text) == Some(WorkerKind::Codex)
+        || ["dsh 或 codex", "dsh 和 codex", "dsh/codex", "codex 或 dsh", "codex 和 dsh", "codex/dsh"]
+            .iter().any(|pair| lower.contains(pair))
+}
+
 fn is_explicit_dispatch_directive(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if text.contains("派单") || text.contains("开个任务") || text.contains("新建任务") {
+    let t = text.trim_start_matches("请").trim_start_matches("帮我").trim_start();
+    if ["派单", "开个任务", "新建任务", "指派给", "分配给", "派给"].iter().any(|v| t.starts_with(v)) {
         return true;
     }
-    let addresses_dsh = lower.contains("让 dsh")
-        || lower.contains("让dsh")
-        || lower.contains("叫 dsh")
-        || lower.contains("叫dsh")
-        || lower.contains("用 dsh")
-        || lower.contains("用dsh")
-        || lower.contains("交给 dsh")
-        || lower.contains("交给dsh");
-    if addresses_dsh && has_explicit_engineering_action(text) {
-        return true;
-    }
-    false
+    addressed_worker(t).is_some() && (has_explicit_engineering_action(t)
+        || t.starts_with('@')
+        || ["让", "叫", "交给", "安排", "给"].iter().any(|v| t.starts_with(v))
+        || ["codex", "dsh", "deepseekharness", "deepseek harness"].iter().any(|n| {
+            t.to_ascii_lowercase().strip_prefix(*n).is_some_and(|s| s.trim_start().starts_with([':', '：']))
+        }))
 }
 
 /// Conservative rule-only fallback used when the main LLM is not configured or router call fails.
@@ -575,6 +616,24 @@ pub async fn route_master_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_worker_routes_without_a_model() {
+        for (prompt, worker) in [
+            ("派单给 Codex：检查消息", WorkerKind::Codex),
+            ("让 DSH 优化 Codex 接入", WorkerKind::Dsh),
+            ("@DeepSeekHarness 整理文档", WorkerKind::Dsh),
+            ("Codex：整理文档", WorkerKind::Codex),
+            ("DeepSeek Harness：整理文档", WorkerKind::Dsh),
+        ] {
+            assert_eq!(addressed_worker(prompt), Some(worker));
+            assert!(matches!(classify_deterministic(prompt), Some(MasterIntent::DispatchDshTask { .. })));
+        }
+        assert_eq!(addressed_worker("dsh-bot 工作区"), None);
+        assert_eq!(addressed_worker("派单给 Codex"), None);
+        assert_eq!(addressed_worker("让 DSH 或 Codex 修复"), None);
+        assert!(!is_explicit_dispatch_directive("如何派单给 Codex？"));
+    }
 
     #[test]
     fn running_session_queries_never_dispatch_tasks() {

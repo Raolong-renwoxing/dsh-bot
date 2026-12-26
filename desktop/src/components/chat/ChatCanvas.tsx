@@ -27,9 +27,9 @@ import { TaskDispatchCard } from "@/components/chat/TaskDispatchCard";
 import { ThinkingDisclosure } from "@/components/chat/ThinkingDisclosure";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { ChatSkeleton } from "@/components/ui/SkeletonShimmer";
-import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
+import { StatusDot } from "@/components/ui/StatusDot";
 import { cn, formatClockTime, getWorkerMeta, splitThinkingContent, TASK_STATUS_META } from "@/lib/utils";
-import { resolveWorkspaceContext, type WorkspaceSessionItem } from "@/lib/workspaceWorkers";
+import { resolveWorkspaceContext } from "@/lib/workspaceWorkers";
 import { useChaoBot } from "@/store/useChaoBotStore";
 import type { DshTranscriptResponse, WorkerTask } from "@/types/chaobot";
 
@@ -64,23 +64,19 @@ const WORKSPACE_STARTER_PROMPTS = [
   },
 ];
 
-function sessionItemToDot(item: WorkspaceSessionItem): DotVariant {
-  if (item.kind === "dsh_session") {
-    return item.active ? "running" : "muted";
-  }
-  switch (item.status) {
-    case "running":
-    case "queued":
-      return "running";
-    case "waiting_approval":
-      return "approval";
-    case "failed":
-      return "error";
-    case "completed":
-      return "online";
-    default:
-      return "muted";
-  }
+function HistoryMessages({ messages }: { messages: NonNullable<DshTranscriptResponse["messages"]> }) {
+  return <div className="space-y-5">
+    {messages.map(({role, content}, i) => (
+      <div key={i} className={role === "user" ? "ml-auto max-w-[85%] w-fit" : ""}>
+        <p className={cn("mb-1 text-xs text-[var(--on-surface-muted)]", role === "user" && "text-right")}>
+          {role === "user" ? "你" : role === "assistant" ? "DeepSeek Harness" : "系统"}
+        </p>
+        {role === "user" ?
+          <div className="whitespace-pre-wrap break-words rounded-2xl bg-[var(--surface-bubble-user)] px-4 py-2.5">{content}</div>
+          : <MessageProse content={content} />}
+      </div>
+    ))}
+  </div>;
 }
 
 export function ChatCanvas() {
@@ -89,7 +85,6 @@ export function ChatCanvas() {
     config,
     activeSessionId,
     selectSession,
-    tasks,
     workspaceWorkers,
     messagesBySession,
     approvals,
@@ -120,7 +115,7 @@ export function ChatCanvas() {
     sessionItem?.kind === "task" ? sessionItem.task : undefined;
   const activeDshSession =
     sessionItem?.kind === "dsh_session" ? sessionItem.dshSession : undefined;
-  const activeDshSessionId = activeDshSession?.id;
+  const activeDshSessionId = activeDshSession?.id ?? (activeTask?.worker === "dsh" ? activeTask.nativeSessionId : undefined);
 
   const isMasterView = activeSessionId === "chaobot";
 
@@ -131,22 +126,22 @@ export function ChatCanvas() {
 
   const taskMap = useMemo(() => {
     const map = new Map<string, WorkerTask>();
-    for (const t of tasks) map.set(t.id, t);
+    for (const w of workspaceWorkers) for (const item of w.sessions) if (item.kind === "task") map.set(item.id, item.task);
     return map;
-  }, [tasks]);
+  }, [workspaceWorkers]);
 
-  const switcherSessions = useMemo<WorkspaceSessionItem[]>(() => {
-    if (!workspace) return [];
-    if (
-      sessionItem &&
-      sessionItem.kind === "task" &&
-      sessionItem.task.archived &&
-      !workspace.sessions.some((s) => s.id === sessionItem.id)
-    ) {
-      return [sessionItem, ...workspace.sessions];
-    }
-    return workspace.sessions;
-  }, [sessionItem, workspace]);
+  const history = transcriptState.data?.sessionId === activeDshSessionId ? transcriptState.data?.messages : undefined;
+  const priorHistory = useMemo(() => {
+    if (!activeTask || !history) return [];
+    const prompts = messages.filter(m => m.role === "user").map(m => m.content.trim());
+    if (!prompts.length) return history;
+    const nativePrompts = history.flatMap((m, i) => m.role === "user" ? [{ content: m.content.trim(), i }] : []);
+    const start = nativePrompts.find((m, i) =>
+      m.content === prompts[0] && nativePrompts.length - i <= prompts.length &&
+      nativePrompts.slice(i).every((entry, index) => entry.content === prompts[index])
+    )?.i ?? -1;
+    return start < 0 ? history : history.slice(0, start);
+  }, [history, messages, activeTask]);
 
   useEffect(() => {
     setWorkerSubView("transcript");
@@ -198,6 +193,7 @@ export function ChatCanvas() {
     lastMessage?.content.length,
     lastMessage?.dispatchTaskId,
     messages.length,
+    priorHistory.length,
   ]);
 
   if (loading) {
@@ -206,7 +202,7 @@ export function ChatCanvas() {
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Workspace Worker Header + Multi-Session Switcher */}
+      {/* Selected session */}
       {!isMasterView && workspace && (
         <div
           className="z-20 mt-[62px] border-b border-[var(--hairline)] px-5 pt-2.5 pb-2"
@@ -228,14 +224,14 @@ export function ChatCanvas() {
                 >
                   <ArrowLeft className="h-4 w-4" />
                 </button>
-                <BotAvatar kind="dsh" size="sm" />
+                <BotAvatar kind={workspace.worker} size="sm" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <h2 className="truncate text-[14.5px] font-medium text-[var(--on-surface)]">
-                      {workspace.name}
+                      {sessionItem?.title || workspace.name}
                     </h2>
                     <span className="rounded-full bg-[var(--surface-high)] px-2 py-0.5 text-[11px] font-medium text-[var(--on-surface-variant)]">
-                      工作区
+                      {getWorkerMeta(workspace.worker).name} · {workspace.name}
                     </span>
                   </div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--on-surface-muted)]">
@@ -353,55 +349,6 @@ export function ChatCanvas() {
               </div>
             </div>
 
-            {/* Horizontal Session Switcher */}
-            {(switcherSessions.length > 0 || isNewSession) && (
-              <div
-                className="mt-2.5 flex items-center gap-1.5 overflow-x-auto pb-0.5"
-                role="tablist"
-                aria-label="工作区会话切换"
-              >
-                {switcherSessions.map((item) => {
-                  const selected = activeSessionId === item.id;
-                  const badge = item.kind === "dsh_session" ? "DSH" : item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      id={`workspace-tab-${item.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
-                      role="tab"
-                      aria-selected={selected}
-                      type="button"
-                      title={item.title}
-                      onClick={() => selectSession(item.id)}
-                      className={cn(
-                        "inline-flex max-w-[260px] shrink-0 items-center gap-2 rounded-full border px-3 py-1 text-[12px] transition-colors",
-                        selected
-                          ? "border-[var(--hairline-strong)] bg-[var(--surface-active)] text-[var(--on-surface)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
-                          : "border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)] hover:text-[var(--on-surface)]"
-                      )}
-                    >
-                      <StatusDot variant={sessionItemToDot(item)} />
-                      <span className="truncate">{item.title}</span>
-                      <span
-                        className={cn(
-                          "shrink-0 rounded px-1.5 py-[1px] font-mono text-[10.5px]",
-                          item.kind === "dsh_session"
-                            ? "bg-[var(--bot-dsh-bg)] text-[var(--bot-dsh)]"
-                            : "bg-[var(--surface-high)] text-[var(--on-surface-muted)]"
-                        )}
-                      >
-                        {badge}
-                      </span>
-                    </button>
-                  );
-                })}
-                {isNewSession && (
-                  <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--accent)]/50 bg-[var(--accent-bg)] px-3 py-1 text-[12px] font-medium text-[var(--accent)]">
-                    <Plus className="h-3 w-3" />
-                    新会话
-                  </span>
-                )}
-              </div>
-            )}
           </div>
         </div>
       )}
@@ -502,25 +449,11 @@ export function ChatCanvas() {
               </pre>
             </div>
           ) : activeDshSession ? (
-            /* Live DSH Native Session Transcript View */
-            <div className="glass-card rounded-[20px] p-5">
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] pb-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <StatusDot variant={activeDshSession.active ? "running" : "muted"} />
-                    <h3 className="truncate text-[15px] font-medium text-[var(--on-surface)]">
-                      {activeDshSession.title}
-                    </h3>
-                    <span className="shrink-0 rounded bg-[var(--bot-dsh-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--bot-dsh)]">
-                      DSH
-                    </span>
-                  </div>
-                  <p className="mt-1 truncate font-mono text-[11.5px] text-[var(--on-surface-muted)]">
-                    {activeDshSession.id}
-                    {activeDshSession.cwd ? ` · ${activeDshSession.cwd}` : ""}
-                  </p>
-                </div>
-
+            <div>
+              <div className="mb-3 flex items-center justify-end gap-2">
+                {activeDshSession.active && <span className="mr-auto flex items-center gap-2 text-xs">
+                  <StatusDot variant="running" />运行中
+                </span>}
                 <div className="flex items-center gap-1.5">
                   {transcriptState.data?.transcript && (
                     <IconActionButton
@@ -567,6 +500,8 @@ export function ChatCanvas() {
                     重试
                   </button>
                 </div>
+              ) : history?.length ? (
+                <HistoryMessages messages={history} />
               ) : (
                 <MessageProse
                   content={
@@ -576,14 +511,11 @@ export function ChatCanvas() {
                 />
               )}
 
-              <p className="mt-5 border-t border-[var(--hairline)] pt-3 text-[12px] text-[var(--on-surface-muted)]">
-                在下方输入消息将续接此 DSH 会话，并纳入当前工作区的受管任务记录。
-              </p>
             </div>
           ) : isNewSession && workspace ? (
             /* Empty state for starting a new DSH session in this workspace */
             <div className="flex min-h-[44vh] flex-col items-center justify-center text-center">
-              <BotAvatar kind="dsh" size="lg" className="mb-4" />
+              <BotAvatar kind={workspace.worker} size="lg" className="mb-4" />
               <h1 className="text-[24px] font-medium tracking-[-0.015em] text-[var(--on-surface)]">
                 在 {workspace.name} 开始新会话
               </h1>
@@ -592,7 +524,7 @@ export function ChatCanvas() {
                 <span className="font-mono text-[12.5px] text-[var(--on-surface)]">
                   {workspace.path}
                 </span>{" "}
-                启动一个新的 DSH 会话。
+                启动一个新的 {getWorkerMeta(workspace?.worker).name} 会话。
               </p>
 
               <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
@@ -602,7 +534,7 @@ export function ChatCanvas() {
                     type="button"
                     onClick={async () => {
                       const created = await dispatchQuickTask({
-                        worker: "dsh",
+                        worker: workspace.worker,
                         prompt: item.prompt,
                         repoRoot: workspace.path,
                         isolateWorktree: config.safety.isolateWorktreesByDefault,
@@ -613,21 +545,21 @@ export function ChatCanvas() {
                   >
                     <span
                       className="h-2 w-2 rounded-full"
-                      style={{ backgroundColor: getWorkerMeta("dsh").color }}
+                      style={{ backgroundColor: getWorkerMeta(workspace.worker).color }}
                     />
                     {item.label}
                   </button>
                 ))}
               </div>
             </div>
-          ) : messages.length === 0 && activeTask ? (
+          ) : messages.length === 0 && !priorHistory.length && activeTask ? (
             <div className="glass-card rounded-[20px] p-6 text-center">
               <p className="text-[14px] font-medium text-[var(--on-surface)]">{activeTask.title}</p>
               <p className="mt-2 text-[13px] text-[var(--on-surface-variant)]">
                 {activeTask.lastOutputPreview || activeTask.lastPrompt || "暂无对话消息，在下方继续提问即可。"}
               </p>
             </div>
-          ) : messages.length === 0 ? (
+          ) : messages.length === 0 && !priorHistory.length ? (
             /* PRD First-run Empty State: Centered ChaoBot emblem + 3 quick starter instruction pills */
             <div className="flex min-h-[48vh] flex-col items-center justify-center text-center">
               <BotAvatar kind="chaobot" size="lg" className="mb-4" />
@@ -635,7 +567,7 @@ export function ChatCanvas() {
                 今天想做什么？
               </h1>
               <p className="mt-2 max-w-[460px] text-[14px] leading-relaxed text-[var(--on-surface-variant)]">
-                查看会话，分析问题，或让 DSH 在工作区里执行任务。
+                查看会话，分析问题，或让 DSH 执行任务。
               </p>
 
               <div className="mt-7 flex flex-wrap items-center justify-center gap-2.5">
@@ -663,6 +595,7 @@ export function ChatCanvas() {
           ) : (
             /* Conversation Stream */
             <div className="flex flex-col gap-7">
+              {priorHistory.length > 0 && <HistoryMessages messages={priorHistory} />}
               {messages.map((msg) => {
                 if (msg.role === "system" && msg.errorCard) {
                   return (

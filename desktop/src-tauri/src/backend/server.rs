@@ -3,7 +3,7 @@ use crate::backend::dsh_bridge::{
 };
 use crate::backend::llm::{chat_with_supervisor, probe_model};
 use crate::backend::models::{
-    ActivityEvent, ApprovalRequest, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
+    DshOptions, ActivityEvent, ApprovalRequest, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
     ExecutionStep, InlineErrorCardData, RoutineItem, StoredConfig, StoredModelConfig,
     StoredWeComConfig, TaskStatus, ToolsConfig, WorkerKind, WorkerTask, WsServerEvent,
 };
@@ -58,6 +58,7 @@ pub async fn start_loopback_server(state: Arc<BackendState>) {
         .route("/api/test/wecom", post(post_test_wecom))
         .route("/api/tools/scan", post(post_scan_tools))
         .route("/api/dsh/status", get(get_dsh_status))
+        .route("/api/dsh/options", get(get_dsh_options))
         .route("/api/dsh/sessions", get(get_dsh_sessions))
         .route(
             "/api/dsh/sessions/{id}/transcript",
@@ -247,6 +248,17 @@ async fn get_dsh_status(State(st): State<Arc<BackendState>>) -> impl IntoRespons
     Json(st.build_dsh_bridge_status().await)
 }
 
+async fn get_dsh_options(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
+    let (models, permissions) = tokio::join!(
+        st.dsh_bridge.call_unary("models/catalog", json!({})),
+        st.dsh_bridge.call_unary("permissionPresets/catalog", json!({})),
+    );
+    Json(json!({
+        "models": models.ok().map(|v| v["groups"].clone()),
+        "permissions": permissions.ok().map(|v| v["options"].clone()),
+    }))
+}
+
 async fn get_dsh_sessions(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
     if !st.dsh_bridge.is_connected() {
         return Json(json!({
@@ -264,6 +276,7 @@ async fn get_dsh_sessions(State(st): State<Arc<BackendState>>) -> impl IntoRespo
                 "ok": true,
                 "connected": true,
                 "sessions": sessions,
+                "archivedSessionIds": st.dsh_bridge.archived_session_ids().await,
                 "runningCount": running_count
             }))
         }
@@ -300,8 +313,8 @@ pub(super) async fn get_dsh_session_transcript(
         .ok()
         .and_then(Result::ok)
         .and_then(|list| list.into_iter().find(|s| s.id == id));
-    match tokio::time::timeout(Duration::from_secs(10), st.dsh_bridge.transcript(&id)).await {
-        Ok(Ok(transcript)) => {
+    match tokio::time::timeout(Duration::from_secs(60), st.dsh_bridge.transcript_messages(&id)).await {
+        Ok(Ok(messages)) => {
             let (title, cwd) = match meta {
                 Some(s) => (s.title, s.cwd),
                 None => (id.clone(), None),
@@ -311,7 +324,8 @@ pub(super) async fn get_dsh_session_transcript(
                 "sessionId": id,
                 "title": title,
                 "cwd": cwd,
-                "transcript": transcript
+                "messages": messages,
+                "transcript": super::dsh_bridge::render_transcript(&messages)
             }))
         }
         Ok(Err(error)) => Json(json!({
@@ -538,8 +552,8 @@ async fn get_daemon_logs(State(st): State<Arc<BackendState>>) -> impl IntoRespon
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendMessageBody {
+    dsh_options: Option<DshOptions>,
     content: String,
-    #[allow(dead_code)]
     worker: Option<WorkerKind>,
     repo_root: Option<String>,
     force_dispatch: Option<bool>,
@@ -551,6 +565,8 @@ pub(super) struct MasterMessageInput {
     pub source: &'static str, // "desktop" | "wecom"
     pub repo_root: Option<String>,
     pub force_dispatch: bool,
+    pub dsh_options: Option<DshOptions>,
+    pub worker: Option<WorkerKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -560,6 +576,7 @@ pub(super) struct MasterMessageOutcome {
     pub intercepted: bool,
     #[allow(dead_code)]
     pub dispatched_task_id: Option<String>,
+    pub workspace_choices: Vec<DshWorkspaceInfo>,
 }
 
 async fn maybe_intercept_high_risk(
@@ -589,7 +606,7 @@ async fn maybe_intercept_high_risk(
             .await
             .tasks
             .iter()
-            .find(|t| t.id == session_id)
+            .find(|t| t.id == session_id && t.worker == WorkerKind::Dsh)
             .cloned()
     } else {
         None
@@ -660,6 +677,11 @@ async fn maybe_intercept_high_risk(
     Some(msg)
 }
 
+async fn clarify_dispatch(st: &Arc<BackendState>, reply: String) -> MasterMessageOutcome {
+    append_assistant_reply(st, "chaobot", reply.clone(), None, None).await;
+    MasterMessageOutcome { reply, intercepted: false, dispatched_task_id: None, workspace_choices: vec![] }
+}
+
 pub(super) async fn handle_master_message(
     st: Arc<BackendState>,
     input: MasterMessageInput,
@@ -670,6 +692,7 @@ pub(super) async fn handle_master_message(
             reply: "消息内容不能为空。".into(),
             intercepted: false,
             dispatched_task_id: None,
+            workspace_choices: Vec::new(),
         };
     }
 
@@ -691,6 +714,9 @@ pub(super) async fn handle_master_message(
     })
     .await;
 
+    if input.worker == Some(WorkerKind::Codex) || super::routing::unsupported_target(&content) {
+        return clarify_dispatch(&st, "还未派单。目前仅支持 DSH，请确认后发送「DSH：任务内容」。".into()).await;
+    }
     let cfg = st.config.read().await.clone();
 
     // Read-only control-plane and transcript queries must not be blocked by the risk gate
@@ -716,6 +742,7 @@ pub(super) async fn handle_master_message(
                 reply: msg,
                 intercepted: true,
                 dispatched_task_id: None,
+                workspace_choices: Vec::new(),
             };
         }
     }
@@ -738,6 +765,7 @@ pub(super) async fn handle_master_message(
                 reply,
                 intercepted: false,
                 dispatched_task_id: None,
+                workspace_choices: Vec::new(),
             }
         }
         MasterIntent::ListAllSessions => {
@@ -747,6 +775,7 @@ pub(super) async fn handle_master_message(
                 reply,
                 intercepted: false,
                 dispatched_task_id: None,
+                workspace_choices: Vec::new(),
             }
         }
         MasterIntent::ListWorkspaces => {
@@ -756,6 +785,7 @@ pub(super) async fn handle_master_message(
                 reply,
                 intercepted: false,
                 dispatched_task_id: None,
+                workspace_choices: Vec::new(),
             }
         }
         MasterIntent::DshStatus => {
@@ -765,6 +795,7 @@ pub(super) async fn handle_master_message(
                 reply,
                 intercepted: false,
                 dispatched_task_id: None,
+                workspace_choices: Vec::new(),
             }
         }
         MasterIntent::ReadWorkspaceContext {
@@ -784,6 +815,7 @@ pub(super) async fn handle_master_message(
                 reply,
                 intercepted: false,
                 dispatched_task_id: None,
+                workspace_choices: Vec::new(),
             }
         }
         MasterIntent::DispatchDshTask {
@@ -791,33 +823,52 @@ pub(super) async fn handle_master_message(
             workspace_hint,
             session_hint,
         } => {
+            let worker = WorkerKind::Dsh;
             let workspaces = st.dsh_bridge.workspaces_snapshot().await;
-            let repo_root = resolve_repo_root(
+            let repo_root = match resolve_repo_root(
                 &workspaces,
                 input.repo_root.as_deref(),
                 workspace_hint.as_deref(),
-                &task_prompt,
+                &content,
                 &cfg.tools.default_repo_root,
-            );
+            ) {
+                Ok(path) => path,
+                Err(reason) if input.source == "wecom" && !workspaces.is_empty() && session_hint.is_none() => {
+                    let choices = workspaces.iter().enumerate().map(|(index, ws)| {
+                        let duplicate = workspaces.iter().any(|w| w.id != ws.id && w.name == ws.name);
+                        let name = if duplicate { &ws.path } else { &ws.name };
+                        format!("{}. {name}", index + 1)
+                    }).collect::<Vec<_>>().join("\n");
+                    let mut result = clarify_dispatch(&st, format!(
+                        "{reason}\n{choices}\n请在 5 分钟内回复工作区编号，或回复「取消」。"
+                    )).await;
+                    result.workspace_choices = workspaces;
+                    return result;
+                }
+                Err(reason) => return clarify_dispatch(&st, reason).await,
+            };
             let native_session_id = match session_hint.as_deref() {
                 Some(hint) => resolve_dsh_session_id(&st, &workspaces, workspace_hint.as_deref(), hint).await,
                 None => None,
             };
+            if session_hint.is_some() && native_session_id.is_none() {
+                return clarify_dispatch(&st, "还未派单。无法定位指定的会话，请确认 DSH 工作区和会话名称。".into()).await;
+            }
+            if input.source == "wecom" && !st.dsh_bridge.is_connected() {
+                return clarify_dispatch(&st, "还未派单。请打开 DSH 桌面端并连接桥接插件，再重新发送任务。".into()).await;
+            }
             let task = spawn_worker_task(
                 st,
-                WorkerKind::Dsh,
+                worker,
                 task_prompt,
                 repo_root,
-                cfg.safety.isolate_worktrees_by_default,
+                native_session_id.is_none() && cfg.safety.isolate_worktrees_by_default,
                 native_session_id,
                 input.source,
+                input.dsh_options,
             )
             .await;
-            let session_note = task
-                .native_session_id
-                .as_deref()
-                .map(|sid| format!("，续接会话 `{sid}`"))
-                .unwrap_or_default();
+            let session_note = if task.native_session_id.is_some() { "，续接原会话" } else { "" };
             let branch_note = task
                 .branch_name
                 .as_deref()
@@ -825,11 +876,12 @@ pub(super) async fn handle_master_message(
                 .unwrap_or_default();
             MasterMessageOutcome {
                 reply: format!(
-                    "已派发给 DSH 桌面端在工作区 `{}` 后台执行（任务 `{}`{session_note}{branch_note}），完成后会同步到主会话。",
-                    task.project_name, task.id
+                    "{} 已接单 · {} · `{}`{session_note}{branch_note}。遇到阻塞或完成时会在这里回复。",
+                    worker.display_name(), task.project_name, task.id
                 ),
                 intercepted: false,
                 dispatched_task_id: Some(task.id),
+                workspace_choices: Vec::new(),
             }
         }
         MasterIntent::Chat => {
@@ -861,6 +913,7 @@ pub(super) async fn handle_master_message(
                         reply: reply.content,
                         intercepted: false,
                         dispatched_task_id: None,
+                        workspace_choices: Vec::new(),
                     }
                 }
                 Err(err_msg) => {
@@ -889,6 +942,7 @@ pub(super) async fn handle_master_message(
                         reply: err_msg,
                         intercepted: false,
                         dispatched_task_id: None,
+                        workspace_choices: Vec::new(),
                     }
                 }
             }
@@ -914,6 +968,8 @@ async fn post_session_message(
             source: "desktop",
             repo_root: body.repo_root,
             force_dispatch: body.force_dispatch.unwrap_or(false),
+            worker: body.worker,
+            dsh_options: body.dsh_options,
         };
         let st_bg = Arc::clone(&st);
         tokio::spawn(async move {
@@ -922,12 +978,38 @@ async fn post_session_message(
         return Json(json!({ "ok": true }));
     }
 
+    let result = continue_dsh_task(&st, &session_id, content, "desktop", body.dsh_options).await;
+    Json(json!({"ok":result.dispatched_task_id.is_some() || result.intercepted,
+        "intercepted":result.intercepted, "message":result.reply}))
+}
+
+pub(super) async fn continue_dsh_task(
+    st: &Arc<BackendState>,
+    session_id: &str,
+    content: String,
+    source: &'static str,
+    options: Option<DshOptions>,
+) -> MasterMessageOutcome {
+    let archived = st.dsh_bridge.archived_session_ids().await;
+    let task = st.state.read().await.tasks.iter().find(|t|
+        t.id == session_id && t.worker == WorkerKind::Dsh && !t.archived
+        && !t.native_session_id.as_ref().is_some_and(|id| archived.contains(id))
+    ).cloned();
+    let Some(mut task) = task else {
+        return clarify_dispatch(st, "会话已归档或不存在，请重新派单。".into()).await;
+    };
+    if matches!(task.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::WaitingApproval | TaskStatus::Paused) {
+        return clarify_dispatch(st, format!("任务 {} 尚未结束，未重复派单。{}", task.id, task.last_output_preview)).await;
+    }
+    if source == "wecom" && (task.native_session_id.is_none() || !st.dsh_bridge.is_connected()) {
+        return clarify_dispatch(st, "未能连接原会话。请检查 DSH 桌面端和桥接，未新建任务。".into()).await;
+    }
     let now = Utc::now().to_rfc3339();
     st.append_message(ChatMessage {
         id: format!("u-{}", Uuid::new_v4().simple()),
-        session_id: session_id.clone(),
+        session_id: session_id.to_owned(),
         role: "user".into(),
-        source: Some("desktop".into()),
+        source: Some(source.into()),
         content: content.clone(),
         thinking: None,
         created_at: now,
@@ -940,36 +1022,21 @@ async fn post_session_message(
     .await;
 
     let cfg = st.config.read().await.clone();
-    if maybe_intercept_high_risk(&st, &cfg, &session_id, &content)
-        .await
-        .is_some()
-    {
-        return Json(json!({ "ok": true, "intercepted": true }));
+    if let Some(reply) = maybe_intercept_high_risk(st, &cfg, session_id, &content).await {
+        return MasterMessageOutcome { reply, intercepted: true, dispatched_task_id: None, workspace_choices: vec![] };
     }
-
-    // Worker session follow-up (continues inside the bound DSH Desktop session)
-    let task_opt = st
-        .state
-        .read()
-        .await
-        .tasks
-        .iter()
-        .find(|t| t.id == session_id)
-        .cloned();
-    if let Some(mut task) = task_opt {
-        task.status = TaskStatus::Running;
-        task.last_prompt = content.clone();
-        task.last_output_preview = "正在 DSH 桌面端继续执行追问指令…".into();
-        task.updated_at = Utc::now().to_rfc3339();
-        st.upsert_task(task.clone()).await;
-
-        let st_bg = st.clone();
-        tokio::spawn(async move {
-            run_worker_in_background(st_bg, task, content).await;
-        });
-    }
-
-    Json(json!({ "ok": true }))
+    task.status = TaskStatus::Running;
+    task.last_prompt = content.clone();
+    task.last_output_preview = "正在 DSH 桌面端继续执行…".into();
+    task.updated_at = Utc::now().to_rfc3339();
+    task.error_message = None;
+    st.upsert_task(task.clone()).await;
+    let reply = format!("已续接 {} 的 DSH 会话（{}）。完成后会在这里回复。", task.project_name, task.id);
+    let st_bg = st.clone();
+    tokio::spawn(async move {
+        run_worker_in_background(st_bg, task, content, options).await;
+    });
+    MasterMessageOutcome { reply, intercepted: false, dispatched_task_id: Some(session_id.to_owned()), workspace_choices: vec![] }
 }
 
 async fn append_assistant_reply(
@@ -1066,48 +1133,47 @@ fn contains_workspace_token(lower_text: &str, token: &str) -> bool {
     false
 }
 
-fn resolve_workspace_from_text<'a>(
-    workspaces: &'a [DshWorkspaceInfo],
-    text: &str,
-) -> Option<&'a DshWorkspaceInfo> {
-    let lower = text.to_ascii_lowercase();
-    let mut candidates: Vec<(usize, &DshWorkspaceInfo)> = Vec::new();
-    for ws in workspaces {
-        let name = ws.name.trim().to_ascii_lowercase();
-        let base = workspace_basename(&ws.path);
-        let best_len = [name.as_str(), base.as_str()]
-            .into_iter()
-            .filter(|t| t.chars().count() >= 2 && *t != "dsh")
-            .filter(|t| contains_workspace_token(&lower, t))
-            .map(str::len)
-            .max();
-        if let Some(len) = best_len {
-            candidates.push((len, ws));
-        }
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    candidates.first().map(|(_, ws)| *ws)
-}
-
 fn resolve_repo_root(
     workspaces: &[DshWorkspaceInfo],
     requested_repo: Option<&str>,
     workspace_hint: Option<&str>,
     task_prompt: &str,
     default_repo_root: &str,
-) -> String {
+) -> Result<String, String> {
     if let Some(explicit) = requested_repo.map(str::trim).filter(|s| !s.is_empty()) {
-        return explicit.to_string();
+        return Ok(explicit.to_string());
     }
-    if let Some(hint) = workspace_hint {
-        if let Some(ws) = match_workspace(workspaces, hint) {
-            return ws.path.clone();
+    let lower = task_prompt.to_ascii_lowercase();
+    let hint = workspace_hint.map(normalize_workspace_key);
+    let mut candidates = workspaces.iter().filter(|ws| {
+        let names = [ws.name.trim().to_ascii_lowercase(), workspace_basename(&ws.path)];
+        if let Some(h) = &hint {
+            if normalize_workspace_key(&ws.id) == *h || normalize_workspace_key(&ws.path) == *h
+                || names.contains(h) {
+                return true;
+            }
+        }
+        names.iter().any(|name| {
+            name.chars().count() >= 2 && !matches!(name.as_str(), "dsh" | "codex" | "deepseekharness")
+                && contains_workspace_token(&lower, name)
+        })
+    });
+    if let Some(ws) = candidates.next() {
+        if candidates.any(|other| other.path != ws.path) {
+            return Err("还未派单。匹配到多个工作区，请选择一个。".into());
+        }
+        return Ok(ws.path.clone());
+    }
+    if let Some(h) = hint {
+        if workspace_basename(default_repo_root) != h && normalize_workspace_key(default_repo_root) != h {
+            return Err(format!("还未派单。找不到工作区「{h}」。"));
         }
     }
-    if let Some(ws) = resolve_workspace_from_text(workspaces, task_prompt) {
-        return ws.path.clone();
+    if default_repo_root.trim().is_empty() {
+        if let [only] = workspaces { return Ok(only.path.clone()); }
+        return Err("还未派单。请指定 DSH 工作区。".into());
     }
-    default_repo_root.to_string()
+    Ok(default_repo_root.to_owned())
 }
 
 fn session_in_workspace(s: &DshSessionSummary, ws: &DshWorkspaceInfo) -> bool {
@@ -1135,15 +1201,7 @@ async fn resolve_dsh_session_id(
         .ok()?;
     let matched_ws = workspace_hint.and_then(|wh| match_workspace(workspaces, wh));
     let pool: Vec<&DshSessionSummary> = match matched_ws {
-        Some(ws) => {
-            let scoped: Vec<&DshSessionSummary> =
-                list.iter().filter(|s| session_in_workspace(s, ws)).collect();
-            if scoped.is_empty() {
-                list.iter().collect()
-            } else {
-                scoped
-            }
-        }
+        Some(ws) => list.iter().filter(|s| session_in_workspace(s, ws)).collect(),
         None => list.iter().collect(),
     };
     if let Some(exact) = pool.iter().find(|s| s.id.eq_ignore_ascii_case(hint)) {
@@ -1622,6 +1680,7 @@ async fn build_live_supervisor_context(st: &Arc<BackendState>) -> String {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct DispatchTaskBody {
+    dsh_options: Option<DshOptions>,
     #[allow(dead_code)]
     worker: Option<WorkerKind>,
     prompt: String,
@@ -1634,6 +1693,9 @@ pub(super) async fn post_dispatch_task(
     State(st): State<Arc<BackendState>>,
     Json(body): Json<DispatchTaskBody>,
 ) -> impl IntoResponse {
+    if body.worker.is_some_and(|worker| worker != WorkerKind::Dsh) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"message":"目前仅支持 DSH"}))).into_response();
+    }
     let cfg = st.config.read().await.clone();
     let repo_root = body
         .repo_root
@@ -1645,15 +1707,16 @@ pub(super) async fn post_dispatch_task(
 
     let task = spawn_worker_task(
         st,
-        WorkerKind::Dsh,
+        body.worker.unwrap_or_default(),
         body.prompt,
         repo_root,
         isolate,
         body.native_session_id,
         "desktop",
+        body.dsh_options,
     )
     .await;
-    Json(task)
+    Json(task).into_response()
 }
 
 async fn spawn_worker_task(
@@ -1664,6 +1727,7 @@ async fn spawn_worker_task(
     isolate: bool,
     native_session_id: Option<String>,
     source: &str,
+    options: Option<DshOptions>,
 ) -> WorkerTask {
     let id = {
         let mut guard = st.state.write().await;
@@ -1782,13 +1846,13 @@ async fn spawn_worker_task(
     let st_bg = st.clone();
     let task_bg = task.clone();
     tokio::spawn(async move {
-        run_worker_in_background(st_bg, task_bg, prompt).await;
+        run_worker_in_background(st_bg, task_bg, prompt, options).await;
     });
 
     task
 }
 
-async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, prompt: String) {
+async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, prompt: String, options: Option<DshOptions>) {
     let cfg = st.config.read().await.clone();
 
     let started = Instant::now();
@@ -1798,10 +1862,16 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
         &task.working_dir,
         task.native_session_id.as_deref(),
         cfg.safety.turn_timeout_secs,
-    )
-    .await;
+        options.as_ref(),
+        Some((&st, &task.id)),
+    ).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
+    if let Some(current) = st.state.read().await.tasks.iter().find(|t| t.id == task.id) {
+        if current.status == TaskStatus::Cancelled { return; }
+        task.archived = current.archived;
+        task.native_session_id = current.native_session_id.clone();
+    }
     match res {
         Ok(out) => {
             let (diff_summary, diff_patch) = collect_git_diff(&task.working_dir).await;
@@ -1827,7 +1897,7 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
                 session_id: task.id.clone(),
                 role: "assistant".into(),
                 source: None,
-                content: out.reply,
+                content: out.reply.clone(),
                 thinking: out.thinking,
                 created_at: Utc::now().to_rfc3339(),
                 streaming: None,
@@ -1835,7 +1905,7 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
                     id: format!("st-{}", Uuid::new_v4().simple()),
                     tool: task.worker.display_name().into(),
                     summary: format!(
-                        "在 DSH 桌面端会话 {} 完成执行 ({})",
+                        "在 {} 会话 {} 完成执行 ({})", task.worker.display_name(),
                         out.session_id, task.working_dir
                     ),
                     duration_ms: elapsed_ms,
@@ -1869,8 +1939,8 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
                 &st,
                 "chaobot",
                 format!(
-                    "任务 `{}`（工作区 `{}`）已完成{diff_note}。\n\n摘要：{}",
-                    task.id, task.project_name, task.last_output_preview
+                    "任务 `{}`（工作区 `{}`）已完成{diff_note}。\n\n{}",
+                    task.id, task.project_name, out.reply
                 ),
                 None,
                 Some(task.id.clone()),
@@ -1901,7 +1971,7 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
                     id: format!("ec-{}", Uuid::new_v4().simple()),
                     title: format!("{} 本次执行受阻", task.worker.display_name()),
                     reason: err_msg.clone(),
-                    fix_label: "检查 DSH 桌面端桥接".into(),
+                    fix_label: format!("检查 {}", task.worker.display_name()),
                     fix_tab: "tools".into(),
                 }),
             })
@@ -1939,7 +2009,7 @@ async fn post_control_task(
         .await
         .tasks
         .iter()
-        .find(|t| t.id == task_id)
+        .find(|t| t.id == task_id && t.worker == WorkerKind::Dsh)
         .cloned();
 
     let Some(mut task) = task_opt else {
@@ -1953,7 +2023,7 @@ async fn post_control_task(
             task.last_output_preview = "任务已暂停".into();
         }
         "cancel" => {
-            if let Some(sid) = task.native_session_id.as_deref() {
+            if let Some(sid) = task.native_session_id.as_deref().filter(|_| task.worker == WorkerKind::Dsh) {
                 let _ = st.dsh_bridge.session_cancel(sid).await;
             }
             task.status = TaskStatus::Cancelled;
@@ -1974,14 +2044,14 @@ async fn post_control_task(
         }
         "resume" | "retry" => {
             task.status = TaskStatus::Running;
-            task.last_output_preview = "正在 DSH 桌面端重新执行任务…".into();
+            task.last_output_preview = format!("正在 {} 重新执行任务…", task.worker.display_name());
             task.updated_at = now.clone();
             st.upsert_task(task.clone()).await;
             let prompt = task.last_prompt.clone();
             let st_bg = st.clone();
             let task_bg = task.clone();
             tokio::spawn(async move {
-                run_worker_in_background(st_bg, task_bg, prompt).await;
+                run_worker_in_background(st_bg, task_bg, prompt, None).await;
             });
             return Json(task).into_response();
         }
@@ -2037,12 +2107,43 @@ async fn post_approval_decision(
     ))
     .await;
 
+    let target_task = st
+        .state
+        .read()
+        .await
+        .tasks
+        .iter()
+        .find(|t| t.id == apr.task_id)
+        .cloned();
+    if let Some(mut task) = target_task {
+        task.status = if approved {
+            TaskStatus::Running
+        } else {
+            TaskStatus::Paused
+        };
+        task.updated_at = Utc::now().to_rfc3339();
+        task.last_output_preview = if approved {
+            format!("已放行执行 {}", apr.action_label)
+        } else {
+            format!("已拒绝拦截 {}", apr.action_label)
+        };
+        st.upsert_task(task).await;
+    }
+
     if approved {
         let st_bg = st.clone();
         let apr_bg = apr.clone();
         tokio::spawn(async move {
             let result =
                 run_approved_shell_command(&apr_bg.command_preview, &apr_bg.target_path).await;
+            let task = st_bg.state.read().await.tasks.iter()
+                .find(|t| t.id == apr_bg.task_id && t.status == TaskStatus::Running).cloned();
+            if let Some(mut task) = task {
+                task.status = if result.is_ok() { TaskStatus::Completed } else { TaskStatus::Failed };
+                task.updated_at = Utc::now().to_rfc3339();
+                task.last_output_preview = if result.is_ok() { "已执行审批命令" } else { "审批命令执行失败" }.into();
+                st_bg.upsert_task(task).await;
+            }
             let reply_text = match result {
                 Ok(out) => format!(
                     "已按你的审批放行并执行完成：\n\n`{}`\n\n输出摘要：{}",
@@ -2071,29 +2172,6 @@ async fn post_approval_decision(
                 })
                 .await;
         });
-    }
-
-    if let Some(mut task) = st
-        .state
-        .read()
-        .await
-        .tasks
-        .iter()
-        .find(|t| t.id == apr.task_id)
-        .cloned()
-    {
-        task.status = if approved {
-            TaskStatus::Completed
-        } else {
-            TaskStatus::Paused
-        };
-        task.updated_at = Utc::now().to_rfc3339();
-        task.last_output_preview = if approved {
-            format!("已放行执行 {}", apr.action_label)
-        } else {
-            format!("已拒绝拦截 {}", apr.action_label)
-        };
-        st.upsert_task(task).await;
     }
 
     Json(json!({ "ok": true }))
@@ -2198,7 +2276,7 @@ async fn post_run_routine(
     tokio::spawn(async move {
         let prompt = format!("例行检查任务「{}」：{}", routine.name, routine.description);
         let outcome =
-            run_dsh_desktop_turn(&st_bg.dsh_bridge, &prompt, &routine.repo_root, None, 300).await;
+            run_dsh_desktop_turn(&st_bg.dsh_bridge, &prompt, &routine.repo_root, None, 300, None, None).await;
         let now = Utc::now().to_rfc3339();
         let updated = {
             let mut guard = st_bg.state.write().await;

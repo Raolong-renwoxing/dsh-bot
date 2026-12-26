@@ -190,6 +190,31 @@ async fn wecom_subscribes_deduplicates_and_shares_master_thread() {
 }
 
 #[tokio::test]
+async fn ambiguous_dispatch_asks_before_starting_a_worker() {
+    let st = fixture().await;
+    for (content, worker) in [
+        ("派单给 Codex：补单测", None),
+        ("让 Codex 补单测", Some(super::models::WorkerKind::Dsh)),
+        ("让 DSH 在 unknown-ws 工作区补单测", None),
+    ] {
+        let result = server::handle_master_message(
+            st.clone(),
+            MasterMessageInput {
+                content: content.into(),
+                source: "wecom",
+                repo_root: None,
+                force_dispatch: false,
+                dsh_options: None,
+                worker,
+            },
+        ).await;
+        assert!(result.reply.contains("还未派单"), "{}", result.reply);
+        assert!(result.dispatched_task_id.is_none());
+        assert!(st.state.read().await.tasks.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
     let st = fixture().await;
     let demo_repo = st.data_dir.join("demo-ws");
@@ -211,7 +236,7 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
             "value": {
                 "type": "baseline",
                 "value": {
-                    "items": [{"workspaceId": "ws-dsh", "path": demo_repo_str, "title": "demo-ws"}]
+                    "items": [{"workspaceId": "ws-dsh", "path": demo_repo_str, "title": "demo-ws"}, {"workspaceId":"ws-2","path":"E:/other","title":"other"}]
                 }
             }
         })))
@@ -225,7 +250,8 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
         .await
         .unwrap()
         .unwrap();
-    wait_for_workspace(&st, 1).await;
+    wait_for_workspace(&st, 2).await;
+    st.config.write().await.tools.default_repo_root.clear();
 
     let dsh_mock = tokio::spawn(async move {
         let mut follow_id = String::new();
@@ -249,6 +275,7 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
                 }
                 "session/prompt" => {
                     assert_eq!(msg["args"]["request"]["sessionId"], "dsh-sess-1");
+                    assert_eq!(msg["args"]["request"]["content"][0]["text"], "派单：补单测");
                     dsh_ws
                         .send(frame(json!({
                             "type": "rpc-result",
@@ -266,7 +293,7 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
                                 "type": "event",
                                 "event": {
                                     "type": "assistant/message",
-                                    "message": {"content": [{"type": "text", "text": "单测已补全"}]}
+                                    "message": {"content": [{"type": "text", "text": "已经分工，等待结果"}]}
                                 }
                             }
                         })))
@@ -280,6 +307,49 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
                         })))
                         .await
                         .unwrap();
+                    for running in [true, false] {
+                        let list = receive(&mut dsh_ws).await;
+                        assert_eq!(list["endpoint"], "session/list");
+                        dsh_ws.send(frame(json!({
+                            "type":"rpc-result", "id":list["id"], "ok":true,
+                            "value":{"items":[
+                                {"sessionId":"dsh-sess-1","projections":{"values":{"subagentCatalog":[{"id":"child"}]}}},
+                                {"sessionId":"child","running":running}
+                            ]}
+                        }))).await.unwrap();
+                        if running {
+                            for event in [
+                                json!({"type":"assistant/message","message":{"content":[{"type":"text","text":"单测已补全"}]}}),
+                                json!({"type":"turn/end"}),
+                            ] {
+                                dsh_ws.send(frame(json!({
+                                    "type":"stream-item","streamId":follow_id,
+                                    "value":{"type":"event","event":event}
+                                }))).await.unwrap();
+                            }
+                        }
+                    }
+                    let followup = receive(&mut dsh_ws).await;
+                    assert_eq!(followup["endpoint"], "session/prompt");
+                    assert_eq!(followup["args"]["request"]["sessionId"], "dsh-sess-1");
+                    assert_eq!(followup["args"]["request"]["content"][0]["text"], "列出测试结果");
+                    dsh_ws.send(frame(json!({
+                        "type":"rpc-result","id":followup["id"],"ok":true,"value":{}
+                    }))).await.unwrap();
+                    for event in [
+                        json!({"type":"assistant/message","message":{"content":[{"type":"text","text":"第二轮结果：全部通过"}]}}),
+                        json!({"type":"turn/end"}),
+                    ] {
+                        dsh_ws.send(frame(json!({
+                            "type":"stream-item","streamId":follow_id,"value":{"type":"event","event":event}
+                        }))).await.unwrap();
+                    }
+                    let list = receive(&mut dsh_ws).await;
+                    assert_eq!(list["endpoint"], "session/list");
+                    dsh_ws.send(frame(json!({
+                        "type":"rpc-result","id":list["id"],"ok":true,
+                        "value":{"items":[{"sessionId":"dsh-sess-1","running":false}]}
+                    }))).await.unwrap();
                     break;
                 }
                 _ => {}
@@ -309,6 +379,23 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
         .await
         .unwrap();
 
+    for (id, text, expected) in [
+        ("choose", "派单：补单测", "demo-ws"),
+        ("invalid", "0", "编号不在列表里"),
+    ] {
+        wecom_ws.send(frame(json!({
+            "cmd":"aibot_msg_callback", "headers":{"req_id":id},
+            "body":{"msgid":id,"from":{"userid":"alice"},"chattype":"single",
+                    "msgtype":"text","text":{"content":text}}
+        }))).await.unwrap();
+        let opening = receive(&mut wecom_ws).await;
+        wecom_ws.send(frame(json!({"headers":opening["headers"],"errcode":0}))).await.unwrap();
+        let response = receive(&mut wecom_ws).await;
+        let body = response["body"]["stream"]["content"].as_str().unwrap();
+        assert!(body.contains(expected), "{body}");
+        assert!(st.state.read().await.tasks.is_empty());
+    }
+
     wecom_ws
         .send(frame(json!({
             "cmd": "aibot_msg_callback",
@@ -318,7 +405,7 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
                 "from": {"userid": "alice"},
                 "chattype": "single",
                 "msgtype": "text",
-                "text": {"content": "让 DSH 在 demo-ws 工作区补单测"}
+                "text": {"content": "1"}
             }
         })))
         .await
@@ -334,6 +421,38 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
     let ack_text = ack["body"]["stream"]["content"].as_str().unwrap();
     assert!(ack_text.contains("demo-ws") && ack_text.contains("t-101"));
 
+    let pushed = receive(&mut wecom_ws).await;
+    assert_eq!(pushed["cmd"], "aibot_send_msg");
+    assert_eq!(pushed["body"]["chatid"], "alice");
+    assert_eq!(pushed["body"]["chat_type"], 1);
+    let content = pushed["body"]["markdown"]["content"].as_str().unwrap();
+    assert!(content.contains("单测已补全") && content.contains("t-101"));
+    wecom_ws
+        .send(frame(json!({"headers": pushed["headers"], "errcode": 0})))
+        .await
+        .unwrap();
+    for (id, chat, text, expected) in [
+        ("d2", "group", "进度", "还没有你的 DSH 任务"),
+        ("d3", "single", "进度", "已完成"),
+        ("result", "single", "结果", "单测已补全"),
+        ("d4", "single", "继续：列出测试结果", "已续接"),
+    ] {
+        wecom_ws.send(frame(json!({
+            "cmd":"aibot_msg_callback","headers":{"req_id":id},
+            "body":{"msgid":id,"from":{"userid":"alice"},"chattype":chat,"chatid":"group-1",
+                    "msgtype":"text","text":{"content":text}}
+        }))).await.unwrap();
+        let opening = receive(&mut wecom_ws).await;
+        wecom_ws.send(frame(json!({"headers":opening["headers"],"errcode":0}))).await.unwrap();
+        let response = receive(&mut wecom_ws).await;
+        let body = response["body"]["stream"]["content"].as_str().unwrap();
+        assert!(body.contains(expected), "{body}");
+    }
+    let final_turn = receive(&mut wecom_ws).await;
+    assert_eq!(final_turn["body"]["chatid"], "alice");
+    let result = final_turn["body"]["markdown"]["content"].as_str().unwrap();
+    assert!(result.contains("第二轮结果：全部通过") && !result.contains("单测已补全"), "{result}");
+    assert_eq!(st.state.read().await.tasks.len(), 1);
     dsh_mock.await.unwrap();
     timeout(Duration::from_secs(4), async {
         loop {
@@ -407,6 +526,22 @@ async fn dsh_reads_selected_session_without_starting_an_agent() {
             "ok": true,
             "id": page["id"],
             "value": {
+                "hasMore": true,
+                "records": [
+                    {"type": "event", "event": {"type": "user/message", "seq": 4, "data": {"content": "追问"}}}
+                ]
+            }
+        })))
+        .await
+        .unwrap();
+    let page = receive(&mut socket).await;
+    assert_eq!(page["args"]["request"]["beforeSeq"], 4);
+    socket
+        .send(frame(json!({
+            "type": "rpc-result",
+            "ok": true,
+            "id": page["id"],
+            "value": {
                 "records": [
                     {"type": "event", "event": {"type": "user/message", "seq": 1, "data": {"source": {"kind": "user"}, "content": [{"type": "text", "text": "你好"}]}}},
                     {"type": "event", "event": {"type": "tool/result", "seq": 2, "data": {"message": {"content": "private"}}}},
@@ -418,6 +553,7 @@ async fn dsh_reads_selected_session_without_starting_an_agent() {
         .unwrap();
     let reply = reader.await.unwrap().unwrap();
     assert!(reply.contains("测试会话") && reply.contains("你好") && reply.contains("已完成"));
+    assert!(reply.find("已完成").unwrap() < reply.find("追问").unwrap());
     assert!(!reply.contains("private"));
     std::fs::remove_dir_all(&st.data_dir).unwrap();
 }
@@ -516,7 +652,9 @@ async fn workspace_context_query_reads_transcript_and_synthesizes_with_llm() {
             content: "看看 dsh-bot 工作区最近聊了什么".into(),
             source: "wecom",
             repo_root: None,
+            worker: None,
             force_dispatch: false,
+            dsh_options: None,
         },
     )
     .await;
@@ -551,7 +689,9 @@ async fn workspace_context_query_reads_transcript_and_synthesizes_with_llm() {
             content: "dsh-bot 工作区的对话内容".into(),
             source: "desktop",
             repo_root: None,
+            worker: None,
             force_dispatch: false,
+            dsh_options: None,
         },
     )
     .await;
@@ -606,9 +746,11 @@ async fn http_dsh_transcript_endpoint_and_dispatch_with_native_session_id() {
         .unwrap()
         .unwrap();
 
+    let mut task_events = st.events_tx.subscribe();
     let bridge_mock = tokio::spawn(async move {
         let mut follow_id = String::new();
         let mut prompted = false;
+        let mut configured = Vec::new();
         while !prompted {
             let msg = receive(&mut socket).await;
             match msg["endpoint"].as_str().unwrap_or("") {
@@ -644,11 +786,23 @@ async fn http_dsh_transcript_endpoint_and_dispatch_with_native_session_id() {
                         .await
                         .unwrap();
                 }
+                "session/selectModel" | "agentTeams/setEnabled" | "permissionPresets/set" => {
+                    let endpoint = msg["endpoint"].as_str().unwrap();
+                    let expected = match endpoint {
+                        "session/selectModel" => json!({"request":{"sessionId":"existing-sess-42","provider":"deepseek","model":"v4","reasoningEffort":"high"}}),
+                        "agentTeams/setEnabled" => json!({"agentId":"existing-sess-42","enabled":false}),
+                        _ => json!({"request":{"sessionId":"existing-sess-42","preset":"ask"}}),
+                    };
+                    assert_eq!(msg["args"], expected);
+                    configured.push(endpoint.to_owned());
+                    socket.send(frame(json!({"type":"rpc-result","ok":true,"id":msg["id"],"value":{}}))).await.unwrap();
+                }
                 "session/create" => panic!("must reuse nativeSessionId instead of calling session/create"),
                 "session/follow" => {
                     follow_id = msg["streamId"].as_str().unwrap().to_string();
                 }
                 "session/prompt" => {
+                    assert_eq!(configured, ["session/selectModel", "agentTeams/setEnabled", "permissionPresets/set"]);
                     assert_eq!(msg["args"]["request"]["sessionId"], "existing-sess-42");
                     socket
                         .send(frame(json!({
@@ -659,6 +813,24 @@ async fn http_dsh_transcript_endpoint_and_dispatch_with_native_session_id() {
                         })))
                         .await
                         .unwrap();
+                    socket.send(frame(json!({
+                        "type":"stream-item","streamId":"$events",
+                        "value":{"type":"waterfall","event":"approval/request","agentId":"existing-sess-42","eventId":"approval-1"}
+                    }))).await.unwrap();
+                    timeout(Duration::from_secs(3), async {
+                        loop {
+                            if let super::models::WsServerEvent::TaskUpdated { task } = task_events.recv().await.unwrap() {
+                                if task.status == super::models::TaskStatus::WaitingApproval {
+                                    assert_eq!(task.native_session_id.as_deref(), Some("existing-sess-42"));
+                                    break;
+                                }
+                            }
+                        }
+                    }).await.unwrap();
+                    socket.send(frame(json!({
+                        "type":"stream-item","streamId":"$events",
+                        "value":{"type":"cancel","eventId":"approval-1"}
+                    }))).await.unwrap();
                     socket
                         .send(frame(json!({
                             "type": "stream-item",
@@ -681,6 +853,12 @@ async fn http_dsh_transcript_endpoint_and_dispatch_with_native_session_id() {
                         })))
                         .await
                         .unwrap();
+                    let list = receive(&mut socket).await;
+                    assert_eq!(list["endpoint"], "session/list");
+                    socket.send(frame(json!({
+                        "type":"rpc-result", "id":list["id"], "ok":true,
+                        "value":{"items":[{"sessionId":"existing-sess-42","running":false}]}
+                    }))).await.unwrap();
                     prompted = true;
                 }
                 _ => {}
@@ -707,6 +885,7 @@ async fn http_dsh_transcript_endpoint_and_dispatch_with_native_session_id() {
         .json(&json!({
             "prompt": "继续检查",
             "repoRoot": demo_repo.to_string_lossy(),
+            "dshOptions":{"provider":"deepseek","model":"v4","reasoningEffort":"high","agentTeams":false,"permission":"ask"},
             "nativeSessionId": "existing-sess-42"
         }))
         .send()

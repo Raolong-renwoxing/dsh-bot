@@ -2,14 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
-  CalendarClock,
   MessageSquare,
   Plus,
   RotateCw,
   Search,
   Settings,
   Sparkles,
-  Sun,
 } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { cn, WORKER_META } from "@/lib/utils";
@@ -37,7 +35,6 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
     tasks,
     workspaceWorkers,
     selectSession,
-    setActiveView,
     openSettings,
     restartDaemon,
     simulateApprovalNotification,
@@ -75,10 +72,10 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
       ...workspaceWorkers.map((ws) => ({
         id: `workspace-${ws.key}`,
         group: "工作区 Worker",
-        title: ws.name,
+        title: WORKER_META[ws.worker].name + " · " + ws.name,
         subtitle: `${ws.sessions.length} 个会话 · ${ws.path}`,
         keywords: `workspace ${ws.name} ${ws.path}`,
-        icon: <BotAvatar kind="dsh" size="sm" />,
+        icon: <BotAvatar kind={ws.worker} size="sm" />,
         run: () => {
           selectSession(getPreferredWorkspaceSessionId(ws));
           close();
@@ -100,9 +97,9 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
             },
           }))
       ),
-      ...tasks.map((t) => ({
+      ...tasks.filter((t) => workspaceWorkers.some(ws => ws.sessions.some(item => item.id === t.id))).map((t) => ({
         id: `session-${t.id}`,
-        group: t.archived ? "已归档会话" : "Bot 会话",
+        group: "Bot 会话",
         title: t.title,
         subtitle: `${t.id} · ${(WORKER_META[t.worker] ?? WORKER_META.dsh).name} · ${t.branchName ?? t.projectName}`,
         keywords: `${t.id} ${t.title} ${t.worker} ${t.projectName} ${t.branchName ?? ""}`,
@@ -115,37 +112,13 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
       {
         id: "act-dispatch",
         group: "快捷操作",
-        title: "新建 DSH 桌面端任务派单",
-        subtitle: "选择 DSH 桌面端工作区与隔离分支",
+        title: "派单给 DSH",
+        subtitle: "选择工作区与隔离分支",
         keywords: "new task dispatch dsh desktop paidan",
         icon: <Plus className="h-4 w-4 text-[var(--accent)]" />,
         run: () => {
           selectSession("chaobot");
           onQuickDispatchOpen();
-          close();
-        },
-      },
-      {
-        id: "view-today",
-        group: "视图切换",
-        title: "切换到「今日」总览",
-        subtitle: "查看待审批项、今日交付与时间线",
-        keywords: "today jinri overview",
-        icon: <Sun className="h-4 w-4 text-[var(--amber)]" />,
-        run: () => {
-          setActiveView("today");
-          close();
-        },
-      },
-      {
-        id: "view-routines",
-        group: "视图切换",
-        title: "切换到「例行」维护",
-        subtitle: "管理定时巡检与自动化维护任务",
-        keywords: "routines lixing cron schedule",
-        icon: <CalendarClock className="h-4 w-4 text-[var(--emerald)]" />,
-        run: () => {
-          setActiveView("routines");
           close();
         },
       },
@@ -229,7 +202,6 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
     openSettings,
     restartDaemon,
     selectSession,
-    setActiveView,
     setCommandPaletteOpen,
     simulateApprovalNotification,
     simulateNetworkErrorCard,

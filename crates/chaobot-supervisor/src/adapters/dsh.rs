@@ -175,12 +175,33 @@ impl WorkerAdapter for DshAdapter {
                                                 error: format!("DSH 执行中断: {err}"),
                                             });
                                         } else {
+                                            let activity = client.call_unary("session/list", serde_json::json!({"_request": {}}))
+                                                .await.map_err(|e| e.to_string())
+                                                .and_then(|list| crate::dsh::activity::has_running_descendants(&list, &sid_for_task));
+                                            match activity {
+                                                Ok(true) => {
+                                                    let _ = events.send(WorkerEvent::Progress {
+                                                        summary: "子任务仍在运行，等待主智能体汇总。".into(),
+                                                    });
+                                                    last_final_message.clear();
+                                                    accumulated.clear();
+                                                    continue;
+                                                }
+                                                Err(error) => {
+                                                    let _ = events.send(WorkerEvent::Failed { error });
+                                                    return;
+                                                }
+                                                Ok(false) => {}
+                                            }
                                             let summary = if !last_final_message.trim().is_empty() {
                                                 last_final_message
                                             } else if !accumulated.trim().is_empty() {
                                                 accumulated
                                             } else {
-                                                "DSH 已完成本轮任务。".to_string()
+                                                let _ = events.send(WorkerEvent::Failed {
+                                                    error: "DSH 主智能体结束本轮但未返回正文。".into(),
+                                                });
+                                                return;
                                             };
                                             let _ = events.send(WorkerEvent::Completed {
                                                 summary,
@@ -235,6 +256,11 @@ impl WorkerAdapter for DshAdapter {
 }
 
 fn extract_dsh_text(val: &Value) -> Option<String> {
+    let val = val
+        .pointer("/data/message")
+        .or_else(|| val.get("message"))
+        .filter(|v| v.is_object())
+        .unwrap_or(val);
     for key in ["delta", "text", "content"] {
         if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
             if !s.is_empty() {
@@ -242,18 +268,25 @@ fn extract_dsh_text(val: &Value) -> Option<String> {
             }
         }
     }
-    if let Some(arr) = val
-        .get("content")
-        .or_else(|| val.pointer("/message/content"))
-        .and_then(|v| v.as_array())
-    {
+    if let Some(arr) = val.get("content").and_then(Value::as_array) {
         let joined: Vec<&str> = arr
             .iter()
-            .filter_map(|part| part.get("text").and_then(|v| v.as_str()))
+            .filter(|part| matches!(part["type"].as_str(), None | Some("text")))
+            .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()))
             .collect();
         if !joined.is_empty() {
-            return Some(joined.join("\n"));
+            return Some(joined.concat());
         }
     }
     None
+}
+
+#[test]
+fn extracts_only_visible_main_agent_text() {
+    let event = serde_json::json!({"data":{"message":{"content":[
+        {"type":"thinking","text":"internal"},
+        {"type":"text","text":"最终"},
+        {"type":"text","text":"回复"}
+    ]}}});
+    assert_eq!(extract_dsh_text(&event).as_deref(), Some("最终回复"));
 }
