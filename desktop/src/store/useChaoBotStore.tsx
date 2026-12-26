@@ -15,7 +15,7 @@ import {
   getWorkspaceBasename,
   type WorkspaceWorker,
 } from "@/lib/workspaceWorkers";
-import { apiClient } from "@/services/api";
+import { ApiError, apiClient } from "@/services/api";
 import {
   createInitialMockSnapshot,
   delay,
@@ -42,6 +42,7 @@ import type {
   MainView,
   MaskedConfig,
   RoutineItem,
+  SendResult,
   SettingsTab,
   ToolScanItem,
   WorkerKind,
@@ -54,7 +55,13 @@ interface ChaoBotContextValue {
   activeView: MainView;
   setActiveView: (view: MainView) => void;
   activeSessionId: string;
-  selectSession: (sessionId: string) => void;
+  selectSession: (sessionId: string, opts?: { focusComposer?: boolean }) => void;
+  composerFocusTick: number;
+  requestComposerFocus: () => void;
+  draftsBySession: Record<string, { text: string; version: number }>;
+  setSessionDraft: (sessionId: string, text: string) => void;
+  clearSessionDraftIfVersion: (sessionId: string, expectedVersion: number) => void;
+  prefillDraft: (sessionId: string, text: string) => void;
   health: HealthSnapshot;
   config: MaskedConfig;
   toolScans: ToolScanItem[];
@@ -81,8 +88,14 @@ interface ChaoBotContextValue {
   dismissToast: (id: string) => void;
   sendMessage: (
     content: string,
-    opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean; dshOptions?: DshOptions }
-  ) => Promise<void>;
+    opts?: {
+      sessionId?: string;
+      worker?: WorkerKind;
+      repoRoot?: string;
+      forceDispatch?: boolean;
+      dshOptions?: DshOptions;
+    }
+  ) => Promise<SendResult>;
   dispatchQuickTask: (payload: {
     worker: WorkerKind;
     prompt: string;
@@ -90,7 +103,8 @@ interface ChaoBotContextValue {
     isolateWorktree: boolean;
     nativeSessionId?: string;
     dshOptions?: DshOptions;
-  }) => Promise<WorkerTask | undefined>;
+    sourceSessionId?: string;
+  }) => Promise<SendResult>;
   fetchDshTranscript: (nativeSessionId: string) => Promise<DshTranscriptResponse>;
   decideApproval: (
     approvalId: string,
@@ -164,8 +178,45 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const [wizardMode, setWizardMode] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [toasts, setToasts] = useState<AppToast[]>([]);
+  const [composerFocusTick, setComposerFocusTick] = useState(0);
+  const [draftsBySession, setDraftsBySession] = useState<
+    Record<string, { text: string; version: number }>
+  >({});
 
   const taskCounterRef = useRef(106);
+
+  const requestComposerFocus = useCallback(() => {
+    setComposerFocusTick((n) => n + 1);
+  }, []);
+
+  const setSessionDraft = useCallback((sessionId: string, text: string) => {
+    setDraftsBySession((prev) => {
+      const current = prev[sessionId];
+      if (current && current.text === text) return prev;
+      return {
+        ...prev,
+        [sessionId]: { text, version: (current?.version ?? 0) + 1 },
+      };
+    });
+  }, []);
+
+  const clearSessionDraftIfVersion = useCallback((sessionId: string, expectedVersion: number) => {
+    setDraftsBySession((prev) => {
+      const current = prev[sessionId];
+      if (!current || current.version !== expectedVersion) return prev;
+      return {
+        ...prev,
+        [sessionId]: { text: "", version: current.version + 1 },
+      };
+    });
+  }, []);
+
+  const prefillDraft = useCallback((sessionId: string, text: string) => {
+    setSessionDraft(sessionId, text);
+    setActiveSessionId(sessionId);
+    setActiveView("chat");
+    setComposerFocusTick((n) => n + 1);
+  }, [setSessionDraft]);
 
   const pushToast = useCallback((toast: Omit<AppToast, "id">) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -179,15 +230,21 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const selectSession = useCallback((sessionId: string) => {
-    setActiveSessionId(sessionId);
-    setActiveView("chat");
-    if (sessionId !== "chaobot") {
-      setTasks((prev) =>
-        prev.map((t) => (t.id === sessionId && t.unread ? { ...t, unread: false } : t))
-      );
-    }
-  }, []);
+  const selectSession = useCallback(
+    (sessionId: string, opts?: { focusComposer?: boolean }) => {
+      setActiveSessionId(sessionId);
+      setActiveView("chat");
+      if (sessionId !== "chaobot") {
+        setTasks((prev) =>
+          prev.map((t) => (t.id === sessionId && t.unread ? { ...t, unread: false } : t))
+        );
+      }
+      if (opts?.focusComposer) {
+        setComposerFocusTick((n) => n + 1);
+      }
+    },
+    []
+  );
 
   const openSettings = useCallback((tab: SettingsTab = "model", asWizard = false) => {
     setSettingsTab(tab);
@@ -282,6 +339,8 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         setCommandPaletteOpen((open) => !open);
       } else if (e.key === "Escape") {
         setCommandPaletteOpen(false);
+        setSettingsOpen(false);
+        setWizardMode(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -470,29 +529,47 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       repoRoot: string;
       isolateWorktree: boolean;
       nativeSessionId?: string;
-    dshOptions?: DshOptions;
-    }): Promise<WorkerTask | undefined> => {
+      dshOptions?: DshOptions;
+      sourceSessionId?: string;
+    }): Promise<SendResult> => {
+      const originSessionId = payload.sourceSessionId ?? activeSessionId;
       if (connectionMode === "live") {
         try {
           const created = await apiClient.dispatchTask(payload);
+          if (!created?.id) {
+            return {
+              outcome: "rejected",
+              reason: "本机后端未返回任务回执，请检查连接后重试。",
+            };
+          }
           setTasks((prev) => {
             const exists = prev.some((t) => t.id === created.id);
-            return exists
-              ? prev
-              : [created, ...prev];
+            return exists ? prev : [created, ...prev];
           });
-          return created;
-        } catch {
-          pushToast({
-            tone: "error",
-            title: "派发任务失败",
-            description: "无法送达本机后端，请检查 127.0.0.1:8787 连接状态。",
-          });
-          return undefined;
+          return {
+            outcome: "started",
+            task: created,
+            message: `已接单 · ${created.id}`,
+          };
+        } catch (err) {
+          if (err instanceof ApiError && err.kind === "timeout") {
+            return {
+              outcome: "unknown",
+              reason: "派单超时，任务可能已启动。请先核对状态，避免重复派单。",
+            };
+          }
+          const reason =
+            err instanceof ApiError
+              ? err.detail || (err.status ? `派单被拒收 (${err.status})` : err.message)
+              : "无法送达本机后端，草稿已保留。";
+          return {
+            outcome: "rejected",
+            reason,
+            status: err instanceof ApiError ? err.status : undefined,
+          };
         }
       }
 
-      // Offline Demo Fallback
       const id = `t-${taskCounterRef.current++}`;
       const branch = payload.isolateWorktree ? `chaobot/${id}-task` : "main";
       const workingDir = payload.isolateWorktree
@@ -526,7 +603,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
 
       setTasks((prev) => [newTask, ...prev]);
 
-      if (activeSessionId === "chaobot") {
+      if (originSessionId === "chaobot") {
         const ackId = `msg-ack-${Date.now()}`;
         appendMessage("chaobot", {
           id: ackId,
@@ -557,47 +634,94 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           sessionId: id,
           role: "assistant",
           content: payload.nativeSessionId
-            ? `已续接 DSH 会话 \`${payload.nativeSessionId}\` 并接收你的消息（离线预览模式）。`
-            : `已在工作区 **${newTask.projectName}** 启动新的 ${workerName} 会话 \`${boundSessionId}\`（离线预览模式）。`,
+            ? `已续接 DSH 会话 \`${payload.nativeSessionId}\` 并接收你的消息（仅预览，未执行真实任务）。`
+            : `已在工作区 **${newTask.projectName}** 创建预览会话 \`${boundSessionId}\`（仅预览，未执行真实任务）。`,
           createdAt: now,
         });
       }
 
-      return newTask;
+      return {
+        outcome: "started",
+        task: newTask,
+        message: `仅预览，未执行 · ${newTask.id}`,
+      };
     },
-    [activeSessionId, appendMessage, connectionMode, pushToast, streamTextIntoMessage]
+    [activeSessionId, appendMessage, connectionMode, streamTextIntoMessage]
   );
 
   const sendMessage = useCallback(
     async (
       content: string,
-      opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean; dshOptions?: DshOptions }
-    ) => {
+      opts?: {
+        sessionId?: string;
+        worker?: WorkerKind;
+        repoRoot?: string;
+        forceDispatch?: boolean;
+        dshOptions?: DshOptions;
+      }
+    ): Promise<SendResult> => {
       const trimmed = content.trim();
-      if (!trimmed) return;
+      if (!trimmed) {
+        return { outcome: "rejected", reason: "消息内容不能为空。" };
+      }
+      const targetSessionId = opts?.sessionId ?? activeSessionId;
 
       if (connectionMode === "live") {
         try {
-          await apiClient.sendChatMessage(activeSessionId, trimmed, {
+          const res = await apiClient.sendChatMessage(targetSessionId, trimmed, {
             ...opts,
             worker: opts?.worker ?? (opts?.forceDispatch ? "dsh" : undefined),
           });
-          return;
-        } catch {
-          pushToast({
-            tone: "error",
-            title: "消息发送失败",
-            description: "与本机后端通信中断，请点击右上角重连。",
-          });
-          return;
+          if (res && res.ok === false) {
+            return {
+              outcome: "rejected",
+              reason: res.message?.trim() || "本机后端未接收该消息，请检查会话状态。",
+            };
+          }
+          if (res?.intercepted) {
+            return {
+              outcome: "intercepted",
+              message: res.message?.trim() || "触发高风险保护规则，请在审批卡片确认。",
+            };
+          }
+          if (res?.task?.id) {
+            setTasks((prev) => {
+              const exists = prev.some((t) => t.id === res.task!.id);
+              return exists ? prev : [res.task!, ...prev];
+            });
+            return {
+              outcome: "started",
+              task: res.task,
+              message: res.message?.trim() || `已接单 · ${res.task.id}`,
+            };
+          }
+          return {
+            outcome: "accepted",
+            message: res?.message?.trim() || (targetSessionId === "chaobot" ? "消息已收" : "已续接当前会话"),
+          };
+        } catch (err) {
+          if (err instanceof ApiError && err.kind === "timeout") {
+            return {
+              outcome: "unknown",
+              reason: "请求超时，消息可能已送达。请先核对状态，避免重复派单。",
+            };
+          }
+          const reason =
+            err instanceof ApiError
+              ? err.detail || (err.status ? `本机服务拒收 (${err.status})` : err.message)
+              : "与本机后端通信中断，草稿已保留。";
+          return {
+            outcome: "rejected",
+            reason,
+            status: err instanceof ApiError ? err.status : undefined,
+          };
         }
       }
 
-      // Offline Demo Fallback (mirrors backend control-plane query vs dispatch logic)
       const now = new Date().toISOString();
-      appendMessage(activeSessionId, {
+      appendMessage(targetSessionId, {
         id: `u-${Date.now()}`,
-        sessionId: activeSessionId,
+        sessionId: targetSessionId,
         role: "user",
         source: "desktop",
         content: trimmed,
@@ -605,7 +729,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       });
 
       const isRunningQuery =
-        activeSessionId === "chaobot" &&
+        targetSessionId === "chaobot" &&
         !opts?.forceDispatch &&
         /(运行|在跑|正在执行|活跃)/.test(trimmed) &&
         /(会话|任务|对话|dsh|session)/i.test(trimmed);
@@ -613,9 +737,9 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       if (isRunningQuery) {
         const running = dshSessions.filter((s) => s.active);
         const replyId = `a-${Date.now()}`;
-        appendMessage(activeSessionId, {
+        appendMessage(targetSessionId, {
           id: replyId,
-          sessionId: activeSessionId,
+          sessionId: targetSessionId,
           role: "assistant",
           content: "",
           streaming: true,
@@ -626,40 +750,41 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
             ? `当前 DSH 桌面端共有 **${running.length}** 个运行中的会话：\n\n` +
               running.map((s) => `- 🟢 **${s.title}** (\`${s.id}\`) · \`${s.cwd ?? "未指定"}\``).join("\n")
             : "当前 DSH 桌面端没有正在运行中的会话。";
-        await streamTextIntoMessage(activeSessionId, replyId, text);
-        return;
+        await streamTextIntoMessage(targetSessionId, replyId, text);
+        return { outcome: "accepted", message: "仅预览，未执行" };
       }
 
       const shouldDispatch =
-        activeSessionId === "chaobot" &&
+        targetSessionId === "chaobot" &&
         (opts?.forceDispatch ||
           (/(排查|修复|补全单测|补单测|重构|帮我改|派单|开个任务)/.test(trimmed) &&
             !/(有哪些|什么|吗\??$|\?|？$)/.test(trimmed)));
 
       if (shouldDispatch) {
-        await dispatchQuickTask({
+        return dispatchQuickTask({
           worker: "dsh",
           prompt: trimmed,
           repoRoot: opts?.repoRoot ?? config.tools.defaultRepoRoot,
           isolateWorktree: config.safety.isolateWorktreesByDefault,
+          sourceSessionId: targetSessionId,
         });
-        return;
       }
 
       const replyId = `a-${Date.now()}`;
-      appendMessage(activeSessionId, {
+      appendMessage(targetSessionId, {
         id: replyId,
-        sessionId: activeSessionId,
+        sessionId: targetSessionId,
         role: "assistant",
         content: "",
         streaming: true,
         createdAt: now,
       });
       await streamTextIntoMessage(
-        activeSessionId,
+        targetSessionId,
         replyId,
         `已收到你的消息：「${trimmed}」。当前处于离线预览模式，使用桌面端运行时将直接调用本机后端与 DSH 桌面端桥接。`
       );
+      return { outcome: "accepted", message: "仅预览，未执行" };
     },
     [
       activeSessionId,
@@ -669,7 +794,6 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       connectionMode,
       dispatchQuickTask,
       dshSessions,
-      pushToast,
       streamTextIntoMessage,
     ]
   );
@@ -702,7 +826,15 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       setTasks((prev) =>
         prev.map((t) =>
           t.id === target.taskId
-            ? { ...t, status: decision === "approved" ? "completed" : "paused", updatedAt: now }
+            ? {
+                ...t,
+                status: decision === "approved" ? "completed" : "paused",
+                lastOutputPreview:
+                  decision === "approved"
+                    ? "已记录同意审批（仅预览，未执行真实命令）。"
+                    : "已拒绝高风险操作，任务保持安全暂停。",
+                updatedAt: now,
+              }
             : t
         )
       );
@@ -722,8 +854,12 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           if (action === "archive" && activeSessionId === taskId) setActiveSessionId("chaobot");
           pushToast({ tone: "info", title: `已执行任务操作 (${taskId})` });
           return;
-        } catch {
-          pushToast({ tone: "error", title: `操作任务 ${taskId} 失败` });
+        } catch (err) {
+          pushToast({
+            tone: "error",
+            title: `操作任务 ${taskId} 失败`,
+            description: err instanceof ApiError ? err.detail || err.message : undefined,
+          });
           return;
         }
       }
@@ -991,6 +1127,12 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       setActiveView,
       activeSessionId,
       selectSession,
+      composerFocusTick,
+      requestComposerFocus,
+      draftsBySession,
+      setSessionDraft,
+      clearSessionDraftIfVersion,
+      prefillDraft,
       health,
       config,
       toolScans,
@@ -1042,8 +1184,10 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       activeView,
       approvals,
       clearActiveChatToEmptyDemo,
+      clearSessionDraftIfVersion,
       closeSettings,
       commandPaletteOpen,
+      composerFocusTick,
       config,
       connectionMode,
       controlTask,
@@ -1053,6 +1197,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       disconnectDsh,
       dismissToast,
       dispatchQuickTask,
+      draftsBySession,
       dshBridge,
       dshSessions,
       fetchDshTranscript,
@@ -1061,9 +1206,11 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       messagesBySession,
       openSettings,
       pendingApprovals,
+      prefillDraft,
       reconnectDaemon,
       dshSessionsError,
       refreshDshSessions,
+      requestComposerFocus,
       rescanTools,
       restartDaemon,
       routines,
@@ -1072,6 +1219,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       saveConfig,
       selectSession,
       sendMessage,
+      setSessionDraft,
       settingsOpen,
       settingsTab,
       simulateApprovalNotification,

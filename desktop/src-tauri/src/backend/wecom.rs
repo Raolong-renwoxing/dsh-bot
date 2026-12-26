@@ -1,6 +1,7 @@
 use super::models::{
     ChatMessage, ConnectivityTestResult, StoredWeComConfig, TaskStatus, WsServerEvent,
 };
+use super::questions::{Inbox, Response, Route, ORIGIN};
 use super::server::{handle_master_message, MasterMessageInput};
 use super::state::BackendState;
 use base64::Engine as _;
@@ -412,6 +413,7 @@ pub(super) struct ConversationState {
 struct ChatContext {
     recent: Option<(String, usize)>,
     pending: Option<WorkspaceChoice>,
+    inbox: Arc<std::sync::Mutex<Inbox>>,
 }
 
 struct WorkspaceChoice {
@@ -422,6 +424,8 @@ struct WorkspaceChoice {
 
 struct Delivery {
     task_id: String,
+    route: Option<Route>,
+    question: Option<String>,
     first_message: usize,
     chat_id: String,
     chat_type: u8,
@@ -436,6 +440,8 @@ impl Delivery {
     fn new(msg: &Incoming, task_id: String, first_message: usize) -> Self {
         Self {
             task_id,
+            route: None,
+            question: None,
             first_message,
             chat_id: msg.chat_id.clone(),
             chat_type: msg.chat_type,
@@ -460,7 +466,8 @@ impl Delivery {
             return;
         }
         let note = match status {
-            TaskStatus::WaitingApproval => "正在等待审批，请检查 ChaoBot 或 DSH 桌面端的确认提示。",
+            TaskStatus::WaitingApproval => "需要在 DSH 桌面端确认，企微回复不会放行。",
+            TaskStatus::WaitingInput => "正在等你回答。请在 DSH 桌面端查看问题。",
             TaskStatus::Paused => "已暂停，请在 ChaoBot 桌面端查看并处理。",
             TaskStatus::Cancelled => "已取消。",
             _ => return,
@@ -595,6 +602,20 @@ impl ConversationState {
         let mut newly_queued_files: Vec<FileUploadRequest> = Vec::new();
         for (key, delivery) in &mut self.deliveries {
             let task = delivery.task_id.clone();
+            let question = delivery.route.as_ref().and_then(|route| route.notice(&task));
+            let current_alive = delivery.question.as_deref().is_some_and(|code| {
+                delivery
+                    .route
+                    .as_ref()
+                    .is_some_and(|route| route.is_alive(&task, code))
+            });
+            if delivery.question.is_some() && !current_alive {
+                delivery.chunks.clear();
+                delivery.in_flight = None;
+                delivery.attempts = 0;
+                delivery.question = None;
+                delivery.blocker = None;
+            }
             if delivery
                 .in_flight
                 .as_ref()
@@ -640,7 +661,15 @@ impl ConversationState {
                         }
                     }
                 } else if let Some(active) = state.tasks.iter().find(|t| t.id == task) {
-                    delivery.queue_status(&task, active.status, &active.updated_at);
+                    if let Some((code, prompt)) = question.filter(|_| active.status == TaskStatus::WaitingInput) {
+                        if delivery.question.as_ref() != Some(&code) {
+                            delivery.blocker = Some(code.clone());
+                            delivery.question = Some(code);
+                            delivery.queue(&prompt);
+                        }
+                    } else if active.status != TaskStatus::WaitingInput || delivery.route.is_none() {
+                        delivery.queue_status(&task, active.status, &active.updated_at);
+                    }
                 }
             }
             if let Some(frame) = delivery.next_frame() {
@@ -694,6 +723,10 @@ fn result_page(mut text: &str, page: usize) -> String {
     }
 }
 
+fn is_explicit_wecom_owner(cfg: &StoredWeComConfig, msg: &Incoming) -> bool {
+    msg.chat_type == 1 && cfg.allowed_user_id.trim() == msg.sender
+}
+
 async fn answer(
     st: Arc<BackendState>,
     msg: &Incoming,
@@ -705,9 +738,54 @@ async fn answer(
     if matches!(msg.content.as_str(), "帮助" | "怎么派单" | "DSH 帮助") {
         return ("派单：在 demo 工作区补单测\n进度 — 查看最近任务\n结果 — 取回最近一次回复\n继续：列出测试结果 — 在原会话追问".into(), None, Vec::new());
     }
+    let status_query = matches!(
+        msg.content.trim_end_matches(['?', '？']),
+        "进度" | "查看进度" | "任务进度" | "进度如何" | "怎么样了" | "完成了吗"
+    );
     let mut content = msg.content.clone();
+    let workspace_number = content.strip_prefix("工作区 ").map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    if let Some(number) = workspace_number {
+        if context.pending.is_none() {
+            return ("当前没有需要选择的工作区。".into(), None, vec![]);
+        }
+        content = number.to_owned();
+    } else {
+        let action = context.inbox.lock().unwrap().respond(&content, status_query, context.pending.is_some());
+        if let Some(action) = action {
+            let reply = match action {
+                Response::Text(hint) => hint,
+                Response::Submit { key, task, value } => {
+                    let status = st.state.read().await.tasks.iter()
+                        .find(|t| t.id == task && !t.archived).map(|t| t.status);
+                    if status == Some(TaskStatus::WaitingApproval) {
+                        context.inbox.lock().unwrap().finish(&key, false);
+                        return ("请先在 DSH 桌面端确认，再发「进度」查看待答问题。".into(), None, vec![]);
+                    }
+                    let live = status == Some(TaskStatus::WaitingInput);
+                    let accepted = live && st.dsh_bridge.answer_question(&key, value).await.is_ok();
+                    let stale_connection =
+                        !accepted && live && !st.dsh_bridge.matches_connection(&key).await;
+                    let pending = context
+                        .inbox
+                        .lock()
+                        .unwrap()
+                        .finish(&key, accepted || !live || stale_connection);
+                    if accepted && pending {
+                        st.dsh_bridge.question_submitted(key);
+                        format!("{task} 的回答已提交。")
+                    } else if !pending || !live || stale_connection {
+                        "这道题已结束，请发送「进度」查看任务状态。".into()
+                    } else {
+                        "没有收到 DSH 的确认。请发送「进度」核对后再答，或在 DSH 桌面端处理。".into()
+                    }
+                }
+            };
+            return (reply, None, vec![]);
+        }
+    }
     let mut repo_root = None;
-    if let Some(pending) = context.pending.take() {
+    if let Some(pending) = context.pending.take_if(|_| !status_query) {
         if matches!(content.as_str(), "取消" | "算了" | "不用了") {
             return ("已取消，本次没有派单。".into(), None, Vec::new());
         }
@@ -747,10 +825,6 @@ async fn answer(
         .or_else(|| msg.content.strip_prefix("继续:"))
         .or_else(|| msg.content.strip_prefix("继续 "))
         .map(str::trim);
-    let status_query = matches!(
-        msg.content.trim_end_matches(['?', '？']),
-        "进度" | "查看进度" | "任务进度" | "进度如何" | "怎么样了" | "完成了吗"
-    );
     let result_query = match msg.content.as_str() {
         "结果" | "查看结果" | "任务结果" => Some(1),
         other => other
@@ -760,8 +834,7 @@ async fn answer(
     let outcome = if status_query || result_query.is_some() || followup.is_some() {
         let recent_target = if let Some((id, first)) = context.recent.as_ref() {
             Some((id.clone(), *first))
-        } else if msg.chat_type == 1 {
-            // In private DM only, fall back to the latest non-archived task across restarts/desktop.
+        } else if is_explicit_wecom_owner(&st.config.read().await.wecom, msg) {
             let archived = st.dsh_bridge.archived_session_ids().await;
             let state = st.state.read().await;
             state
@@ -785,18 +858,7 @@ async fn answer(
             if let Some((id, _)) = recent_target {
                 super::server::continue_dsh_task(&st, &id, prompt.to_owned(), "wecom", None).await
             } else {
-                handle_master_message(
-                    st,
-                    MasterMessageInput {
-                        content: msg.content.clone(),
-                        source: "wecom",
-                        force_dispatch: false,
-                        repo_root: None,
-                        dsh_options: None,
-                        worker: None,
-                    },
-                )
-                .await
+                return ("当前聊天还没有你的 DSH 任务，请先指定工作区发起任务。".into(), None, vec![]);
             }
         } else {
             let Some((id, first)) = recent_target else {
@@ -831,6 +893,7 @@ async fn answer(
                 TaskStatus::Running => "执行中",
                 TaskStatus::Queued => "排队中",
                 TaskStatus::WaitingApproval => "等待桌面审批",
+                TaskStatus::WaitingInput => "等待回答，请在原聊天或 DSH 桌面端查看",
                 TaskStatus::Paused => "已暂停",
                 TaskStatus::Completed => "已完成",
                 TaskStatus::Failed => "执行失败",
@@ -970,13 +1033,16 @@ pub(super) async fn listen(
                 conversation.jobs.spawn(async move {
                     let mut context = lock.lock().await;
                     let first = state.state.read().await.messages.get("chaobot").map_or(0, Vec::len);
+                    let route = Route { inbox: context.inbox.clone(), message: msg.id.clone() };
                     let ((reply, task, files), _) = tokio::join!(
-                        answer(state, &msg, &mut context),
+                        ORIGIN.scope(route.clone(), answer(state, &msg, &mut context)),
                         timeout(Duration::from_secs(3), ack)
                     );
                     let delivery = task.map(|id| {
                         context.recent = Some((id.clone(), first));
-                        (msg.id.clone(), Delivery::new(&msg, id, first))
+                        let mut delivery = Delivery::new(&msg, id, first);
+                        delivery.route = Some(route);
+                        (msg.id.clone(), delivery)
                     });
                     let upload_reqs = files
                         .into_iter()

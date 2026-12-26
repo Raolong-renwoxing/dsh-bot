@@ -50,8 +50,15 @@ impl BackendState {
             }
         }
 
-        let persisted = load_json::<PersistedState>(&data_dir.join("state.json"))
+        let mut persisted = load_json::<PersistedState>(&data_dir.join("state.json"))
             .unwrap_or_else(|| default_initial_state(&cfg));
+        for task in &mut persisted.tasks {
+            if task.status == TaskStatus::WaitingInput {
+                task.status = TaskStatus::Failed;
+                task.last_output_preview = "连接已重启，请到 DSH 桌面端核对原问题与执行结果。".into();
+                task.error_message = Some(task.last_output_preview.clone());
+            }
+        }
 
         let memory = SqliteMemory::open(&data_dir.join("memory").join("brain.db"))
             .or_else(|_| SqliteMemory::open_in_memory())
@@ -260,16 +267,20 @@ impl BackendState {
         let _ = self.events_tx.send(WsServerEvent::MessageAdded { message: msg });
     }
 
-    pub async fn update_dsh_progress(&self, task_id: &str, session: &str, waiting: bool) {
+    pub async fn update_dsh_progress(&self, task_id: &str, session: &str, status: TaskStatus) {
         let task = {
             let mut state = self.state.write().await;
             let Some(task) = state.tasks.iter_mut().find(|t| t.id == task_id) else { return };
-            if !matches!(task.status, TaskStatus::Running | TaskStatus::WaitingApproval) {
+            if !matches!(task.status, TaskStatus::Running | TaskStatus::WaitingApproval | TaskStatus::WaitingInput) {
                 return;
             }
             task.native_session_id = Some(session.to_owned());
-            task.status = if waiting { TaskStatus::WaitingApproval } else { TaskStatus::Running };
-            task.last_output_preview = if waiting { "请在 DSH 桌面端处理审批" } else { "DSH 执行中" }.into();
+            task.status = status;
+            task.last_output_preview = match status {
+                TaskStatus::WaitingApproval => "请在 DSH 桌面端处理审批",
+                TaskStatus::WaitingInput => "等待回答，可在 DSH 桌面端查看问题",
+                _ => "DSH 执行中",
+            }.into();
             task.updated_at = Utc::now().to_rfc3339();
             task.clone()
         };

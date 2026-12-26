@@ -2,15 +2,19 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
+  Folder,
   MessageSquare,
+  Moon,
   Plus,
   RotateCw,
   Search,
   Settings,
   Sparkles,
+  Sun,
 } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
-import { cn, WORKER_META } from "@/lib/utils";
+import { useEyeCareTheme } from "@/lib/theme";
+import { cn, TASK_STATUS_META } from "@/lib/utils";
 import { getPreferredWorkspaceSessionId } from "@/lib/workspaceWorkers";
 import { useChaoBot } from "@/store/useChaoBotStore";
 
@@ -24,12 +28,9 @@ interface PaletteItem {
   run: () => void;
 }
 
-interface CommandPaletteProps {
-  onQuickDispatchOpen: () => void;
-}
-
-export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
+export function CommandPalette() {
   const {
+    connectionMode,
     commandPaletteOpen,
     setCommandPaletteOpen,
     tasks,
@@ -42,6 +43,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
     clearActiveChatToEmptyDemo,
   } = useChaoBot();
 
+  const { theme, toggleTheme } = useEyeCareTheme();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -59,74 +61,77 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
     const list: PaletteItem[] = [
       {
         id: "session-chaobot",
-        group: "Bot 会话",
+        group: "快速切换",
         title: "ChaoBot 主管家",
-        subtitle: "全局调度与企微同步主对话",
+        subtitle: "自然语言交代任务与追问",
         keywords: "chaobot master main zhuguan",
         icon: <BotAvatar kind="chaobot" size="sm" />,
         run: () => {
-          selectSession("chaobot");
+          selectSession("chaobot", { focusComposer: true });
           close();
         },
       },
       ...workspaceWorkers.map((ws) => ({
-        id: `workspace-${ws.key}`,
-        group: "工作区 Worker",
-        title: WORKER_META[ws.worker].name + " · " + ws.name,
-        subtitle: `${ws.sessions.length} 个会话 · ${ws.path}`,
-        keywords: `workspace ${ws.name} ${ws.path}`,
-        icon: <BotAvatar kind={ws.worker} size="sm" />,
+        id: `new-session-${ws.key}`,
+        group: "新建会话",
+        title: `在 ${ws.displayName} 新建会话`,
+        subtitle: ws.path,
+        keywords: `new create xinjian ${ws.displayName} ${ws.name} ${ws.path}`,
+        icon: <Plus className="h-4 w-4 text-[var(--accent)]" />,
         run: () => {
-          selectSession(getPreferredWorkspaceSessionId(ws));
+          selectSession(ws.key, { focusComposer: true });
           close();
         },
       })),
+      ...workspaceWorkers
+        .filter((ws) => ws.sessions.length > 0)
+        .map((ws) => ({
+          id: `workspace-${ws.key}`,
+          group: "继续最近会话",
+          title: `${ws.displayName} · ${ws.sessions[0].title}`,
+          subtitle: `${ws.sessions.length} 个会话 · ${ws.path}`,
+          keywords: `workspace continue ${ws.displayName} ${ws.name} ${ws.path}`,
+          icon: <Folder className="h-4 w-4 text-[var(--on-surface-variant)]" />,
+          run: () => {
+            selectSession(getPreferredWorkspaceSessionId(ws), { focusComposer: true });
+            close();
+          },
+        })),
+      ...tasks
+        .filter((t) => workspaceWorkers.some((ws) => ws.sessions.some((item) => item.id === t.id)))
+        .map((t) => ({
+          id: `session-${t.id}`,
+          group: "已有会话",
+          title: t.title,
+          subtitle: `${t.id} · ${t.projectName} · ${TASK_STATUS_META[t.status].label}`,
+          keywords: `${t.id} ${t.title} ${t.projectName} ${t.branchName ?? ""}`,
+          icon: <BotAvatar kind={t.worker} size="sm" />,
+          run: () => {
+            selectSession(t.id, { focusComposer: true });
+            close();
+          },
+        })),
       ...workspaceWorkers.flatMap((ws) =>
         ws.sessions
           .filter((item) => item.kind === "dsh_session")
           .map((item) => ({
             id: `session-${item.id}`,
-            group: "DSH 原生会话",
+            group: "已有会话",
             title: item.title,
-            subtitle: `${ws.name} · ${item.nativeSessionId}`,
-            keywords: `${item.nativeSessionId} ${item.title} ${ws.name} dsh`,
+            subtitle: `${ws.displayName} · ${item.nativeSessionId}`,
+            keywords: `${item.nativeSessionId} ${item.title} ${ws.displayName} dsh`,
             icon: <BotAvatar kind="dsh" size="sm" />,
             run: () => {
-              selectSession(item.id);
+              selectSession(item.id, { focusComposer: true });
               close();
             },
           }))
       ),
-      ...tasks.filter((t) => workspaceWorkers.some(ws => ws.sessions.some(item => item.id === t.id))).map((t) => ({
-        id: `session-${t.id}`,
-        group: "Bot 会话",
-        title: t.title,
-        subtitle: `${t.id} · ${(WORKER_META[t.worker] ?? WORKER_META.dsh).name} · ${t.branchName ?? t.projectName}`,
-        keywords: `${t.id} ${t.title} ${t.worker} ${t.projectName} ${t.branchName ?? ""}`,
-        icon: <BotAvatar kind={t.worker} size="sm" />,
-        run: () => {
-          selectSession(t.id);
-          close();
-        },
-      })),
-      {
-        id: "act-dispatch",
-        group: "快捷操作",
-        title: "派单给 DSH",
-        subtitle: "选择工作区与隔离分支",
-        keywords: "new task dispatch dsh desktop paidan",
-        icon: <Plus className="h-4 w-4 text-[var(--accent)]" />,
-        run: () => {
-          selectSession("chaobot");
-          onQuickDispatchOpen();
-          close();
-        },
-      },
       {
         id: "open-settings",
-        group: "配置与诊断",
-        title: "打开设置浮层",
-        subtitle: "大模型 / 企业微信 / 本机工具 / 安全审批",
+        group: "设置与外观",
+        title: "打开设置",
+        subtitle: "大模型 / 企业微信 / DSH 桌面端 / 安全审批与诊断",
         keywords: "settings config model wecom tools safety",
         icon: <Settings className="h-4 w-4 text-[var(--on-surface)]/76" />,
         run: () => {
@@ -135,10 +140,27 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
         },
       },
       {
+        id: "toggle-theme",
+        group: "设置与外观",
+        title: theme === "warm-dark" ? "切换为暖纸护眼浅色" : "切换为暖墨护眼深色",
+        subtitle: "切换护眼配色主题",
+        keywords: "theme dark light eyecare zhuti qianse shense",
+        icon:
+          theme === "warm-dark" ? (
+            <Sun className="h-4 w-4 text-[var(--on-surface-variant)]" />
+          ) : (
+            <Moon className="h-4 w-4 text-[var(--on-surface-variant)]" />
+          ),
+        run: () => {
+          toggleTheme();
+          close();
+        },
+      },
+      {
         id: "open-wizard",
-        group: "配置与诊断",
+        group: "设置与外观",
         title: "打开 4 步开箱配置向导",
-        subtitle: "从大模型到安全审批一次跑通",
+        subtitle: "重新检查大模型、企微、DSH 与安全审批",
         keywords: "wizard onboarding guide",
         icon: <Sparkles className="h-4 w-4 text-[var(--accent)]" />,
         run: () => {
@@ -148,57 +170,63 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
       },
       {
         id: "restart-daemon",
-        group: "配置与诊断",
-        title: "重启 ZeroClaw 后台守护进程",
-        subtitle: "平滑重启并恢复企微 WebSocket 长连接",
-        keywords: "restart daemon zeroclaw",
+        group: "设置与外观",
+        title: "刷新本机后端连接",
+        subtitle: "重新检查 127.0.0.1 服务状态",
+        keywords: "restart daemon refresh",
         icon: <RotateCw className="h-4 w-4 text-[var(--on-surface)]/76" />,
         run: () => {
           void restartDaemon();
           close();
         },
       },
-      {
-        id: "demo-approval",
-        group: "状态演示",
-        title: "模拟高风险审批与原生通知",
-        subtitle: "验证琥珀色审批卡与点击通知直达会话",
-        keywords: "demo approval notification test",
-        icon: <Bell className="h-4 w-4 text-[var(--amber)]" />,
-        run: () => {
-          simulateApprovalNotification();
-          close();
-        },
-      },
-      {
-        id: "demo-error",
-        group: "状态演示",
-        title: "模拟网络/Key 异常大白话报错卡",
-        subtitle: "验证柔和珊瑚红报错卡与一键跳设置修复",
-        keywords: "demo error card coral test",
-        icon: <AlertTriangle className="h-4 w-4 text-[var(--coral)]" />,
-        run: () => {
-          simulateNetworkErrorCard();
-          close();
-        },
-      },
-      {
-        id: "demo-empty",
-        group: "状态演示",
-        title: "预览首次空状态与 3 快捷胶囊",
-        subtitle: "清空主对话流查看首次开箱空态",
-        keywords: "demo empty state starter",
-        icon: <MessageSquare className="h-4 w-4 text-[var(--on-surface-variant)]" />,
-        run: () => {
-          clearActiveChatToEmptyDemo();
-          close();
-        },
-      },
     ];
+
+    if (connectionMode === "demo") {
+      list.push(
+        {
+          id: "demo-approval",
+          group: "预览演示",
+          title: "模拟高风险审批卡片",
+          subtitle: "预览审批拦截卡片与跳转体验",
+          keywords: "demo approval notification test",
+          icon: <Bell className="h-4 w-4 text-[var(--amber)]" />,
+          run: () => {
+            simulateApprovalNotification();
+            close();
+          },
+        },
+        {
+          id: "demo-error",
+          group: "预览演示",
+          title: "模拟网络/密钥异常报错卡",
+          subtitle: "预览报错卡与跳转设置修复",
+          keywords: "demo error card coral test",
+          icon: <AlertTriangle className="h-4 w-4 text-[var(--coral)]" />,
+          run: () => {
+            simulateNetworkErrorCard();
+            close();
+          },
+        },
+        {
+          id: "demo-empty",
+          group: "预览演示",
+          title: "预览空白页与示例预填",
+          subtitle: "清空主对话流查看空白页示例",
+          keywords: "demo empty state starter",
+          icon: <MessageSquare className="h-4 w-4 text-[var(--on-surface-variant)]" />,
+          run: () => {
+            clearActiveChatToEmptyDemo();
+            close();
+          },
+        }
+      );
+    }
+
     return list;
   }, [
     clearActiveChatToEmptyDemo,
-    onQuickDispatchOpen,
+    connectionMode,
     openSettings,
     restartDaemon,
     selectSession,
@@ -206,6 +234,8 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
     simulateApprovalNotification,
     simulateNetworkErrorCard,
     tasks,
+    theme,
+    toggleTheme,
     workspaceWorkers,
   ]);
 
@@ -258,7 +288,7 @@ export function CommandPalette({ onQuickDispatchOpen }: CommandPaletteProps) {
                 setCommandPaletteOpen(false);
               }
             }}
-            placeholder="模糊搜索会话、新建派单或跳转设置…"
+            placeholder="搜索会话、选择工作区新建，或打开设置…"
             className="flex-1 bg-transparent text-[14.5px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
           />
           <kbd className="rounded-md border border-[var(--hairline)] bg-[var(--surface-dim)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--on-surface-muted)]">

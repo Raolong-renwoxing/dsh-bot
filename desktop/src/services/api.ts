@@ -16,6 +16,32 @@ import type {
   WsServerEvent,
 } from "@/types/chaobot";
 
+export class ApiError extends Error {
+  readonly kind: "http" | "timeout" | "network";
+  readonly status?: number;
+  readonly detail?: string;
+
+  constructor(
+    kind: "http" | "timeout" | "network",
+    message: string,
+    status?: number,
+    detail?: string
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.kind = kind;
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export interface ChatMessageApiResponse {
+  ok?: boolean;
+  intercepted?: boolean;
+  message?: string;
+  task?: WorkerTask;
+}
+
 const DEFAULT_GATEWAY_ORIGIN =
   typeof window !== "undefined" && !isTauriDesktop() && isLoopbackUrl(window.location.origin)
     ? window.location.origin
@@ -58,9 +84,27 @@ export class ZeroClawApiClient {
         },
       });
       if (!res.ok) {
-        throw new Error(`服务响应异常 (${res.status})`);
+        let detail: string | undefined;
+        try {
+          const body = (await res.json()) as { message?: string; error?: string };
+          detail = body.message?.trim() || body.error?.trim() || undefined;
+        } catch {
+          detail = undefined;
+        }
+        throw new ApiError(
+          "http",
+          detail ?? `服务响应异常 (${res.status})`,
+          res.status,
+          detail
+        );
       }
       return (await res.json()) as T;
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new ApiError("timeout", "请求超时，请先核对当前状态，避免重复派单。");
+      }
+      throw new ApiError("network", "无法连接本机后端，请检查连接后重试。");
     } finally {
       window.clearTimeout(timeout);
     }
@@ -154,8 +198,8 @@ export class ZeroClawApiClient {
     sessionId: string,
     content: string,
     opts?: { worker?: WorkerKind; repoRoot?: string; forceDispatch?: boolean; dshOptions?: DshOptions }
-  ): Promise<unknown> {
-    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+  ): Promise<ChatMessageApiResponse> {
+    return this.request<ChatMessageApiResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       body: JSON.stringify({
         content,

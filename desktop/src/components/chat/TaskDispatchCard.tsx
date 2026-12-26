@@ -1,4 +1,4 @@
-import { ChevronRight, GitBranch } from "lucide-react";
+import { ChevronRight, FileText, GitBranch } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
 import { cn, getWorkerMeta, TASK_STATUS_META } from "@/lib/utils";
@@ -6,7 +6,7 @@ import type { TaskStatus, WorkerTask } from "@/types/chaobot";
 
 function dotForStatus(status: TaskStatus): DotVariant {
   if (status === "running" || status === "queued") return "running";
-  if (status === "waiting_approval") return "approval";
+  if (status === "waiting_approval" || status === "waiting_input") return "approval";
   if (status === "failed") return "error";
   if (status === "completed") return "online";
   return "muted";
@@ -14,12 +14,26 @@ function dotForStatus(status: TaskStatus): DotVariant {
 
 interface TaskDispatchCardProps {
   task: WorkerTask;
+  hasLocalApproval?: boolean;
   onDrillIn: (taskId: string) => void;
 }
 
-export function TaskDispatchCard({ task, onDrillIn }: TaskDispatchCardProps) {
+export function TaskDispatchCard({
+  task,
+  hasLocalApproval = false,
+  onDrillIn,
+}: TaskDispatchCardProps) {
   const workerMeta = getWorkerMeta(task.worker);
   const statusMeta = TASK_STATUS_META[task.status];
+
+  const subtitle =
+    task.status === "waiting_approval"
+      ? hasLocalApproval
+        ? "需要在 ChaoBot 确认本地审批卡片"
+        : "请在 DSH 桌面端处理审批（企微不会放行）"
+      : task.status === "waiting_input"
+        ? "等待回答：可在企微原聊天或 DSH 桌面端直接回复"
+        : task.lastOutputPreview || task.diffSummary || task.workingDir;
 
   return (
     <button
@@ -39,13 +53,20 @@ export function TaskDispatchCard({ task, onDrillIn }: TaskDispatchCardProps) {
               className="rounded-full px-2 py-0.5 font-mono text-[11px] font-medium"
               style={{ color: workerMeta.color, backgroundColor: workerMeta.bg }}
             >
-              {task.id} · {workerMeta.name}
+              {task.projectName} · {task.id}
             </span>
           </div>
-          <div className="mt-1 flex items-center gap-2 text-[12px] text-[var(--on-surface-variant)]">
-            <span className="truncate font-mono">{task.workingDir}</span>
+          <p className="mt-1 truncate text-[12.5px] text-[var(--on-surface-variant)]">{subtitle}</p>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--on-surface-muted)]">
+            {task.diffSummary && <span className="truncate font-mono">{task.diffSummary}</span>}
+            {task.outputFiles && task.outputFiles.length > 0 && (
+              <span className="inline-flex shrink-0 items-center gap-1 text-[var(--on-surface-variant)]">
+                <FileText className="h-3 w-3" />
+                {task.outputFiles.length} 个文件
+              </span>
+            )}
             {task.branchName && (
-              <span className="hidden shrink-0 items-center gap-1 font-mono text-[var(--on-surface-muted)] sm:inline-flex">
+              <span className="hidden shrink-0 items-center gap-1 font-mono sm:inline-flex">
                 <GitBranch className="h-3 w-3" />
                 {task.branchName}
               </span>

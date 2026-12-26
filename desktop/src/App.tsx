@@ -13,17 +13,14 @@ import { ChaoBotProvider, useChaoBot } from "@/store/useChaoBotStore";
 
 function ChaoBotShell() {
   const { activeView, toasts, dismissToast } = useChaoBot();
-  const [quickDispatchTrigger, setQuickDispatchTrigger] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   return (
     <div className="relative flex h-full w-full overflow-hidden">
-      {/* Desktop Left Anthropomorphic Bot Sidebar */}
       <div className="hidden h-full md:flex">
-        <BotSidebar onQuickDispatchOpen={() => setQuickDispatchTrigger(true)} />
+        <BotSidebar />
       </div>
 
-      {/* Narrow-viewport Drawer Toggle */}
       <button
         type="button"
         onClick={() => setMobileDrawerOpen(true)}
@@ -41,13 +38,7 @@ function ChaoBotShell() {
           }}
         >
           <div className="relative h-full">
-            <BotSidebar
-              onNavigate={() => setMobileDrawerOpen(false)}
-              onQuickDispatchOpen={() => {
-                setMobileDrawerOpen(false);
-                setQuickDispatchTrigger(true);
-              }}
-            />
+            <BotSidebar onNavigate={() => setMobileDrawerOpen(false)} />
             <button
               type="button"
               onClick={() => setMobileDrawerOpen(false)}
@@ -60,26 +51,21 @@ function ChaoBotShell() {
         </div>
       )}
 
-      {/* Main Content Workspace */}
       <main className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden">
         <TopFloatingPill />
 
         {activeView === "chat" && (
           <>
             <ChatCanvas />
-            <FloatingComposer
-              externalDispatchOpen={quickDispatchTrigger}
-              onExternalDispatchHandled={() => setQuickDispatchTrigger(false)}
-            />
+            <FloatingComposer />
           </>
         )}
         {activeView === "today" && <TodayView />}
         {activeView === "routines" && <RoutinesView />}
       </main>
 
-      {/* Modals & Overlays */}
       <SettingsWizardModal />
-      <CommandPalette onQuickDispatchOpen={() => setQuickDispatchTrigger(true)} />
+      <CommandPalette />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );

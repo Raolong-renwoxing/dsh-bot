@@ -32,10 +32,12 @@ export type WorkspaceSessionItem =
 export interface WorkspaceWorker {
   key: string;
   name: string;
+  displayName: string;
   path: string;
   sessions: WorkspaceSessionItem[];
   worker: WorkerKind;
   runningCount: number;
+  waitingInputCount: number;
   waitingApprovalCount: number;
   unread: boolean;
   latestUpdatedAt?: string;
@@ -80,7 +82,8 @@ function toTimestamp(iso?: string): number {
 
 function sessionPriority(item: WorkspaceSessionItem): number {
   if (item.kind === "task") {
-    if (item.status === "waiting_approval") return 3;
+    if (item.status === "waiting_approval") return 4;
+    if (item.status === "waiting_input") return 3;
     if (item.status === "running" || item.status === "queued") return 2;
     return 1;
   }
@@ -124,13 +127,16 @@ export function buildWorkspaceWorkers(
       return existing;
     }
 
+    const name = explicitName?.trim() || getWorkspaceBasename(candidatePath) || candidatePath;
     const bucket: WorkspaceWorker = {
       key: `${WORKSPACE_KEY_PREFIX}${key}`,
-      name: explicitName?.trim() || getWorkspaceBasename(candidatePath) || candidatePath,
+      name,
+      displayName: name,
       path: candidatePath.replace(/[\\/]+$/, "") || candidatePath,
       sessions: [],
       worker,
       runningCount: 0,
+      waitingInputCount: 0,
       waitingApprovalCount: 0,
       unread: false,
     };
@@ -181,6 +187,7 @@ export function buildWorkspaceWorkers(
   const result = Array.from(buckets.values()).map((bucket) => {
     bucket.sessions.sort(compareSessions);
     let runningCount = 0;
+    let waitingInputCount = 0;
     let waitingApprovalCount = 0;
     let unread = false;
     let latestUpdatedAt: string | undefined;
@@ -189,6 +196,9 @@ export function buildWorkspaceWorkers(
     for (const item of bucket.sessions) {
       if (item.kind === "task" && item.status === "waiting_approval") {
         waitingApprovalCount += 1;
+      }
+      if (item.kind === "task" && item.status === "waiting_input") {
+        waitingInputCount += 1;
       }
       if (isSessionRunning(item)) {
         runningCount += 1;
@@ -206,23 +216,57 @@ export function buildWorkspaceWorkers(
     return {
       ...bucket,
       runningCount,
+      waitingInputCount,
       waitingApprovalCount,
       unread,
       latestUpdatedAt,
     };
   });
 
+  disambiguateWorkspaceNames(result);
+
   result.sort((a, b) => {
-    const waitDiff = (b.waitingApprovalCount > 0 ? 1 : 0) - (a.waitingApprovalCount > 0 ? 1 : 0);
+    const waitDiff =
+      (b.waitingApprovalCount + b.waitingInputCount > 0 ? 1 : 0) -
+      (a.waitingApprovalCount + a.waitingInputCount > 0 ? 1 : 0);
     if (waitDiff !== 0) return waitDiff;
     const runDiff = (b.runningCount > 0 ? 1 : 0) - (a.runningCount > 0 ? 1 : 0);
     if (runDiff !== 0) return runDiff;
     const timeDiff = toTimestamp(b.latestUpdatedAt) - toTimestamp(a.latestUpdatedAt);
     if (timeDiff !== 0) return timeDiff;
-    return a.name.localeCompare(b.name);
+    return a.displayName.localeCompare(b.displayName);
   });
 
   return result;
+}
+
+function disambiguateWorkspaceNames(workers: WorkspaceWorker[]) {
+  const nameGroups = new Map<string, WorkspaceWorker[]>();
+  for (const w of workers) {
+    const key = w.name.toLowerCase();
+    const list = nameGroups.get(key) ?? [];
+    list.push(w);
+    nameGroups.set(key, list);
+  }
+  for (const group of nameGroups.values()) {
+    if (group.length < 2) continue;
+    const splitParts = group.map((w) =>
+      w.path.replace(/\\/g, "/").split("/").filter(Boolean)
+    );
+    for (let i = 0; i < group.length; i++) {
+      const parts = splitParts[i];
+      let suffix = group[i].name;
+      for (let depth = 2; depth <= parts.length; depth++) {
+        const candidate = parts.slice(-depth).join("/");
+        const collision = splitParts.some(
+          (other, j) => j !== i && other.slice(-depth).join("/").toLowerCase() === candidate.toLowerCase()
+        );
+        suffix = candidate;
+        if (!collision) break;
+      }
+      group[i].displayName = suffix;
+    }
+  }
 }
 
 export function getPreferredWorkspaceSessionId(worker: WorkspaceWorker): string {

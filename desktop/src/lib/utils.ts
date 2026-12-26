@@ -95,6 +95,7 @@ export const TASK_STATUS_META: Record<
 > = {
   queued: { label: "排队中", tone: "accent" },
   running: { label: "执行中", tone: "emerald" },
+  waiting_input: { label: "等你回答", tone: "amber" },
   waiting_approval: { label: "待审批", tone: "amber" },
   paused: { label: "已暂停", tone: "muted" },
   completed: { label: "已完成", tone: "emerald" },

@@ -10,9 +10,11 @@ import {
   FolderOpen,
   Loader2,
   MessageCircle,
+  Moon,
   RefreshCw,
   RotateCw,
   ShieldCheck,
+  Sun,
   Terminal,
   Unplug,
   Wrench,
@@ -21,6 +23,7 @@ import {
 import { BotAvatar } from "@/components/ui/BotAvatar";
 import { StatusDot } from "@/components/ui/StatusDot";
 import { Switch } from "@/components/ui/Switch";
+import { useEyeCareTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useChaoBot } from "@/store/useChaoBotStore";
 import type {
@@ -63,6 +66,8 @@ export function SettingsWizardModal() {
     saveConfig,
     restartDaemon,
   } = useChaoBot();
+
+  const { theme, toggleTheme } = useEyeCareTheme();
 
   // Form state — secrets are strictly transient in memory and cleared on close
   const [provider, setProvider] = useState(config.model.provider);
@@ -292,15 +297,37 @@ export function SettingsWizardModal() {
                 : "修改保存时自动执行探活校验，异常将自动回滚至上一可用版本。"}
             </p>
           </div>
-          <button
-            id="close-settings-btn"
-            type="button"
-            onClick={closeSettings}
-            aria-label="关闭设置浮层"
-            className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              id="toggle-eyecare-theme-btn"
+              type="button"
+              onClick={toggleTheme}
+              title={theme === "warm-dark" ? "切换为暖纸护眼浅色" : "切换为暖墨护眼深色"}
+              aria-label="切换护眼配色主题"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-3 text-[12px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+            >
+              {theme === "warm-dark" ? (
+                <>
+                  <Sun className="h-3.5 w-3.5" />
+                  <span>浅色护眼</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="h-3.5 w-3.5" />
+                  <span>深色护眼</span>
+                </>
+              )}
+            </button>
+            <button
+              id="close-settings-btn"
+              type="button"
+              onClick={closeSettings}
+              aria-label="关闭设置浮层"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Top 4-Tab Segmented Bar */}
@@ -427,9 +454,9 @@ export function SettingsWizardModal() {
                 <div className="flex items-center gap-3">
                   <Switch checked={wecomEnabled} onCheckedChange={setWecomEnabled} ariaLabel="启用企业微信长连接" />
                   <div>
-                    <p className="text-[13.5px] font-medium text-[var(--on-surface)]">企业微信智能机器人长连接</p>
+                    <p className="text-[13.5px] font-medium text-[var(--on-surface)]">企业微信智能机器人（按需启用）</p>
                     <p className="text-[12px] text-[var(--on-surface-variant)]">
-                      保存后自动连接，私聊和群聊分别保留上下文
+                      未启用不影响桌面端使用；启用后私聊与群聊各自保持上下文
                     </p>
                   </div>
                 </div>
@@ -681,10 +708,9 @@ export function SettingsWizardModal() {
                 </div>
               )}
 
-              {/* Default Working Directory (First Workspace) */}
               <Field
-                label="第一工作目录（默认工作目录）"
-                hint="通过桌面端主对话或企业微信指挥 DSH 且未指定目录时，默认在此目录执行。"
+                label="默认工作目录"
+                hint="通过主管家或企业微信交代任务且未指定目录时，默认在此工作区执行。"
               >
                 <input
                   value={defaultRepoRoot}
@@ -694,57 +720,66 @@ export function SettingsWizardModal() {
                 />
               </Field>
 
-              {/* Bridge Port & Token */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Field label="DSH 桥接端口">
-                  <input
-                    type="number"
-                    value={dshBridgePort}
-                    onChange={(e) => setDshBridgePort(Number(e.target.value))}
-                    className="tnum w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[13px] text-[var(--on-surface)]"
-                  />
-                </Field>
-                <Field label="桥接 Token（可选，留空免鉴权）">
-                  <input
-                    value={dshBridgeToken}
-                    onChange={(e) => setDshBridgeToken(e.target.value)}
-                    placeholder="与 app-config.json 保持一致"
-                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[12.5px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)]"
-                  />
-                </Field>
-              </div>
+              <details
+                open={!dshBridge.connected}
+                className="rounded-[16px] border border-[var(--hairline)] bg-[var(--surface-card)] p-4"
+              >
+                <summary className="cursor-pointer text-[13px] font-medium text-[var(--on-surface)]">
+                  连接详情、端口配置与本机诊断
+                </summary>
 
-              {/* Daemon Service Control & Log Tail */}
-              <div className="rounded-[16px] border border-[var(--hairline)] bg-[var(--surface-card)] p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-2 text-[13px] font-medium text-[var(--on-surface)]/88">
-                    <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    ChaoBot 本机后端服务日志
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowLogs((v) => !v)}
-                      className="rounded-full border border-[var(--hairline)] px-3 py-1 text-[12px] text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
-                    >
-                      {showLogs ? "隐藏日志" : "查看最近日志"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void restartDaemon()}
-                      className="inline-flex items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-3 py-1 text-[12px] text-[var(--on-surface)]/88 hover:bg-[var(--surface-active)]"
-                    >
-                      <RotateCw className="h-3 w-3" />
-                      刷新服务
-                    </button>
+                <div className="mt-3 flex flex-col gap-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <Field label="DSH 桥接端口">
+                      <input
+                        type="number"
+                        value={dshBridgePort}
+                        onChange={(e) => setDshBridgePort(Number(e.target.value))}
+                        className="tnum w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[13px] text-[var(--on-surface)]"
+                      />
+                    </Field>
+                    <Field label="桥接 Token（可选，留空免鉴权）">
+                      <input
+                        value={dshBridgeToken}
+                        onChange={(e) => setDshBridgeToken(e.target.value)}
+                        placeholder="与 app-config.json 保持一致"
+                        className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[12.5px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)]"
+                      />
+                    </Field>
+                  </div>
+
+                  <div className="rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-dim)] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[var(--on-surface)]/88">
+                        <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        ChaoBot 本机后端服务日志
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowLogs((v) => !v)}
+                          className="rounded-full border border-[var(--hairline)] px-3 py-1 text-[12px] text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
+                        >
+                          {showLogs ? "隐藏日志" : "查看最近日志"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void restartDaemon()}
+                          className="inline-flex items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-1 text-[12px] text-[var(--on-surface)]/88 hover:bg-[var(--surface-active)]"
+                        >
+                          <RotateCw className="h-3 w-3" />
+                          刷新服务
+                        </button>
+                      </div>
+                    </div>
+                    {showLogs && (
+                      <pre className="mt-3 max-h-36 overflow-y-auto rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-code)] p-3 font-mono text-[11.5px] leading-[1.6] text-[var(--on-surface-variant)]">
+                        {daemonLogs.join("\n")}
+                      </pre>
+                    )}
                   </div>
                 </div>
-                {showLogs && (
-                  <pre className="mt-3 max-h-36 overflow-y-auto rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-code)] p-3 font-mono text-[11.5px] leading-[1.6] text-[var(--on-surface-variant)]">
-                    {daemonLogs.join("\n")}
-                  </pre>
-                )}
-              </div>
+              </details>
             </div>
           )}
 

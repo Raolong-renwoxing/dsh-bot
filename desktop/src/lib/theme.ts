@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 export type EyeCareTheme = "warm-dark" | "warm-light";
 
@@ -10,25 +10,55 @@ function readInitialTheme(): EyeCareTheme {
     const saved = window.localStorage.getItem(THEME_KEY);
     if (saved === "warm-light" || saved === "warm-dark") return saved;
   } catch {
-    // Ignore storage access errors
+    return "warm-dark";
   }
   return "warm-dark";
 }
 
+let currentTheme: EyeCareTheme = readInitialTheme();
+const listeners = new Set<() => void>();
+
+function applyTheme(next: EyeCareTheme) {
+  currentTheme = next;
+  if (typeof document !== "undefined") {
+    document.documentElement.setAttribute("data-theme", next);
+  }
+  try {
+    window.localStorage.setItem(THEME_KEY, next);
+  } catch {
+    void next;
+  }
+  listeners.forEach((listener) => listener());
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getSnapshot(): EyeCareTheme {
+  return currentTheme;
+}
+
 export function useEyeCareTheme() {
-  const [theme, setTheme] = useState<EyeCareTheme>(readInitialTheme);
+  const theme = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
-    try {
-      window.localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // Ignore storage errors
-    }
   }, [theme]);
 
+  const setTheme = useCallback(
+    (next: EyeCareTheme | ((prev: EyeCareTheme) => EyeCareTheme)) => {
+      const resolved = typeof next === "function" ? next(currentTheme) : next;
+      applyTheme(resolved);
+    },
+    []
+  );
+
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "warm-dark" ? "warm-light" : "warm-dark"));
+    applyTheme(currentTheme === "warm-dark" ? "warm-light" : "warm-dark");
   }, []);
 
   return { theme, setTheme, toggleTheme };

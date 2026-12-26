@@ -34,24 +34,29 @@ export function TopFloatingPill() {
           onClick={() => void reconnectDaemon()}
           title={
             connectionMode === "live"
-              ? "已连接本机 ZeroClaw 守护进程 (127.0.0.1:8787)"
-              : "未检测到本机守护进程，当前为交互预览模式，点击重连 127.0.0.1"
+              ? "已连接本机 ChaoBot 后端 (127.0.0.1:8787)"
+              : "未检测到本机服务，当前仅预览不会执行真实操作，点击重连 127.0.0.1"
           }
-          className="glass-surface inline-flex h-[34px] items-center gap-2 rounded-full px-3 text-[12px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+          className={
+            connectionMode === "demo"
+              ? "inline-flex h-[34px] items-center gap-2 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-3 text-[12px] font-medium text-[var(--amber)] transition-colors hover:opacity-90"
+              : "glass-surface inline-flex h-[34px] items-center gap-2 rounded-full px-3 text-[12px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+          }
         >
           <StatusDot variant={connectionMode === "live" ? "online" : "warning"} />
-          <span className="hidden font-mono text-[11.5px] xl:inline">
-            {connectionMode === "live" ? "127.0.0.1" : "预览模式"}
+          <span className={connectionMode === "demo" ? "text-[12px]" : "hidden font-mono text-[11.5px] xl:inline"}>
+            {connectionMode === "live" ? "127.0.0.1" : "仅预览，不执行"}
           </span>
-          <RefreshCw className="h-3 w-3 opacity-55" />
+          <RefreshCw className="h-3 w-3 opacity-65" />
         </button>
 
         <button
           id="top-cmdk-btn"
           type="button"
           onClick={() => setCommandPaletteOpen(true)}
-          title="打开快捷命令面板 (⌘K / Ctrl+K)"
-          className="glass-surface hidden h-[34px] items-center gap-1.5 rounded-full px-3 text-[12px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)] sm:inline-flex"
+          title="搜索会话或快捷操作 (Ctrl+K)"
+          aria-label="搜索会话或快捷操作"
+          className="glass-surface inline-flex h-[34px] items-center gap-1.5 rounded-full px-3 text-[12px] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
         >
           <Command className="h-3 w-3" />
           <span className="font-mono text-[11.5px]">K</span>

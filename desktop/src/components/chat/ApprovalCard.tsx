@@ -5,11 +5,17 @@ import type { ApprovalRequest } from "@/types/chaobot";
 
 interface ApprovalCardProps {
   approval: ApprovalRequest;
+  connectionMode?: "live" | "demo";
   onDecide: (approvalId: string, decision: "approved" | "rejected", note?: string) => Promise<void>;
   onJumpSession?: (taskId: string) => void;
 }
 
-export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCardProps) {
+export function ApprovalCard({
+  approval,
+  connectionMode = "live",
+  onDecide,
+  onJumpSession,
+}: ApprovalCardProps) {
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState<"approved" | "rejected" | null>(null);
 
@@ -31,21 +37,20 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
         isPending
           ? "approval-card-surface"
           : approval.status === "approved"
-          ? "border border-[var(--emerald-border)] bg-[var(--emerald-bg)]"
-          : "border border-[var(--hairline)] bg-[var(--surface-dim)]"
+            ? "border border-[var(--emerald-border)] bg-[var(--emerald-bg)]"
+            : "border border-[var(--hairline)] bg-[var(--surface-dim)]"
       )}
     >
-      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span
             className={cn(
               "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium",
               isPending
                 ? "bg-[var(--amber-bg)] text-[var(--amber)]"
                 : approval.status === "approved"
-                ? "bg-[var(--emerald-bg)] text-[var(--emerald)]"
-                : "bg-white/[0.08] text-[var(--on-surface-variant)]"
+                  ? "bg-[var(--emerald-bg)] text-[var(--emerald)]"
+                  : "bg-white/[0.08] text-[var(--on-surface-variant)]"
             )}
           >
             {isPending ? (
@@ -56,10 +61,10 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
               <X className="h-3.5 w-3.5" />
             )}
             {isPending
-              ? `高风险拦截 · ${approval.actionLabel}`
+              ? `本机待审批 · ${approval.actionLabel}`
               : approval.status === "approved"
-              ? `已同意执行 · ${approval.actionLabel}`
-              : `已拒绝拦截 · ${approval.actionLabel}`}
+                ? `已同意放行 · ${approval.actionLabel}`
+                : `已拒绝拦截 · ${approval.actionLabel}`}
           </span>
 
           <span
@@ -77,7 +82,7 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
               onClick={() => onJumpSession(approval.taskId)}
               className="text-[12px] text-[var(--on-surface-variant)] underline decoration-dotted underline-offset-4 transition-colors hover:text-[var(--on-surface)]"
             >
-              进入会话
+              进入任务会话
             </button>
           )}
           <span className="tnum text-[11.5px] text-[var(--on-surface-muted)]">
@@ -86,7 +91,6 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
         </div>
       </div>
 
-      {/* Target Path & Command Preview */}
       <div className="mt-3 flex flex-col gap-2 rounded-[14px] border border-[var(--hairline)] bg-[var(--surface-input)] p-3">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--on-surface-variant)]">
           <span className="inline-flex items-center gap-1.5 font-mono">
@@ -101,14 +105,16 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
         </div>
         <div className="flex items-start gap-2 font-mono text-[12.5px] text-[var(--on-surface)]">
           <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--amber)]" />
-          <code className="break-all bg-transparent p-0 text-[var(--on-surface)]">{approval.commandPreview}</code>
+          <code className="break-all bg-transparent p-0 text-[var(--on-surface)]">
+            {approval.commandPreview}
+          </code>
         </div>
       </div>
 
-      {/* Impact Summary */}
-      <p className="mt-2.5 text-[13.5px] leading-[1.55] text-[var(--on-surface)]/80">{approval.impactSummary}</p>
+      <p className="mt-2.5 text-[13.5px] leading-[1.55] text-[var(--on-surface)]/80">
+        {approval.impactSummary}
+      </p>
 
-      {/* Action Area: In-place transition on decision */}
       {isPending ? (
         <div className="mt-3.5 flex flex-col gap-2.5">
           <input
@@ -137,27 +143,31 @@ export function ApprovalCard({ approval, onDecide, onJumpSession }: ApprovalCard
               className="flex h-[42px] items-center justify-center gap-1.5 rounded-[13px] bg-[var(--amber-solid)] text-[14px] font-semibold text-[#12100b] shadow-[0_6px_20px_-6px_rgba(245,158,11,0.65)] transition-all hover:opacity-92 active:scale-[0.99] disabled:opacity-50"
             >
               <Check className="h-4 w-4 stroke-[2.4]" />
-              {submitting === "approved" ? "放行中…" : "同意执行"}
+              {submitting === "approved" ? "提交中…" : "同意执行"}
             </button>
           </div>
         </div>
       ) : (
-        <div className="mt-3 flex items-center justify-between border-t border-[var(--hairline)] pt-2.5 text-[12.5px]">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--hairline)] pt-2.5 text-[12.5px]">
           <span
             className={cn(
               "inline-flex items-center gap-1.5 font-medium",
-              approval.status === "approved" ? "text-[var(--emerald)]" : "text-[var(--on-surface-variant)]"
+              approval.status === "approved"
+                ? "text-[var(--emerald)]"
+                : "text-[var(--on-surface-variant)]"
             )}
           >
             {approval.status === "approved" ? (
               <>
-                <Check className="h-3.5 w-3.5" />
-                已放行执行，结果已同步至企业微信与审计日志
+                <Check className="h-3.5 w-3.5 shrink-0" />
+                {connectionMode === "demo"
+                  ? "已记录同意（仅预览，未执行真实命令）"
+                  : "已同意并记入本机审计，执行结果与企微送达将分别确认"}
               </>
             ) : (
               <>
-                <X className="h-3.5 w-3.5" />
-                已拒绝该高风险操作，工作区保持安全暂停
+                <X className="h-3.5 w-3.5 shrink-0" />
+                已拒绝该高风险操作，未执行外部变更
               </>
             )}
           </span>

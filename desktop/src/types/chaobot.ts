@@ -16,11 +16,19 @@ export interface DshCatalog {
 export type TaskStatus =
   | "queued"
   | "running"
+  | "waiting_input"
   | "waiting_approval"
   | "paused"
   | "completed"
   | "failed"
   | "cancelled";
+
+export type SendResult =
+  | { outcome: "accepted"; message?: string }
+  | { outcome: "started"; task: WorkerTask; message?: string }
+  | { outcome: "intercepted"; message: string }
+  | { outcome: "rejected"; reason: string; status?: number }
+  | { outcome: "unknown"; reason: string };
 
 export type MainView = "chat" | "today" | "routines";
 
@@ -247,6 +255,7 @@ export interface WorkerTask {
   diffSummary?: string;
   diffPatch?: string;
   terminalTail?: string[];
+  outputFiles?: string[];
   errorMessage?: string;
   createdAt: string;
   updatedAt: string;

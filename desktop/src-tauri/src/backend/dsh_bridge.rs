@@ -1,3 +1,6 @@
+use super::models::TaskStatus;
+use super::question_form::QuestionForm;
+use super::questions::{EventKey, Route};
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
 use chrono::DateTime;
 use futures_util::{SinkExt, StreamExt};
@@ -139,16 +142,14 @@ pub enum DshBridgeEvent {
         stream_id: String,
         error: Option<String>,
     },
-    #[allow(dead_code)]
     Waterfall {
         event: String,
-        event_id: String,
+        key: EventKey,
         agent_id: String,
         request: Value,
     },
-    #[allow(dead_code)]
     CancelWaterfall {
-        event_id: String,
+        key: EventKey,
     },
 }
 
@@ -206,6 +207,7 @@ pub struct DshDesktopBridge {
     stream_seq: AtomicU64,
     bridge_seq: AtomicU64,
     follow_streams: Arc<Mutex<HashMap<String, String>>>,
+    active_turns: Mutex<HashSet<String>>,
     workspaces_cache: Arc<RwLock<WorkspaceCache>>,
     last_error: Arc<RwLock<Option<String>>>,
 }
@@ -220,6 +222,7 @@ impl DshDesktopBridge {
             stream_seq: AtomicU64::new(1),
             bridge_seq: AtomicU64::new(1),
             follow_streams: Arc::new(Mutex::new(HashMap::new())),
+            active_turns: Mutex::new(HashSet::new()),
             workspaces_cache: Arc::new(RwLock::new(WorkspaceCache::default())),
             last_error: Arc::new(RwLock::new(None)),
         })
@@ -302,6 +305,9 @@ impl DshDesktopBridge {
         self.connected.store(false, Ordering::SeqCst);
         self.follow_streams.lock().unwrap().clear();
         if let Some(mut b) = self.session.write().await.take() {
+            let _ = self.events_tx.send(DshBridgeEvent::Disconnected {
+                reason: "桥接已关闭或被替换".into(),
+            });
             if let Some(stop) = b.stop_tx.take() {
                 let _ = stop.send(());
             }
@@ -437,13 +443,22 @@ impl DshDesktopBridge {
                                                     RemoteEventFrame::Waterfall { event, event_id, agent_id, request } => {
                                                         let _ = me.events_tx.send(DshBridgeEvent::Waterfall {
                                                             event,
-                                                            event_id,
+                                                            key: EventKey {
+                                                                bridge: bridge_id,
+                                                                client: cid_arc.read().await.clone(),
+                                                                event: event_id,
+                                                            },
                                                             agent_id,
                                                             request,
                                                         });
                                                     }
                                                     RemoteEventFrame::Cancel { event_id } => {
-                                                        let _ = me.events_tx.send(DshBridgeEvent::CancelWaterfall { event_id });
+                                                        let key = EventKey {
+                                                            bridge: bridge_id,
+                                                            client: cid_arc.read().await.clone(),
+                                                            event: event_id,
+                                                        };
+                                                        let _ = me.events_tx.send(DshBridgeEvent::CancelWaterfall { key });
                                                     }
                                                 }
                                             }
@@ -541,6 +556,10 @@ impl DshDesktopBridge {
     }
 
     pub async fn call_unary(&self, endpoint: &str, args: Value) -> Result<Value, String> {
+        self.call_on_connection(endpoint, args, None).await
+    }
+
+    async fn call_on_connection(&self, endpoint: &str, args: Value, key: Option<&EventKey>) -> Result<Value, String> {
         let (rpc_id, pending, resp_rx) = {
             let guard = self.session.read().await;
             let Some(b) = guard.as_ref() else {
@@ -549,6 +568,11 @@ impl DshDesktopBridge {
                         .to_string(),
                 );
             };
+            if let Some(key) = key {
+                if b.id != key.bridge || *b.client_id.read().await != key.client {
+                    return Err("DSH 连接已更换，这道题已失效。".into());
+                }
+            }
             let rpc_id = Uuid::new_v4().to_string();
             let (resp_tx, resp_rx) = oneshot::channel();
             let pending = b.pending_rpcs.clone();
@@ -764,44 +788,25 @@ impl DshDesktopBridge {
         .await
     }
 
-    #[allow(dead_code)]
-    pub async fn reply_approval(
-        &self,
-        event_id: &str,
-        approved: bool,
-        reason: Option<&str>,
-    ) -> Result<(), String> {
-        let client_id = self
-            .connection_info()
-            .await
-            .map(|(cid, _)| cid)
-            .ok_or_else(|| "DSH 桌面端未连接".to_string())?;
-        let outcome = if approved {
-            json!({
-                "kind": "result",
-                "value": { "decision": "allow", "approved": true }
-            })
-        } else {
-            json!({
-                "kind": "rejected",
-                "error": {
-                    "name": "ApprovalDenied",
-                    "message": reason.unwrap_or("用户在 ChaoBot 拒绝了该操作"),
-                    "code": "APPROVAL_DENIED"
-                }
-            })
+    pub(super) async fn matches_connection(&self, key: &EventKey) -> bool {
+        let guard = self.session.read().await;
+        let Some(b) = guard.as_ref() else {
+            return false;
         };
-        let _ = self
-            .call_unary(
-                "$events/result",
-                json!({
-                    "clientId": client_id,
-                    "eventId": event_id,
-                    "outcome": outcome,
-                }),
-            )
-            .await?;
+        b.id == key.bridge && *b.client_id.read().await == key.client
+    }
+
+    pub(super) async fn answer_question(&self, key: &EventKey, answers: Value) -> Result<(), String> {
+        self.call_on_connection("$events/result", json!({
+            "clientId": key.client,
+            "eventId": key.event,
+            "outcome": {"kind":"result","value":answers},
+        }), Some(key)).await?;
         Ok(())
+    }
+
+    pub(super) fn question_submitted(&self, key: EventKey) {
+        let _ = self.events_tx.send(DshBridgeEvent::CancelWaterfall { key });
     }
 }
 
@@ -1112,15 +1117,45 @@ impl DshOptionsCatalog {
 #[path = "dsh_activity.rs"]
 mod activity;
 
-/// Execute a single user turn against the connected DSH Desktop session via reverse WebSocket bridge.
-pub async fn run_dsh_desktop_turn(
+struct ActiveTurn<'a> {
+    bridge: &'a DshDesktopBridge,
+    session: &'a str,
+    route: Option<&'a Route>,
+    questions: HashSet<EventKey>,
+    approvals: HashSet<EventKey>,
+}
+
+impl ActiveTurn<'_> {
+    fn status(&self) -> TaskStatus {
+        if !self.approvals.is_empty() {
+            TaskStatus::WaitingApproval
+        } else if !self.questions.is_empty() {
+            TaskStatus::WaitingInput
+        } else {
+            TaskStatus::Running
+        }
+    }
+}
+
+impl Drop for ActiveTurn<'_> {
+    fn drop(&mut self) {
+        if let Some(route) = self.route {
+            for event in &self.questions {
+                route.remove(event);
+            }
+        }
+        self.bridge.active_turns.lock().unwrap().remove(self.session);
+    }
+}
+
+pub(super) async fn run_dsh_desktop_turn(
     bridge: &Arc<DshDesktopBridge>,
     prompt: &str,
     working_dir: &str,
     existing_session_id: Option<&str>,
     timeout_secs: u64,
     options: Option<&crate::backend::models::DshOptions>,
-    progress: Option<(&super::state::BackendState, &str)>,
+    progress: Option<(&super::state::BackendState, &str, Option<&Route>)>,
 ) -> Result<DshTurnOutcome, String> {
     if !bridge.is_connected() {
         return Err(
@@ -1153,8 +1188,18 @@ pub async fn run_dsh_desktop_turn(
         }
     };
 
-    if let Some((state, task_id)) = progress {
-        state.update_dsh_progress(task_id, &session_id, false).await;
+    if !bridge.active_turns.lock().unwrap().insert(session_id.clone()) {
+        return Err("该 DSH 会话正在执行另一轮任务，请等待本轮完成。".into());
+    }
+    let mut turn = ActiveTurn {
+        bridge,
+        session: &session_id,
+        route: progress.and_then(|(_, _, route)| route),
+        questions: HashSet::new(),
+        approvals: HashSet::new(),
+    };
+    if let Some((state, task_id, _)) = progress {
+        state.update_dsh_progress(task_id, &session_id, TaskStatus::Running).await;
     }
     if let Some(options) = options {
         bridge.apply_options(&session_id, options).await?;
@@ -1179,26 +1224,46 @@ pub async fn run_dsh_desktop_turn(
     let wait_res = tokio::time::timeout(dur, async {
         let mut accumulated = String::new();
         let mut thinking_chunks = Vec::<String>::new();
-        let mut approvals = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut last_final_text = String::new();
         let mut last_final_thinking: Option<String> = None;
 
         loop {
             match rx.recv().await {
-                Ok(DshBridgeEvent::Waterfall { event, agent_id, event_id, .. })
-                    if event == "approval/request" && agent_id == session_id =>
+                Ok(DshBridgeEvent::Waterfall { event, agent_id, key, request })
+                    if agent_id == session_id && !key.event.is_empty() =>
                 {
-                    if approvals.insert(event_id) {
-                        if let Some((state, task_id)) = progress {
-                            state.update_dsh_progress(task_id, &session_id, true).await;
-                        }
+                    let Some((state, task_id, route)) = progress else { continue };
+                    if !seen.insert(key.clone()) {
+                        continue;
                     }
-                }
-                Ok(DshBridgeEvent::CancelWaterfall { event_id }) => {
-                    if approvals.remove(&event_id) && approvals.is_empty() {
-                        if let Some((state, task_id)) = progress {
-                            state.update_dsh_progress(task_id, &session_id, false).await;
+                    match event.as_str() {
+                        "user-questions/request" => match QuestionForm::parse(&request) {
+                            Ok(form) => {
+                                turn.questions.insert(key.clone());
+                                if let Some(route) = route {
+                                    route.insert(task_id, key, form);
+                                }
+                            }
+                            Err(_) => { turn.approvals.insert(key); }
+                        },
+                        "approval/request" => {
+                            turn.approvals.insert(key);
                         }
+                        _ => continue,
+                    }
+                    state.update_dsh_progress(task_id, &session_id, turn.status()).await;
+                }
+                Ok(DshBridgeEvent::CancelWaterfall { key }) => {
+                    if turn.questions.remove(&key) {
+                        if let Some(route) = turn.route {
+                            route.remove(&key);
+                        }
+                    } else if !turn.approvals.remove(&key) {
+                        continue;
+                    }
+                    if let Some((state, task_id, _)) = progress {
+                        state.update_dsh_progress(task_id, &session_id, turn.status()).await;
                     }
                 }
                 Ok(DshBridgeEvent::StreamItem { stream_id, value })
@@ -1314,13 +1379,16 @@ pub async fn run_dsh_desktop_turn(
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err("DSH 桌面端事件流已关闭".to_string());
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    return Err("DSH 事件流有遗漏，请在 DSH 桌面端核实原任务。".into());
+                }
                 _ => {}
             }
         }
     })
     .await;
 
+    drop(turn);
     match wait_res {
         Ok(Ok((raw_reply, raw_thinking))) => {
             let (clean_reply, extracted_thinking) =

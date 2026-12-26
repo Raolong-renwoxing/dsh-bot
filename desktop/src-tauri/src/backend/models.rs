@@ -38,6 +38,7 @@ impl WorkerKind {
 pub enum TaskStatus {
     Queued,
     Running,
+    WaitingInput,
     WaitingApproval,
     Paused,
     Completed,

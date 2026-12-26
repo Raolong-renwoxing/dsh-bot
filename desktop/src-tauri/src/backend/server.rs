@@ -1144,7 +1144,7 @@ pub(super) async fn continue_dsh_task(
     let Some(mut task) = task else {
         return clarify_dispatch(st, "会话已归档或不存在，请重新派单。".into()).await;
     };
-    if matches!(task.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::WaitingApproval | TaskStatus::Paused) {
+    if matches!(task.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::WaitingInput | TaskStatus::WaitingApproval | TaskStatus::Paused) {
         return clarify_dispatch(st, format!("任务 {} 尚未结束，未重复派单。{}", task.id, task.last_output_preview)).await;
     }
     if source == "wecom" && (task.native_session_id.is_none() || !st.dsh_bridge.is_connected()) {
@@ -1188,10 +1188,7 @@ pub(super) async fn continue_dsh_task(
     task.error_message = None;
     st.upsert_task(task.clone()).await;
     let reply = format!("已续接 {} 的 DSH 会话（{}）。完成后会在这里回复。", task.project_name, task.id);
-    let st_bg = st.clone();
-    tokio::spawn(async move {
-        run_worker_in_background(st_bg, task, polished, options).await;
-    });
+    start_worker(st.clone(), task, polished, options);
     MasterMessageOutcome {
         reply,
         intercepted: false,
@@ -2908,16 +2905,22 @@ async fn spawn_worker_task(
     })
     .await;
 
-    let st_bg = st.clone();
-    let task_bg = task.clone();
-    tokio::spawn(async move {
-        run_worker_in_background(st_bg, task_bg, prompt, options).await;
-    });
-
+    start_worker(st, task.clone(), prompt, options);
     task
 }
 
-async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, prompt: String, options: Option<DshOptions>) {
+fn start_worker(st: Arc<BackendState>, task: WorkerTask, prompt: String, options: Option<DshOptions>) {
+    let route = super::questions::ORIGIN.try_with(Clone::clone).ok();
+    tokio::spawn(run_worker_in_background(st, task, prompt, options, route));
+}
+
+async fn run_worker_in_background(
+    st: Arc<BackendState>,
+    mut task: WorkerTask,
+    prompt: String,
+    options: Option<DshOptions>,
+    route: Option<super::questions::Route>,
+) {
     let cfg = st.config.read().await.clone();
 
     let started = Instant::now();
@@ -2928,7 +2931,7 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
         task.native_session_id.as_deref(),
         cfg.safety.turn_timeout_secs,
         options.as_ref(),
-        Some((&st, &task.id)),
+        Some((&st, &task.id, route.as_ref())),
     ).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -3091,6 +3094,11 @@ async fn post_control_task(
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false }))).into_response();
     };
 
+    if matches!(task.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::WaitingInput | TaskStatus::WaitingApproval)
+        && body.action != "cancel"
+    {
+        return (StatusCode::CONFLICT, Json(json!({"ok": false, "message":"任务尚未结束，暂时只能取消。"}))).into_response();
+    }
     let now = Utc::now().to_rfc3339();
     match body.action.as_str() {
         "pause" => {
@@ -3123,11 +3131,7 @@ async fn post_control_task(
             task.updated_at = now.clone();
             st.upsert_task(task.clone()).await;
             let prompt = task.last_prompt.clone();
-            let st_bg = st.clone();
-            let task_bg = task.clone();
-            tokio::spawn(async move {
-                run_worker_in_background(st_bg, task_bg, prompt, None).await;
-            });
+            start_worker(st, task.clone(), prompt, None);
             return Json(task).into_response();
         }
         _ => {}

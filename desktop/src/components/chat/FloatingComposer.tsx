@@ -1,45 +1,61 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp } from "lucide-react";
+import { AlertCircle, ArrowUp, Check, HelpCircle, Loader2, RefreshCw, RotateCcw, ShieldAlert } from "lucide-react";
 import { apiClient } from "@/services/api";
 import type { DshCatalog, DshOptions } from "@/types/chaobot";
 import { StatusDot } from "@/components/ui/StatusDot";
 import { cn, getWorkerMeta } from "@/lib/utils";
-import { resolveWorkspaceContext } from "@/lib/workspaceWorkers";
+import { getWorkspaceBasename, normalizeWorkspacePath, resolveWorkspaceContext } from "@/lib/workspaceWorkers";
 import { useChaoBot } from "@/store/useChaoBotStore";
 
-interface FloatingComposerProps {
-  externalDispatchOpen: boolean;
-  onExternalDispatchHandled: () => void;
-}
+type ComposerSendState =
+  | { kind: "idle" }
+  | { kind: "sending" }
+  | { kind: "received"; label: string }
+  | { kind: "started"; label: string }
+  | { kind: "blocked"; label: string }
+  | { kind: "rejected"; reason: string }
+  | { kind: "unknown"; reason: string };
 
-export function FloatingComposer({
-  externalDispatchOpen,
-  onExternalDispatchHandled,
-}: FloatingComposerProps) {
+export function FloatingComposer() {
   const {
+    connectionMode,
     activeSessionId,
     selectSession,
+    composerFocusTick,
+    draftsBySession,
+    setSessionDraft,
+    clearSessionDraftIfVersion,
     workspaceWorkers,
     config,
     dshBridge,
     sendMessage,
     dispatchQuickTask,
+    reconnectDaemon,
+    refreshDshSessions,
   } = useChaoBot();
 
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const text = drafts[activeSessionId] ?? "";
-  const setText = (value: string) => setDrafts((prev) => ({ ...prev, [activeSessionId]: value }));
+  const currentDraft = draftsBySession[activeSessionId] ?? { text: "", version: 0 };
+  const text = currentDraft.text;
+  const setText = (value: string) => setSessionDraft(activeSessionId, value);
+
+  const [sendStates, setSendStates] = useState<Record<string, ComposerSendState>>({});
+  const sendState = sendStates[activeSessionId] ?? { kind: "idle" };
   const [options, setOptions] = useState<DshOptions>({});
   const [catalog, setCatalog] = useState<DshCatalog>();
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeSessionRef = useRef(activeSessionId);
+  const inFlightSessionsRef = useRef<Set<string>>(new Set());
+  const composingRef = useRef(false);
+  const compositionEndedAtRef = useRef(0);
+
+  activeSessionRef.current = activeSessionId;
 
   useEffect(() => {
     setOptions({});
     setSettingsOpen(false);
   }, [activeSessionId]);
-
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const submittingRef = useRef(false);
 
   const { workspace, sessionItem, isNewSession } = useMemo(
     () => resolveWorkspaceContext(activeSessionId, workspaceWorkers),
@@ -56,6 +72,31 @@ export function FloatingComposer({
   const selectedModel = models.find(
     (m) => m.provider === options.provider && m.id === options.model
   );
+
+  const defaultWorkspaceLabel = useMemo(() => {
+    const raw = config.tools.defaultRepoRoot.trim();
+    if (!raw) return "";
+    const norm = normalizeWorkspacePath(raw);
+    const matched = workspaceWorkers.find((w) => normalizeWorkspacePath(w.path) === norm);
+    return matched?.displayName || getWorkspaceBasename(raw) || raw;
+  }, [config.tools.defaultRepoRoot, workspaceWorkers]);
+
+  const sendTargetLabel = useMemo(() => {
+    if (workspace) {
+      return isNewSession
+        ? `${workspace.displayName} · 新会话`
+        : `${workspace.displayName} · 当前会话`;
+    }
+    return defaultWorkspaceLabel
+      ? `主管家 · 默认工作区 ${defaultWorkspaceLabel}`
+      : "主管家 · 未设默认工作区";
+  }, [defaultWorkspaceLabel, isNewSession, workspace]);
+
+  const effectivePermission = options.permission || activeDshSession?.permissionPreset;
+  const nonDefaultPermission =
+    effectivePermission && !["auto", "default", ""].includes(effectivePermission.toLowerCase())
+      ? effectivePermission
+      : undefined;
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -77,18 +118,25 @@ export function FloatingComposer({
   const busy =
     activeTask?.status === "running" ||
     activeTask?.status === "queued" ||
+    activeTask?.status === "waiting_input" ||
     activeTask?.status === "waiting_approval" ||
-    activeDshSession?.active;
-  const canSendInContext = !busy && (activeSessionId === "chaobot" || Boolean(workspace));
+    Boolean(activeDshSession?.active);
+  const isSending = sendState.kind === "sending";
+  const canSendInContext = !busy && !isSending && (activeSessionId === "chaobot" || Boolean(workspace));
 
   useEffect(() => {
-    if (externalDispatchOpen) {
-      textareaRef.current?.focus();
-      onExternalDispatchHandled();
+    if (composerFocusTick > 0) {
+      const frame = window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      });
+      return () => window.cancelAnimationFrame(frame);
     }
-  }, [externalDispatchOpen, onExternalDispatchHandled]);
+  }, [composerFocusTick, activeSessionId]);
 
-  // Auto-grow textarea cleanly without layout jitter
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -100,38 +148,157 @@ export function FloatingComposer({
     el.style.height = `${Math.min(el.scrollHeight, 136)}px`;
   }, [text]);
 
+  const setSessionSendState = (sessionId: string, next: ComposerSendState) => {
+    setSendStates((prev) => ({ ...prev, [sessionId]: next }));
+  };
+
   const handleSubmit = async () => {
     const trimmed = text.trim();
-    if (!trimmed || submittingRef.current || !canSendInContext) return;
-    submittingRef.current = true;
+    const targetSessionId = activeSessionId;
+    const submittedVersion = currentDraft.version;
+    if (!trimmed || !canSendInContext || inFlightSessionsRef.current.has(targetSessionId)) return;
+
+    inFlightSessionsRef.current.add(targetSessionId);
+    setSessionSendState(targetSessionId, { kind: "sending" });
     try {
-      if (target && workspace && (isNewSession || activeDshSession)) {
-        const created = await dispatchQuickTask({
-          worker: target,
-          prompt: trimmed,
-          repoRoot: workspace.path || config.tools.defaultRepoRoot,
-          nativeSessionId: activeDshSession?.id,
-          isolateWorktree: activeDshSession ? false : config.safety.isolateWorktreesByDefault,
-          dshOptions,
-        });
-        if (!created) return;
-        selectSession(created.id);
+      const result =
+        target && workspace && (isNewSession || activeDshSession)
+          ? await dispatchQuickTask({
+              worker: target,
+              prompt: trimmed,
+              repoRoot: workspace.path || config.tools.defaultRepoRoot,
+              nativeSessionId: activeDshSession?.id,
+              isolateWorktree: activeDshSession ? false : config.safety.isolateWorktreesByDefault,
+              dshOptions,
+              sourceSessionId: targetSessionId,
+            })
+          : await sendMessage(trimmed, {
+              sessionId: targetSessionId,
+              dshOptions,
+            });
+
+      if (result.outcome === "started") {
+        clearSessionDraftIfVersion(targetSessionId, submittedVersion);
         setOptions({});
+        setSettingsOpen(false);
+        setSessionSendState(targetSessionId, {
+          kind: "started",
+          label: result.message || `已接单 · ${result.task.id}`,
+        });
+        setSessionSendState(result.task.id, {
+          kind: "started",
+          label: result.message || `已接单 · ${result.task.id}`,
+        });
+        if (activeSessionRef.current === targetSessionId && targetSessionId !== "chaobot") {
+          selectSession(result.task.id);
+        }
+      } else if (result.outcome === "accepted") {
+        clearSessionDraftIfVersion(targetSessionId, submittedVersion);
+        setSettingsOpen(false);
+        setSessionSendState(targetSessionId, {
+          kind: "received",
+          label: result.message || (connectionMode === "demo" ? "仅预览，未执行" : "消息已收"),
+        });
+      } else if (result.outcome === "intercepted") {
+        clearSessionDraftIfVersion(targetSessionId, submittedVersion);
+        setSettingsOpen(false);
+        setSessionSendState(targetSessionId, {
+          kind: "blocked",
+          label: result.message,
+        });
+      } else if (result.outcome === "unknown") {
+        setSessionSendState(targetSessionId, {
+          kind: "unknown",
+          reason: result.reason,
+        });
       } else {
-        await sendMessage(trimmed, { dshOptions });
+        setSessionSendState(targetSessionId, {
+          kind: "rejected",
+          reason: result.reason,
+        });
       }
-      setText("");
-      setSettingsOpen(false);
     } finally {
-      submittingRef.current = false;
+      inFlightSessionsRef.current.delete(targetSessionId);
     }
+  };
+
+  const handleCheckStatus = async () => {
+    setSessionSendState(activeSessionId, { kind: "idle" });
+    await reconnectDaemon();
+    refreshDshSessions();
   };
 
   const workerMeta = getWorkerMeta(target);
 
+  const placeholderText =
+    activeTask?.status === "waiting_input"
+      ? "等待回答（请在原聊天或 DSH 桌面端处理），可先写草稿，不会自动发送…"
+      : activeTask?.status === "waiting_approval"
+        ? "等待审批确认，可先写草稿，不会自动发送…"
+        : busy
+          ? "当前任务进行中，可先写草稿，不会自动发送…"
+          : activeTask
+            ? `继续在 ${workspace?.displayName ?? "当前工作区"} 追问…`
+            : activeDshSession
+              ? `续接 ${workspace?.displayName ?? "当前工作区"} 的此会话…`
+              : isNewSession && workspace
+                ? `在 ${workspace.displayName} 开始新的 ${workerMeta.name} 会话…`
+                : "直接交代任务或提问，主管家会按目标工作区处理…";
+
   return (
     <div className="relative z-30 flex shrink-0 justify-center px-5 pt-2 pb-5">
       <div className="pointer-events-auto relative w-full max-w-[780px]">
+        {sendState.kind === "rejected" && (
+          <div
+            role="alert"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-[var(--coral-border)] bg-[var(--coral-bg)] px-3.5 py-2 text-[12.5px] text-[var(--coral)]"
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span className="break-words">未发送：{sendState.reason}（草稿已保留）</span>
+            </span>
+            <button
+              type="button"
+              disabled={!text.trim() || !canSendInContext}
+              onClick={() => void handleSubmit()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--coral-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] font-medium text-[var(--coral)] hover:opacity-90 disabled:opacity-45"
+            >
+              <RotateCcw className="h-3 w-3" />
+              重新发送
+            </button>
+          </div>
+        )}
+
+        {sendState.kind === "unknown" && (
+          <div
+            role="alert"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-[var(--amber-border)] bg-[var(--amber-bg)] px-3.5 py-2 text-[12.5px] text-[var(--amber)]"
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <HelpCircle className="h-3.5 w-3.5 shrink-0" />
+              <span className="break-words">送达未知：{sendState.reason}（草稿已保留）</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleCheckStatus()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--surface-input)] px-2.5 py-1 text-[12px] font-medium text-[var(--amber)] hover:opacity-90"
+            >
+              <RefreshCw className="h-3 w-3" />
+              核对状态
+            </button>
+          </div>
+        )}
+
+        {sendState.kind === "blocked" && (
+          <div
+            role="status"
+            className="mb-2 flex items-center gap-1.5 rounded-[14px] border border-[var(--amber-border)] bg-[var(--amber-bg)] px-3.5 py-2 text-[12.5px] text-[var(--amber)]"
+          >
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            <span>{sendState.label}</span>
+          </div>
+        )}
+
         <div className="rounded-[22px] border border-[var(--hairline-strong)] bg-[var(--surface-input)] px-3 py-2.5 shadow-[0_4px_18px_rgba(0,0,0,0.08)] transition-colors focus-within:border-[var(--accent)]/60">
           <textarea
             id="composer-input"
@@ -139,29 +306,34 @@ export function FloatingComposer({
             ref={textareaRef}
             rows={1}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setText(e.target.value);
+              if (sendState.kind === "received" || sendState.kind === "started") {
+                setSessionSendState(activeSessionId, { kind: "idle" });
+              }
+            }}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+              compositionEndedAtRef.current = Date.now();
+            }}
             onKeyDown={(e) => {
+              const justEndedComposition = Date.now() - compositionEndedAtRef.current < 80;
               if (
                 e.key === "Enter" &&
-                e.nativeEvent.keyCode !== 229 &&
                 !e.shiftKey &&
+                !composingRef.current &&
+                !justEndedComposition &&
+                e.nativeEvent.keyCode !== 229 &&
                 !e.nativeEvent.isComposing
               ) {
                 e.preventDefault();
                 void handleSubmit();
               }
             }}
-            placeholder={
-              busy
-                ? "当前任务进行中，可先输入草稿…"
-                : activeTask
-                  ? "继续追问…"
-                  : activeDshSession
-                    ? "继续当前 DSH 会话…"
-                    : isNewSession && workspace
-                      ? `在 ${workspace.name} 启动 ${workerMeta.name} 会话…`
-                      : "直接对话指挥 DSH，例如：查看工作目录、派发任务或续跑会话…"
-            }
+            placeholder={placeholderText}
             className="my-1.5 block max-h-[136px] min-h-[24px] w-full resize-none bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:outline-none"
           />
 
@@ -248,29 +420,73 @@ export function FloatingComposer({
             </div>
           )}
 
-          <div className="mt-3 flex items-center gap-2">
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <span
+              id="composer-target-indicator"
+              title={workspace?.path || config.tools.defaultRepoRoot || sendTargetLabel}
+              className="inline-flex min-w-0 max-w-[60%] items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-dim)] px-2.5 py-1 text-[12px] font-medium text-[var(--on-surface)]"
+            >
+              <StatusDot
+                variant={
+                  connectionMode === "demo"
+                    ? "warning"
+                    : target === "dsh"
+                      ? dshBridge.connected
+                        ? "online"
+                        : "warning"
+                      : "online"
+                }
+              />
+              <span className="truncate">{sendTargetLabel}</span>
+            </span>
+
+            {nonDefaultPermission && (
+              <span
+                title={`当前权限：${nonDefaultPermission}`}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--amber)]"
+              >
+                <ShieldAlert className="h-3 w-3" />
+                {nonDefaultPermission}
+              </span>
+            )}
+
             {target === "dsh" && (
               <button
                 type="button"
                 aria-expanded={settingsOpen}
                 onClick={() => setSettingsOpen((v) => !v)}
-                className="truncate rounded-lg px-2 py-1.5 text-xs text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
+                className="truncate rounded-lg px-2 py-1 text-xs text-[var(--on-surface-variant)] hover:bg-[var(--surface-high)]"
               >
-                {selectedModel?.name || "DSH 选项"} {settingsOpen ? "⌃" : "⌄"}
+                {selectedModel?.name || "会话选项"} {settingsOpen ? "⌃" : "⌄"}
               </button>
             )}
+
             <span className="flex-1" />
-            <span className="hidden text-xs text-[var(--on-surface-muted)] lg:inline">
-              Shift + Enter 换行
-            </span>
-            <span className="flex min-w-0 items-center gap-1.5 px-1.5 text-xs text-[var(--on-surface-variant)]">
-              {target === "dsh" && <StatusDot variant={dshBridge.connected ? "online" : "warning"} />}
-              <span className="truncate">
-                {activeTask || activeDshSession || isNewSession
-                  ? workerMeta.name
-                  : config.model.modelName || "ChaoBot"}
+
+            {sendState.kind === "sending" && (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1 text-[12px] text-[var(--on-surface-variant)]"
+              >
+                <Loader2 className="h-3 w-3 animate-spin" />
+                正在发送…
               </span>
-            </span>
+            )}
+            {(sendState.kind === "received" || sendState.kind === "started") && (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1 text-[12px] text-[var(--emerald)]"
+              >
+                <Check className="h-3 w-3" />
+                {sendState.label}
+              </span>
+            )}
+            {sendState.kind === "idle" && connectionMode === "demo" && (
+              <span className="hidden text-[11.5px] text-[var(--amber)] sm:inline">
+                仅预览，不执行
+              </span>
+            )}
+
             <button
               id="composer-send-btn"
               type="button"
@@ -278,13 +494,17 @@ export function FloatingComposer({
               onClick={() => void handleSubmit()}
               aria-label="发送消息"
               className={cn(
-                "flex h-9 w-9 items-center justify-center rounded-full transition-all duration-150",
+                "flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-all duration-150",
                 text.trim() && canSendInContext
                   ? "bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] shadow-[0_4px_16px_rgba(244,244,246,0.22)] hover:scale-[1.03] active:scale-[0.97]"
                   : "bg-[var(--surface-high)] text-[var(--on-surface-muted)]"
               )}
             >
-              <ArrowUp className="h-[18px] w-[18px] stroke-[2.2]" />
+              {isSending ? (
+                <Loader2 className="h-[16px] w-[16px] animate-spin" />
+              ) : (
+                <ArrowUp className="h-[18px] w-[18px] stroke-[2.2]" />
+              )}
             </button>
           </div>
         </div>

@@ -7,6 +7,7 @@ import { useChaoBot } from "@/store/useChaoBotStore";
 
 export function TodayView() {
   const {
+    connectionMode,
     tasks,
     pendingApprovals,
     activities,
@@ -15,6 +16,8 @@ export function TodayView() {
     selectSession,
     openSettings,
   } = useChaoBot();
+
+  const pendingTaskIds = new Set(pendingApprovals.map((a) => a.taskId));
 
   const activeTasks = tasks.filter((t) => !t.archived);
   const completedToday = activeTasks.filter((t) => t.status === "completed").length;
@@ -73,6 +76,7 @@ export function TodayView() {
                 <ApprovalCard
                   key={apr.id}
                   approval={apr}
+                  connectionMode={connectionMode}
                   onDecide={decideApproval}
                   onJumpSession={selectSession}
                 />
@@ -97,7 +101,12 @@ export function TodayView() {
           </div>
           <div className="flex flex-col">
             {activeTasks.map((task) => (
-              <TaskDispatchCard key={task.id} task={task} onDrillIn={selectSession} />
+              <TaskDispatchCard
+                key={task.id}
+                task={task}
+                hasLocalApproval={pendingTaskIds.has(task.id)}
+                onDrillIn={selectSession}
+              />
             ))}
           </div>
         </section>

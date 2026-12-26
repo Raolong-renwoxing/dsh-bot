@@ -1,6 +1,6 @@
 [package]
 name = "chaobot-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "ChaoBot Desktop — Tauri 2 GUI powered by the trimmed ZeroClaw core."
 authors = ["ChaoBot"]
 edition = "2021"
