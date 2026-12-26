@@ -3,24 +3,59 @@ use crate::backend::models::{StoredConfig, WorkerKind};
 use serde::Deserialize;
 use serde_json::Value;
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RouterDshOptions {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub permission: Option<String>,
+    pub agent_teams: Option<bool>,
+}
+
+impl RouterDshOptions {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.reasoning_effort.is_none()
+            && self.permission.is_none()
+            && self.agent_teams.is_none()
+    }
+}
+
 /// Structured routing outcome for user messages sent to the ChaoBot master stream.
 /// Inspired by the `taimei/natural-language-routing` control-plane architecture:
 /// queries, status checks, and ordinary conversation NEVER spawn a DSH worker task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MasterIntent {
-    ListRunningSessions,
-    ListAllSessions,
+    ListRunningSessions {
+        workspace_hint: Option<String>,
+    },
+    ListAllSessions {
+        workspace_hint: Option<String>,
+    },
     ListWorkspaces,
+    ListDshOptions {
+        session_hint: Option<String>,
+    },
     DshStatus,
     ReadWorkspaceContext {
         workspace_hint: Option<String>,
         session_hint: Option<String>,
         question: String,
     },
+    ConfigureDshSession {
+        workspace_hint: Option<String>,
+        session_hint: Option<String>,
+        dsh_options: RouterDshOptions,
+    },
+    SendWeComFile {
+        file_path: String,
+        workspace_hint: Option<String>,
+    },
     DispatchDshTask {
         task_prompt: String,
         workspace_hint: Option<String>,
         session_hint: Option<String>,
+        dsh_options: Option<RouterDshOptions>,
+        deliver_files_to_wecom: bool,
     },
     Chat,
 }
@@ -36,27 +71,49 @@ struct RouterModelCommand {
     #[serde(default)]
     session: Option<String>,
     #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    deliver_files_to_wecom: Option<bool>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    permission: Option<String>,
+    #[serde(default)]
+    agent_teams: Option<bool>,
+    #[serde(default)]
     confidence: f64,
 }
 
-const ROUTER_SYSTEM_PROMPT: &str = r#"你是 ChaoBot 的意图路由器，只负责把用户发给主管家的一句话分类为控制面查询、工作区/会话上下文读取、普通对话，还是派发给本机 DSH 桌面端执行的具体工程任务。
-只输出一个 JSON 对象，不要任何解释。字段：
-- intent: "list_running" | "list_sessions" | "list_workspaces" | "dsh_status" | "read_workspace_context" | "dispatch_task" | "chat"
-- task: 仅当 intent 为 "dispatch_task" 时填写具体任务内容，否则为 null
-- workspace: 可选，仅当消息中明确提到工作区名称或路径片段时填写，否则为 null
-- session: 可选，仅当消息中明确提到 DSH 会话 ID 或标题关键词时填写，否则为 null
+const ROUTER_SYSTEM_PROMPT: &str = r#"你是 ChaoBot 的意图路由器，负责把用户在桌面端或企业微信发给主管家的一句话分类为：控制面查询、工作区/会话/任务上下文读取、DSH 模型与设置查询/修改、直接发本机文件到企微、普通对话，或派发/续跑本机 DSH 桌面端任务。
+请直接输出一个 JSON 对象，不要解释，不要冗长思考。字段：
+- intent: "list_running" | "list_sessions" | "list_workspaces" | "list_dsh_options" | "dsh_status" | "read_workspace_context" | "configure_dsh" | "send_file" | "dispatch_task" | "chat"
+- task: 仅当 intent 为 "dispatch_task" 时填写发给 DSH 的润色后指令内容，否则为 null。注意：1) 不要把“发送到企业微信/发给我企微”写进 task（发企微由 ChaoBot 原生完成，而非 DSH）；2) 续跑已有会话时，不要把 ChaoBot 内部编号如 t-106 写进 task，直接说基于本会话已有内容整理/执行即可。
+- workspace: 可选，当消息或上下文中明确指向某个工作区名称或目录名（如 "WANGZI"、"Downloads"、"dsh-bot"）时填写，否则为 null（list_sessions / list_running 按目录查询时也必须填写！）
+- session: 可选，当消息或上下文中明确指向某个已有 DSH 会话 ID、会话标题或任务 ID（如 t-105）时填写（优先填上下文里给出的精确 sessionId），否则为 null
+- filePath: 仅当 intent 为 "send_file" 时填写要直接发给企微的本机文件路径或文件名，否则为 null
+- deliverFilesToWecom: 布尔值，仅当 intent 为 "dispatch_task" 且用户希望把 DSH 生成/整理出的文件发送到企业微信时填 true，否则 false
+- model: 可选，当用户指定 DSH 模型名/ID 时填写；若上下文提供了「可用 DSH 模型」清单，必须优先归一化为清单里的精确 ID（允许修正语音转写错词，如 "HY4.1 worker布" -> "workbuddy-ai/hy4.1-flash"），否则为 null
+- reasoningEffort: 可选，当用户指定推理强度时填写（"off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"），否则为 null
+- permission: 可选，当用户指定文件/执行权限时填写（"read-only"|"workspace-write"|"danger-full-access"|"auto"），否则为 null
+- agentTeams: 可选，布尔值，当用户明确要求开启/关闭智能体团队时填写 true/false，否则为 null
 - confidence: 0 到 1 之间的小数
 
 严格规则：
-1. 询问“当前有哪些运行的会话/正在跑什么任务/哪些会话在执行/任务起了没” -> "list_running"，绝不能用 "dispatch_task"。
-2. 询问“有哪些会话/历史会话/对话列表” -> "list_sessions"，绝不能用 "dispatch_task"。
-3. 询问“有哪些工作区/项目目录/仓库列表” -> "list_workspaces"，绝不能用 "dispatch_task"。
-4. 询问“DSH 连上了吗/DSH 状态/桥接是否正常/怎么连接 DSH” -> "dsh_status" 或 "chat"，绝不能用 "dispatch_task"。
-5. 询问某个工作区或 DSH 对话里“最近聊了什么/对话内容/会话进展/做了什么/总结一下某个会话”或“查看 DSH 对话 xxx” -> "read_workspace_context"（尽量提取 workspace 和 session），绝不能用 "dispatch_task"。
-6. 简短回复、确认、否定、寒暄、追问上一条状态、提问原理或咨询建议（如“不用了”“失败了吗”“我说了两次吗”“怎么做更好”） -> "chat"，绝不能用 "dispatch_task"。
-7. 只有当用户明确下达要在本地代码库/终端里动手执行的工程指令（如改代码、修复 bug、补单测、重构、排查具体日志/报错、生成脚本、执行代码审查）时才用 "dispatch_task"（如指定了工作区或会话请一并填入 workspace / session）。拿不准时一律用 "chat"。"#;
+1. 手机企微消息可能来自语音转文字，存在同音错字（例如“绘画”=“会话”、“翠花”=“续发”、“妈当”=“Markdown”），请结合上下文准确理解真实意图。
+2. 询问“当前有哪些运行的会话/正在跑什么任务/某目录下正在跑哪些会话” -> "list_running"（若指定目录必填 workspace），绝不能用 "dispatch_task"。
+3. 询问“有哪些会话/历史会话/对话列表/只看某目录下的会话” -> "list_sessions"（若指定目录必填 workspace），绝不能用 "dispatch_task"。
+4. 询问“有哪些工作区/工作目录/项目目录/仓库列表” -> "list_workspaces"，绝不能用 "dispatch_task"。
+5. 询问“有哪些模型可以选择/推理强度有哪些/权限预设有哪些/还有哪些设置可以选择/查看 DSH 配置” -> "list_dsh_options"（若提到具体会话一并填 session），绝不能用 "dispatch_task"。
+6. 询问“DSH 连上了吗/DSH 状态/桥接是否正常/怎么连接 DSH” -> "dsh_status" 或 "chat"，绝不能用 "dispatch_task"。
+7. 询问某个工作区、DSH 对话或历史任务（如 t-105）里“最近聊了什么/对话内容/会话进展/做了什么/结果是什么/总结一下某个会话” -> "read_workspace_context"（尽量从上下文匹配并填写 workspace 和 session），绝不能用 "dispatch_task"。
+8. 仅要求修改某个 DSH 会话的模型、推理强度、文件权限或开启/关闭智能体团队，但没有新的任务内容 -> "configure_dsh"（填写 session 及相应 model/reasoningEffort/permission/agentTeams）。
+9. 仅要求把本机已经存在的某个文件直接发到企业微信（无需让 DSH 生成或修改内容，如“把 report.md 发我企微”“发送 E:\wangzi\a.pdf”） -> "send_file"（填写 filePath 与可选 workspace）。
+10. 当用户要求执行具体任务、整理生成文件或向 DSH 发指令/续跑已有会话时 -> "dispatch_task"，从上下文匹配准确的 workspace / session；若用户要求把生成的文件发到企微，设 deliverFilesToWecom: true 且在 task 中去掉“发到企业微信”，只保留干净的本地生成指令。
+11. 简短回复、寒暄、询问你能做什么/怎么用、追问为什么失败（且不含执行指令） -> "chat"。"#;
 
-const DISPATCH_MIN_CONFIDENCE: f64 = 0.78;
+const DISPATCH_MIN_CONFIDENCE: f64 = 0.72;
 
 /// Layer 1: deterministic rules for clear control-plane queries and short conversational replies.
 /// Returns `Some(intent)` when the intent is unambiguous without needing an LLM roundtrip.
@@ -120,6 +177,8 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
             task_prompt: trimmed.to_string(),
             workspace_hint: extract_workspace_hint(trimmed),
             session_hint: None,
+            dsh_options: None,
+            deliver_files_to_wecom: wants_wecom_file_delivery(trimmed),
         });
     }
 
@@ -140,6 +199,7 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         || trimmed.contains("多少")
         || trimmed.contains("查看")
         || trimmed.contains("看看")
+        || trimmed.contains("只看")
         || trimmed.contains("列出")
         || trimmed.contains("列表")
         || trimmed.contains("查一下")
@@ -152,12 +212,16 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         || lower.starts_with("list ")
         || lower.starts_with("show ");
 
-    if asks_running && (has_query_tone || trimmed.chars().count() <= 24) {
-        return Some(MasterIntent::ListRunningSessions);
+    let has_mutation = has_mutation_or_control_verb(trimmed);
+
+    if asks_running && (has_query_tone || trimmed.chars().count() <= 24) && !has_mutation {
+        return Some(MasterIntent::ListRunningSessions {
+            workspace_hint: extract_workspace_hint(trimmed),
+        });
     }
 
     // 4. Natural workspace/DSH conversation content & progress queries (read-only).
-    if is_workspace_context_query(trimmed) && !is_explicit_dispatch_directive(trimmed) {
+    if is_workspace_context_query(trimmed) && !is_explicit_dispatch_directive(trimmed) && !has_mutation {
         return Some(MasterIntent::ReadWorkspaceContext {
             workspace_hint: extract_workspace_hint(trimmed),
             session_hint: None,
@@ -165,22 +229,52 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
         });
     }
 
-    // 5. Control-plane queries about all DSH sessions.
+    // 5. Control-plane queries about all DSH sessions (optionally filtered by directory/workspace).
+    let ws_hint = extract_workspace_hint(trimmed);
     let asks_sessions = (trimmed.contains("会话") || trimmed.contains("对话") || lower.contains("session"))
-        && (lower.contains("dsh") || trimmed.contains("历史") || trimmed.contains("所有") || trimmed.contains("全部"));
-    if asks_sessions && has_query_tone && !has_explicit_engineering_action(trimmed) {
-        return Some(MasterIntent::ListAllSessions);
+        && (lower.contains("dsh")
+            || trimmed.contains("历史")
+            || trimmed.contains("所有")
+            || trimmed.contains("全部")
+            || ws_hint.is_some());
+    if asks_sessions && has_query_tone && !has_explicit_engineering_action(trimmed) && !has_mutation {
+        return Some(MasterIntent::ListAllSessions {
+            workspace_hint: ws_hint,
+        });
     }
 
-    // 6. Control-plane queries about DSH workspaces.
+    // 6. Control-plane queries about DSH workspaces (never hijack permission/model change requests).
     let asks_workspaces = (trimmed.contains("工作区")
         || trimmed.contains("工作目录")
         || trimmed.contains("项目列表")
         || lower.contains("workspace"))
         && has_query_tone
-        && !has_explicit_engineering_action(trimmed);
+        && !trimmed.contains("权限")
+        && !trimmed.contains("模型")
+        && !has_explicit_engineering_action(trimmed)
+        && !has_mutation;
     if asks_workspaces {
         return Some(MasterIntent::ListWorkspaces);
+    }
+
+    // 6b. Control-plane queries about DSH models, reasoning effort, permissions, agent teams.
+    let asks_dsh_options = (trimmed.contains("有哪些模型")
+        || trimmed.contains("什么模型")
+        || trimmed.contains("模型可以选")
+        || trimmed.contains("模型可选")
+        || trimmed.contains("哪些设置")
+        || trimmed.contains("设置可以选")
+        || trimmed.contains("权限预设")
+        || (lower.contains("dsh")
+            && (trimmed.contains("模型")
+                || trimmed.contains("推理强度")
+                || trimmed.contains("权限")
+                || trimmed.contains("智能体"))))
+        && has_query_tone
+        && !has_explicit_engineering_action(trimmed)
+        && !has_mutation;
+    if asks_dsh_options {
+        return Some(MasterIntent::ListDshOptions { session_hint: None });
     }
 
     // 7. Control-plane queries about DSH Desktop connection status.
@@ -191,7 +285,8 @@ pub fn classify_deterministic(text: &str) -> Option<MasterIntent> {
             || trimmed.contains("在线吗")
             || trimmed.contains("状态")
             || trimmed.contains("连上没"))
-        && !has_explicit_engineering_action(trimmed);
+        && !has_explicit_engineering_action(trimmed)
+        && !has_mutation;
     if asks_dsh_status {
         return Some(MasterIntent::DshStatus);
     }
@@ -330,6 +425,12 @@ fn extract_workspace_hint(trimmed: &str) -> Option<String> {
         "看看当前",
     ];
     const VERB_PREFIXES: &[&str] = &[
+        "我只要看",
+        "我只想看",
+        "我只看",
+        "只要看",
+        "只想看",
+        "只看",
         "帮我查看",
         "帮我看看",
         "帮我查一下",
@@ -340,6 +441,8 @@ fn extract_workspace_hint(trimmed: &str) -> Option<String> {
         "查下",
         "查看",
         "看看",
+        "列出",
+        "显示",
         "读取",
         "打开",
         "进入",
@@ -359,6 +462,10 @@ fn extract_workspace_hint(trimmed: &str) -> Option<String> {
         "工作区"
     } else if trimmed.contains("工作目录") {
         "工作目录"
+    } else if trimmed.contains("目录") {
+        "目录"
+    } else if trimmed.contains("文件夹") {
+        "文件夹"
     } else {
         return None;
     };
@@ -379,7 +486,14 @@ fn extract_workspace_hint(trimmed: &str) -> Option<String> {
                 }
             }
         }
-        cand = cand.trim_end_matches(['的', '里', '中', '内']);
+        for suffix in ["那个", "这个", "下的", "里的", "中的", "内的", "下", "的", "里", "中", "内"] {
+            if let Some(rest) = cand.strip_suffix(suffix) {
+                if !rest.is_empty() {
+                    cand = rest;
+                }
+            }
+        }
+        cand = cand.trim_end_matches(['的', '里', '中', '内', '下']);
         let lower_cand = cand.to_ascii_lowercase();
         if !cand.is_empty() && !STOP_WORDS.contains(&lower_cand.as_str()) {
             return Some(cand.to_string());
@@ -408,6 +522,42 @@ fn extract_workspace_hint(trimmed: &str) -> Option<String> {
     }
 
     None
+}
+
+fn has_mutation_or_control_verb(text: &str) -> bool {
+    const MUTATION_VERBS: &[&str] = &[
+        "替换",
+        "换成",
+        "修改",
+        "改成",
+        "改为",
+        "改回",
+        "切换",
+        "切到",
+        "设成",
+        "设为",
+        "设置成",
+        "设置为",
+        "调整",
+        "开启",
+        "关闭",
+        "打开智能体",
+        "发给我",
+        "发我",
+        "发到",
+        "发送",
+        "续跑",
+        "续发",
+        "继续",
+        "整理成",
+        "生成",
+        "导出",
+        "记住",
+        "记一下",
+        "存进记忆",
+        "存进长期记忆",
+    ];
+    MUTATION_VERBS.iter().any(|kw| text.contains(kw))
 }
 
 fn has_explicit_engineering_action(text: &str) -> bool {
@@ -497,6 +647,34 @@ fn is_explicit_dispatch_directive(text: &str) -> bool {
         }))
 }
 
+pub fn wants_wecom_file_delivery(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mentions_file = text.contains("文件")
+        || text.contains("文档")
+        || text.contains("妈当")
+        || text.contains("报告")
+        || lower.contains("markdown")
+        || lower.contains(".md")
+        || lower.contains(".pdf")
+        || lower.contains(".txt")
+        || lower.contains(".csv")
+        || lower.contains(".docx")
+        || lower.contains(".xlsx")
+        || lower.contains(".zip")
+        || lower.contains(".png")
+        || lower.contains(".jpg");
+    let mentions_send = text.contains("发给我")
+        || text.contains("发我")
+        || text.contains("发到企")
+        || text.contains("发送到企")
+        || text.contains("发给企")
+        || text.contains("企业微信")
+        || text.contains("企微")
+        || text.contains("传给我")
+        || text.contains("回传");
+    mentions_file && mentions_send
+}
+
 /// Conservative rule-only fallback used when the main LLM is not configured or router call fails.
 pub fn classify_rule_fallback(text: &str) -> MasterIntent {
     if let Some(det) = classify_deterministic(text) {
@@ -513,6 +691,8 @@ pub fn classify_rule_fallback(text: &str) -> MasterIntent {
             task_prompt: trimmed.to_string(),
             workspace_hint: extract_workspace_hint(trimmed),
             session_hint: None,
+            dsh_options: None,
+            deliver_files_to_wecom: wants_wecom_file_delivery(trimmed),
         };
     }
     MasterIntent::Chat
@@ -545,16 +725,41 @@ fn parse_router_reply(raw: &str, original_text: &str) -> Option<MasterIntent> {
     };
     let workspace_hint = clean_hint(cmd.workspace);
     let session_hint = clean_hint(cmd.session);
+    let parsed_opts = RouterDshOptions {
+        model: clean_hint(cmd.model),
+        reasoning_effort: clean_hint(cmd.reasoning_effort),
+        permission: clean_hint(cmd.permission),
+        agent_teams: cmd.agent_teams,
+    };
+    let dsh_options = (!parsed_opts.is_empty()).then_some(parsed_opts);
     match cmd.intent.trim() {
-        "list_running" => Some(MasterIntent::ListRunningSessions),
-        "list_sessions" => Some(MasterIntent::ListAllSessions),
+        "list_running" => Some(MasterIntent::ListRunningSessions { workspace_hint }),
+        "list_sessions" => Some(MasterIntent::ListAllSessions { workspace_hint }),
         "list_workspaces" => Some(MasterIntent::ListWorkspaces),
+        "list_dsh_options" => Some(MasterIntent::ListDshOptions { session_hint }),
         "dsh_status" => Some(MasterIntent::DshStatus),
         "read_workspace_context" => Some(MasterIntent::ReadWorkspaceContext {
             workspace_hint,
             session_hint,
             question: original_text.trim().to_string(),
         }),
+        "configure_dsh" => {
+            let Some(opts) = dsh_options else {
+                return Some(MasterIntent::ListDshOptions { session_hint });
+            };
+            Some(MasterIntent::ConfigureDshSession {
+                workspace_hint,
+                session_hint,
+                dsh_options: opts,
+            })
+        }
+        "send_file" => {
+            let path = clean_hint(cmd.file_path)?;
+            Some(MasterIntent::SendWeComFile {
+                file_path: path,
+                workspace_hint,
+            })
+        }
         "dispatch_task" => {
             if conf < DISPATCH_MIN_CONFIDENCE {
                 return Some(MasterIntent::Chat);
@@ -564,10 +769,14 @@ fn parse_router_reply(raw: &str, original_text: &str) -> Option<MasterIntent> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| original_text.trim().to_string());
+            let deliver = cmd.deliver_files_to_wecom.unwrap_or(false)
+                || wants_wecom_file_delivery(original_text);
             Some(MasterIntent::DispatchDshTask {
                 task_prompt: prompt,
                 workspace_hint,
                 session_hint,
+                dsh_options,
+                deliver_files_to_wecom: deliver,
             })
         }
         "chat" => Some(MasterIntent::Chat),
@@ -584,32 +793,50 @@ pub async fn route_master_message(
     cfg: &StoredConfig,
     text: &str,
     force_dispatch: bool,
-) -> MasterIntent {
+    context: Option<&str>,
+) -> (MasterIntent, Option<String>) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return MasterIntent::Chat;
+        return (MasterIntent::Chat, None);
     }
     if force_dispatch {
-        return MasterIntent::DispatchDshTask {
-            task_prompt: trimmed.to_string(),
-            workspace_hint: extract_workspace_hint(trimmed),
-            session_hint: None,
-        };
+        return (
+            MasterIntent::DispatchDshTask {
+                task_prompt: trimmed.to_string(),
+                workspace_hint: extract_workspace_hint(trimmed),
+                session_hint: None,
+                dsh_options: None,
+                deliver_files_to_wecom: wants_wecom_file_delivery(trimmed),
+            },
+            None,
+        );
     }
 
     if let Some(det) = classify_deterministic(trimmed) {
-        return det;
+        return (det, None);
     }
 
     // If no model API key is configured, fall back cleanly to conservative rules.
     if cfg.model.api_key.trim().is_empty() {
-        return classify_rule_fallback(trimmed);
+        return (classify_rule_fallback(trimmed), Some("no_api_key".into()));
     }
 
-    let user_payload = serde_json::json!({ "message": trimmed }).to_string();
+    let user_payload = match context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => serde_json::json!({ "message": trimmed, "context": ctx }).to_string(),
+        None => serde_json::json!({ "message": trimmed }).to_string(),
+    };
     match call_router_json(cfg, ROUTER_SYSTEM_PROMPT, &user_payload).await {
-        Ok(raw) => parse_router_reply(&raw, trimmed).unwrap_or_else(|| classify_rule_fallback(trimmed)),
-        Err(_) => classify_rule_fallback(trimmed),
+        Ok(raw) => match parse_router_reply(&raw, trimmed) {
+            Some(intent) => (intent, None),
+            None => (
+                classify_rule_fallback(trimmed),
+                Some(format!(
+                    "unparseable_router_reply: {}",
+                    raw.chars().take(120).collect::<String>()
+                )),
+            ),
+        },
+        Err(err) => (classify_rule_fallback(trimmed), Some(err)),
     }
 }
 
@@ -639,15 +866,21 @@ mod tests {
     fn running_session_queries_never_dispatch_tasks() {
         assert_eq!(
             classify_rule_fallback("我的 dsh 当前有哪些运行的会话"),
-            MasterIntent::ListRunningSessions
+            MasterIntent::ListRunningSessions { workspace_hint: None }
         );
         assert_eq!(
             classify_rule_fallback("dsh 现在有哪些在跑的任务？"),
-            MasterIntent::ListRunningSessions
+            MasterIntent::ListRunningSessions { workspace_hint: None }
         );
         assert_eq!(
             classify_rule_fallback("帮我看看正在执行的会话"),
-            MasterIntent::ListRunningSessions
+            MasterIntent::ListRunningSessions { workspace_hint: None }
+        );
+        assert_eq!(
+            classify_rule_fallback("我只看WANGZI那个目录下的会话"),
+            MasterIntent::ListAllSessions {
+                workspace_hint: Some("WANGZI".into()),
+            }
         );
     }
 
@@ -655,7 +888,7 @@ mod tests {
     fn session_workspace_and_status_queries_route_to_control_plane() {
         assert_eq!(
             classify_rule_fallback("看看 dsh 有哪些历史会话"),
-            MasterIntent::ListAllSessions
+            MasterIntent::ListAllSessions { workspace_hint: None }
         );
         assert_eq!(
             classify_rule_fallback("dsh 有哪些工作区？"),
@@ -667,7 +900,7 @@ mod tests {
         );
         assert_eq!(
             classify_rule_fallback("查看 DSH 对话列表"),
-            MasterIntent::ListAllSessions
+            MasterIntent::ListAllSessions { workspace_hint: None }
         );
     }
 
@@ -739,6 +972,11 @@ mod tests {
         assert_eq!(classify_rule_fallback("失败了吗？"), MasterIntent::Chat);
         assert_eq!(classify_rule_fallback("我说了两次吗?"), MasterIntent::Chat);
         assert_eq!(classify_rule_fallback("dsh 桌面端是怎么工作的？"), MasterIntent::Chat);
+        // Permission/model change mentioning "工作区" must never be hijacked to ListWorkspaces.
+        assert_eq!(
+            classify_deterministic("还有那个工作区的权限，都帮我替换好。然后模型的换成HY4.1worker布那个"),
+            None
+        );
     }
 
     #[test]
@@ -761,6 +999,8 @@ mod tests {
                 task_prompt: "让 DSH 在 dsh-bot 工作区补单测".into(),
                 workspace_hint: Some("dsh-bot".into()),
                 session_hint: None,
+                dsh_options: None,
+                deliver_files_to_wecom: false,
             }
         );
     }
@@ -770,10 +1010,12 @@ mod tests {
         let low = r#"{"intent":"dispatch_task","task":"查看会话","confidence":0.52}"#;
         assert_eq!(parse_router_reply(low, "查看会话"), Some(MasterIntent::Chat));
 
-        let high = r#"{"intent":"list_running","task":null,"confidence":0.95}"#;
+        let high = r#"{"intent":"list_running","task":null,"workspace":"wangzi","confidence":0.95}"#;
         assert_eq!(
-            parse_router_reply(high, "我的 dsh 当前有哪些运行的会话"),
-            Some(MasterIntent::ListRunningSessions)
+            parse_router_reply(high, "wangzi 当前有哪些运行的会话"),
+            Some(MasterIntent::ListRunningSessions {
+                workspace_hint: Some("wangzi".into()),
+            })
         );
 
         let ctx = r#"{"intent":"read_workspace_context","workspace":"dsh-bot","session":"s-1","confidence":0.92}"#;
@@ -786,13 +1028,20 @@ mod tests {
             })
         );
 
-        let dispatch = r#"{"intent":"dispatch_task","task":"修复登录","workspace":"dsh-bot","session":"s-9","confidence":0.93}"#;
+        let dispatch = r#"{"intent":"dispatch_task","task":"修复登录","workspace":"dsh-bot","session":"s-9","model":"gpt-6-luna","reasoningEffort":"high","permission":"workspace-write","agentTeams":true,"deliverFilesToWecom":true,"confidence":0.93}"#;
         assert_eq!(
             parse_router_reply(dispatch, "继续修复登录"),
             Some(MasterIntent::DispatchDshTask {
                 task_prompt: "修复登录".into(),
                 workspace_hint: Some("dsh-bot".into()),
                 session_hint: Some("s-9".into()),
+                dsh_options: Some(RouterDshOptions {
+                    model: Some("gpt-6-luna".into()),
+                    reasoning_effort: Some("high".into()),
+                    permission: Some("workspace-write".into()),
+                    agent_teams: Some(true),
+                }),
+                deliver_files_to_wecom: true,
             })
         );
     }

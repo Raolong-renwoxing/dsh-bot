@@ -1,9 +1,7 @@
-[workspace]
-
 [package]
 name = "chaobot-desktop"
-version = "0.2.6-1"
-description = "ChaoBot Desktop — All-in-one Tauri 2 GUI and embedded local engineering supervisor backend"
+version = "0.3.0"
+description = "ChaoBot Desktop — Tauri 2 GUI powered by the trimmed ZeroClaw core."
 authors = ["ChaoBot"]
 edition = "2021"
 
@@ -15,15 +13,21 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+zeroclaw-api.workspace = true
+zeroclaw-tool-call-parser.workspace = true
+zeroclaw-providers.workspace = true
+zeroclaw-memory.workspace = true
+zeroclaw-session.workspace = true
 axum = { version = "0.8", features = ["ws", "json"] }
-chrono = { version = "0.4", features = ["serde"] }
+base64.workspace = true
+chrono.workspace = true
 directories = "6"
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-notification = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
-uuid = { version = "1", features = ["v4"] }
+tokio.workspace = true
+uuid.workspace = true
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }

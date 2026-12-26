@@ -23,6 +23,18 @@ pub struct DshWorkspaceInfo {
     archived: bool,
 }
 
+impl DshWorkspaceInfo {
+    pub fn from_path(id: String, name: String, path: String) -> Self {
+        Self {
+            id,
+            name,
+            path,
+            session_ids: Vec::new(),
+            archived: false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct WorkspaceCache {
     items: Vec<DshWorkspaceInfo>,
@@ -695,6 +707,7 @@ impl DshDesktopBridge {
         Ok(replay_transcript(pages))
     }
 
+    #[allow(dead_code)]
     pub async fn session_list(&self, limit: usize) -> Result<Vec<DshSessionSummary>, String> {
         Ok(self
             .session_activity()
@@ -799,7 +812,304 @@ pub struct DshTurnOutcome {
     pub terminal_tail: Vec<String>,
 }
 
-#[path = "../../../../crates/chaobot-supervisor/src/dsh/activity.rs"]
+#[derive(Debug, Clone)]
+pub struct DshModelEntry {
+    pub provider: String,
+    pub group: String,
+    pub id: String,
+    pub name: String,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DshPermissionEntry {
+    pub value: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DshOptionsCatalog {
+    pub models: Vec<DshModelEntry>,
+    pub permissions: Vec<DshPermissionEntry>,
+}
+
+impl DshDesktopBridge {
+    pub async fn fetch_options_catalog(&self) -> Result<DshOptionsCatalog, String> {
+        if !self.is_connected() {
+            return Err("DSH 桌面端尚未连接，无法读取模型与设置列表。".into());
+        }
+        let (models_res, perms_res) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(6), self.call_unary("models/catalog", json!({}))),
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                self.call_unary("permissionPresets/catalog", json!({}))
+            ),
+        );
+        let mut catalog = DshOptionsCatalog::default();
+        if let Ok(Ok(val)) = models_res {
+            if let Some(groups) = val["groups"].as_array() {
+                for g in groups {
+                    let provider = g["id"].as_str().unwrap_or("").trim().to_string();
+                    let group_name = g["name"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&provider)
+                        .to_string();
+                    if provider.is_empty() {
+                        continue;
+                    }
+                    if let Some(models) = g["models"].as_array() {
+                        for m in models {
+                            let id = m["id"].as_str().unwrap_or("").trim().to_string();
+                            if id.is_empty() {
+                                continue;
+                            }
+                            let name = m["name"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&id)
+                                .to_string();
+                            let efforts = m["reasoning"]["efforts"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| e["id"].as_str().map(str::to_string))
+                                .collect();
+                            catalog.models.push(DshModelEntry {
+                                provider: provider.clone(),
+                                group: group_name.clone(),
+                                id,
+                                name,
+                                efforts,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(Ok(val)) = perms_res {
+            if let Some(opts) = val["options"].as_array() {
+                for p in opts {
+                    let value = p["value"].as_str().unwrap_or("").trim().to_string();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    let description = p["description"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    catalog.permissions.push(DshPermissionEntry {
+                        value,
+                        description,
+                    });
+                }
+            }
+        }
+        Ok(catalog)
+    }
+}
+
+pub fn normalize_reasoning_effort(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "off" | "none" | "关闭" | "不思考" => Some("off".into()),
+        "minimal" | "极低" | "最低" => Some("minimal".into()),
+        "low" | "低" | "轻" => Some("low".into()),
+        "medium" | "med" | "中" | "中等" | "适中" => Some("medium".into()),
+        "high" | "高" | "强" => Some("high".into()),
+        "xhigh" | "extra-high" | "超高" | "极高" => Some("xhigh".into()),
+        "max" | "最大" | "满血" => Some("max".into()),
+        "" => None,
+        other => Some(other.to_string()),
+    }
+}
+
+pub fn normalize_permission_preset(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "read-only" | "readonly" | "只读" | "仅读取" => Some("read-only".into()),
+        "workspace-write" | "write" | "工作区写入" | "工作区可写" | "可写" => {
+            Some("workspace-write".into())
+        }
+        "danger-full-access" | "full" | "full-access" | "完全权限" | "全部权限" | "最高权限" => {
+            Some("danger-full-access".into())
+        }
+        "auto" | "自动" | "默认" => Some("auto".into()),
+        "" => None,
+        other => Some(other.to_string()),
+    }
+}
+
+impl DshOptionsCatalog {
+    pub fn resolve_options(
+        &self,
+        model_hint: Option<&str>,
+        effort_hint: Option<&str>,
+        permission_hint: Option<&str>,
+        agent_teams: Option<bool>,
+    ) -> Result<crate::backend::models::DshOptions, String> {
+        let mut opts = crate::backend::models::DshOptions {
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            agent_teams,
+            permission: None,
+        };
+
+        if let Some(mh) = model_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = mh.to_ascii_lowercase();
+            let exact = self.models.iter().find(|m| {
+                m.id.eq_ignore_ascii_case(mh)
+                    || format!("{}/{}", m.provider, m.id).eq_ignore_ascii_case(mh)
+                    || m.name.eq_ignore_ascii_case(mh)
+            });
+            let matched = if let Some(m) = exact {
+                Some(m)
+            } else {
+                let mut candidates: Vec<&DshModelEntry> = self
+                    .models
+                    .iter()
+                    .filter(|m| {
+                        m.id.to_ascii_lowercase().contains(&lower)
+                            || m.name.to_ascii_lowercase().contains(&lower)
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    // Multi-token exact-substring match (e.g. "workbuddy hy4.1" -> "workbuddy-ai/hy4.1-flash")
+                    let tokens: Vec<&str> = lower
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                        .filter(|t| t.len() >= 2)
+                        .collect();
+                    if !tokens.is_empty() {
+                        candidates = self
+                            .models
+                            .iter()
+                            .filter(|m| {
+                                let hay = format!("{}/{} {}", m.provider, m.id, m.name)
+                                    .to_ascii_lowercase();
+                                tokens.iter().all(|tok| hay.contains(tok))
+                            })
+                            .collect();
+                    }
+                    // Scored partial/prefix match for voice typos (e.g. "HY4.1 worker" -> "workbuddy-ai/hy4.1-flash")
+                    if candidates.is_empty() && !tokens.is_empty() {
+                        let mut scored: Vec<(u32, &DshModelEntry)> = self
+                            .models
+                            .iter()
+                            .filter_map(|m| {
+                                let hay = format!("{}/{} {}", m.provider, m.id, m.name)
+                                    .to_ascii_lowercase();
+                                let hay_tokens: Vec<&str> = hay
+                                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                                    .filter(|t| t.len() >= 2)
+                                    .collect();
+                                let mut score = 0u32;
+                                let mut matched_strong = false;
+                                for tok in &tokens {
+                                    if hay.contains(tok) {
+                                        let has_digit = tok.chars().any(|c| c.is_ascii_digit());
+                                        score += if has_digit { 10 } else { 4 };
+                                        if has_digit || tok.len() >= 4 {
+                                            matched_strong = true;
+                                        }
+                                    } else if tok.len() >= 4
+                                        && hay_tokens.iter().any(|ht| {
+                                            ht.bytes()
+                                                .zip(tok.bytes())
+                                                .take_while(|(a, b)| a == b)
+                                                .count()
+                                                >= 4
+                                        })
+                                    {
+                                        score += 3;
+                                    }
+                                }
+                                (matched_strong && score >= 4).then_some((score, m))
+                            })
+                            .collect();
+                        scored.sort_by(|a, b| b.0.cmp(&a.0));
+                        if let Some((best_score, _)) = scored.first().copied() {
+                            let clear_winner = scored.len() == 1
+                                || scored
+                                    .get(1)
+                                    .is_some_and(|(second, _)| best_score >= second + 3);
+                            if clear_winner {
+                                candidates = vec![scored[0].1];
+                            } else {
+                                candidates = scored
+                                    .into_iter()
+                                    .filter(|(s, _)| *s + 2 >= best_score)
+                                    .map(|(_, m)| m)
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+                if candidates.len() == 1 {
+                    Some(candidates[0])
+                } else if candidates.len() > 1 {
+                    let list = candidates
+                        .iter()
+                        .take(5)
+                        .map(|m| format!("`{}` ({})", m.id, m.group))
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    return Err(format!("模型 `{mh}` 匹配到多个可选项，请指明更完整名称：{list}"));
+                } else {
+                    None
+                }
+            };
+            let Some(m) = matched else {
+                let sample = self
+                    .models
+                    .iter()
+                    .take(6)
+                    .map(|m| format!("`{}`", m.id))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                return Err(if sample.is_empty() {
+                    format!("DSH 桌面端未找到模型 `{mh}`，可先问「DSH 有哪些模型和设置」查看清单。")
+                } else {
+                    format!("DSH 桌面端未找到模型 `{mh}`。当前部分可用模型：{sample}（可问「DSH 有哪些模型和设置」查看完整清单）。")
+                });
+            };
+            opts.provider = Some(m.provider.clone());
+            opts.model = Some(m.id.clone());
+            if let Some(eff) = effort_hint.and_then(normalize_reasoning_effort) {
+                if !m.efforts.is_empty() && !m.efforts.iter().any(|e| e.eq_ignore_ascii_case(&eff)) {
+                    return Err(format!(
+                        "模型 `{}` 不支持推理强度 `{eff}`，可选：{}",
+                        m.id,
+                        m.efforts.join(" / ")
+                    ));
+                }
+                opts.reasoning_effort = Some(eff);
+            }
+        } else if effort_hint.and_then(normalize_reasoning_effort).is_some() {
+            return Err("修改推理强度需要同时指定模型名称（例如：用 gpt-6-luna 推理强度 high）。".into());
+        }
+
+        if let Some(ph) = permission_hint.and_then(normalize_permission_preset) {
+            if !self.permissions.is_empty()
+                && !self.permissions.iter().any(|p| p.value.eq_ignore_ascii_case(&ph))
+            {
+                let avail = self
+                    .permissions
+                    .iter()
+                    .map(|p| p.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                return Err(format!("不支持的权限预设 `{ph}`，可选：{avail}"));
+            }
+            opts.permission = Some(ph);
+        }
+
+        Ok(opts)
+    }
+}
+
+#[path = "dsh_activity.rs"]
 mod activity;
 
 /// Execute a single user turn against the connected DSH Desktop session via reverse WebSocket bridge.
@@ -1681,5 +1991,52 @@ mod tests {
         let (text, thinking) = extract_assistant_parts(&ev);
         assert_eq!(text, "最终结果");
         assert_eq!(thinking.as_deref(), Some("internal plan"));
+    }
+
+    #[test]
+    fn resolve_options_matches_voice_garbled_model_and_reports_ambiguous() {
+        let catalog = DshOptionsCatalog {
+            models: vec![
+                DshModelEntry {
+                    provider: "workbuddy-ai".into(),
+                    group: "WorkBuddy".into(),
+                    id: "workbuddy-ai/hy4.1-flash".into(),
+                    name: "HY4.1 Flash".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                },
+                DshModelEntry {
+                    provider: "other".into(),
+                    group: "Other".into(),
+                    id: "other/hy4.1-pro".into(),
+                    name: "HY4.1 Pro".into(),
+                    efforts: vec![],
+                },
+                DshModelEntry {
+                    provider: "auto".into(),
+                    group: "Auto".into(),
+                    id: "auto/gpt-6-luna".into(),
+                    name: "GPT-6 Luna".into(),
+                    efforts: vec!["medium".into(), "high".into()],
+                },
+            ],
+            permissions: vec![DshPermissionEntry {
+                value: "workspace-write".into(),
+                description: None,
+            }],
+        };
+
+        // ASR garbled "workbuddy" -> "worker" still uniquely selects workbuddy-ai/hy4.1-flash.
+        let opts = catalog
+            .resolve_options(Some("HY4.1 worker"), None, Some("workspace-write"), None)
+            .expect("should resolve voice-garbled workbuddy hy4.1");
+        assert_eq!(opts.model.as_deref(), Some("workbuddy-ai/hy4.1-flash"));
+        assert_eq!(opts.permission.as_deref(), Some("workspace-write"));
+
+        // Ambiguous "hy4.1" lists both candidates.
+        let err = catalog
+            .resolve_options(Some("hy4.1"), None, None, None)
+            .expect_err("ambiguous model should return candidates");
+        assert!(err.contains("workbuddy-ai/hy4.1-flash"));
+        assert!(err.contains("other/hy4.1-pro"));
     }
 }

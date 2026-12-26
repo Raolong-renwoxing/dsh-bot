@@ -1,145 +1,302 @@
-//! ZeroClaw API layer — trait definitions and shared types.
+//! Core contracts for the trimmed ZeroClaw desktop kernel:
+//! LLM providers, tool calls, memory storage, and reasoning tag extraction.
 
-#![cfg_attr(not(test), deny(clippy::string_slice))]
+use anyhow::Result;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-pub mod agent;
-pub mod asr;
-pub mod attribution;
-pub mod channel;
-pub mod conversation_binding;
-pub mod decision;
-pub mod elicitation;
-pub mod embedding;
-pub mod grants;
-pub mod hook;
-pub mod ingress;
-pub mod jsonrpc;
-pub mod lifecycle;
-pub mod link_provenance;
-pub mod local_file_diff;
-pub mod media;
-pub mod memory_traits;
-pub mod model_provider;
-pub mod observability_traits;
-pub mod peripherals_traits;
-pub mod permission;
-pub mod plan;
-pub mod platform;
-pub mod plugin;
-pub mod plugin_egress;
-pub mod plugin_key;
-pub mod principal;
-pub mod runtime_status;
-pub mod runtime_traits;
-pub mod schema;
-pub mod session_events;
-pub mod session_keys;
-pub mod task;
-pub mod tool;
-pub mod tool_carrier;
-pub mod tts;
-pub mod turn_stop;
-pub mod webhook;
-
-/// Reserved names for tools that manage durable session-prompt attachments.
-/// Every policy and presentation boundary must use this single vocabulary.
-pub const SESSION_PROMPT_TOOL_NAMES: [&str; 3] = [
-    "session_prompt_list",
-    "session_prompt_set",
-    "session_prompt_delete",
-];
-
-/// Content-mutating subset of [`SESSION_PROMPT_TOOL_NAMES`]. Approval and
-/// redaction boundaries use this vocabulary to keep list operations read-only.
-pub const SESSION_PROMPT_MUTATION_TOOL_NAMES: [&str; 2] =
-    ["session_prompt_set", "session_prompt_delete"];
-
-/// Whether an approval request is the dedicated one-time confirmation for a
-/// session-prompt mutation. The producer sets this marker explicitly; the
-/// approval adapters must not infer policy from unrelated payload fields.
-pub fn is_strict_session_prompt_approval(request: &crate::channel::ChannelApprovalRequest) -> bool {
-    request.strict_session_prompt_approval
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
 }
 
-tokio::task_local! {
-    /// Current thread/sender ID for per-sender rate limiting.
-    /// Set by the agent loop, read by SecurityPolicy.
-    pub static TOOL_LOOP_THREAD_ID: Option<String>;
-
-    /// Override for tool choice mode, set by the agent loop.
-    /// Read by model_providers that support native tool calling.
-    pub static TOOL_CHOICE_OVERRIDE: Option<String>;
-
-    /// Canonical storage key for the currently active session. It may include
-    /// a storage-domain prefix not present in the caller-visible session ID.
-    /// Scoped by gateway and channel turns, read by session-scoped tools.
-    pub static TOOL_LOOP_SESSION_KEY: Option<String>;
-
-    /// Caller-visible session ID for child-process environment forwarding,
-    /// external conversation attribution, and provider session affinity.
-    /// This remains distinct from `TOOL_LOOP_SESSION_KEY` when a storage
-    /// backend namespaces its keys.
-    pub static TOOL_LOOP_SESSION_ID: Option<String>;
-
-    /// Capability marker for primary durable chat turns. It is deliberately
-    /// absent from ACP, one-shot, delegate, cron, and auxiliary executions so
-    /// session prompt tools cannot create unsupported attachment records.
-    pub static TOOL_LOOP_SESSION_PROMPTS_ALLOWED: bool;
-
-    /// The conversation the current turn is serving, when its surface
-    /// supports conversation binding. Scoped beside `TOOL_LOOP_SESSION_KEY`
-    /// by that surface; read by tools that record a binding.
-    pub static TOOL_LOOP_ACTIVE_CONVERSATION:
-        Option<crate::conversation_binding::ActiveConversation>;
-
-    /// Native extended thinking parameters, set by the outer orchestration
-    /// functions and read by `run_tool_call_loop` when building `ChatRequest`.
-    pub static NATIVE_THINKING_OVERRIDE: Option<crate::model_provider::NativeThinkingParams>;
-
-    /// Selected native reasoning level for the current turn, scoped by its
-    /// orchestration owner and copied into each provider `ChatRequest`.
-    /// Independent of the legacy token-budget override above.
-    pub static NATIVE_THINKING_LEVEL: Option<crate::model_provider::ThinkingLevel>;
-
-    /// Native level for a single-call delegate's legacy `chat_with_system`
-    /// request. Only that delegate call scopes it; OpenAI leaves read it there
-    /// instead of the turn carrier so auxiliary one-shot calls stay isolated.
-    pub static ONE_SHOT_NATIVE_THINKING_LEVEL: Option<crate::model_provider::ThinkingLevel>;
-    /// The conversation's link provenance store, scoped by the turn loop.
-    /// Tools that return outside content record links into it; fetch tools
-    /// check their target against it. See [`link_provenance`].
-    pub static TOOL_LOOP_LINK_PROVENANCE:
-        Option<std::sync::Arc<crate::link_provenance::LinkProvenance>>;
-
-    /// Reasoning effort (`minimal` through `xhigh`) for the current turn,
-    /// derived from its thinking level and scoped beside
-    /// `NATIVE_THINKING_OVERRIDE`. OpenAI-style providers send it in place of
-    /// their configured `reasoning_effort`, under the same model eligibility
-    /// rules.
-    pub static REASONING_EFFORT_OVERRIDE: Option<&'static str>;
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
 }
 
-/// The current turn's [`REASONING_EFFORT_OVERRIDE`]; `None` outside a scope.
-/// Read it before spawning: task-locals do not cross `spawn!`.
-pub fn reasoning_effort_override() -> Option<&'static str> {
-    REASONING_EFFORT_OVERRIDE
-        .try_with(|effort| *effort)
-        .ok()
-        .flatten()
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
 }
 
-/// Read the native level bound to this turn, or `None` outside a turn scope.
-pub fn current_native_thinking_level() -> Option<model_provider::ThinkingLevel> {
-    NATIVE_THINKING_LEVEL
-        .try_with(|level| *level)
-        .ok()
-        .flatten()
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".into(),
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn assistant_with_calls(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls,
+        }
+    }
+
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: content.into(),
+            tool_call_id: Some(tool_call_id.into()),
+            tool_calls: Vec::new(),
+        }
+    }
 }
 
-/// Read the native level bound to a single-call delegate request.
-pub fn current_one_shot_native_thinking_level() -> Option<model_provider::ThinkingLevel> {
-    ONE_SHOT_NATIVE_THINKING_LEVEL
-        .try_with(|level| *level)
-        .ok()
-        .flatten()
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolSpec>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
+
+impl ChatRequest {
+    pub fn new(messages: Vec<ChatMessage>) -> Self {
+        Self {
+            messages,
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatResponse {
+    pub content: String,
+    pub thinking: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse>;
+}
+
+#[async_trait]
+pub trait EmbeddingProvider: Send + Sync {
+    async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>>;
+}
+
+pub struct NoopEmbedding;
+
+#[async_trait]
+impl EmbeddingProvider for NoopEmbedding {
+    async fn embed(&self, _text: &str) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryCategory {
+    Core,
+    Daily,
+    Conversation,
+}
+
+impl MemoryCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Daily => "daily",
+            Self::Conversation => "conversation",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Self::Core,
+            "daily" => Self::Daily,
+            _ => Self::Conversation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub key: String,
+    pub content: String,
+    pub category: MemoryCategory,
+    pub timestamp: String,
+    pub session_id: Option<String>,
+    pub score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryStats {
+    pub total_entries: usize,
+    pub core_entries: usize,
+    pub conversation_entries: usize,
+}
+
+#[async_trait]
+pub trait Memory: Send + Sync {
+    async fn store(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+    ) -> Result<String>;
+
+    async fn recall(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>>;
+
+    async fn forget(&self, key_or_id: &str) -> Result<usize>;
+
+    async fn stats(&self) -> Result<MemoryStats>;
+}
+
+/// Split inline `<think>...</think>`, `<thinking>...</thinking>`, `<thought>...</thought>`,
+/// or `<|thought|>...<|/thought|>` blocks out of model output and merge with structured reasoning.
+pub fn split_thinking_and_content(
+    raw_content: &str,
+    structured_thinking: Option<&str>,
+) -> (String, Option<String>) {
+    let mut thinking_parts: Vec<String> = Vec::new();
+    if let Some(st) = structured_thinking.map(str::trim).filter(|s| !s.is_empty()) {
+        thinking_parts.push(st.to_string());
+    }
+
+    const TAG_PAIRS: &[(&str, &str)] = &[
+        ("<think>", "</think>"),
+        ("<thinking>", "</thinking>"),
+        ("<thought>", "</thought>"),
+        ("<|thought|>", "<|/thought|>"),
+        ("<|think|>", "<|/think|>"),
+    ];
+
+    let mut remaining = raw_content.to_string();
+    loop {
+        let lower = remaining.to_ascii_lowercase();
+        let mut earliest: Option<(usize, &str, &str)> = None;
+        for &(open_tag, close_tag) in TAG_PAIRS {
+            if let Some(idx) = lower.find(open_tag) {
+                if earliest.is_none_or(|(best, _, _)| idx < best) {
+                    earliest = Some((idx, open_tag, close_tag));
+                }
+            }
+        }
+        let Some((start_idx, open_tag, close_tag)) = earliest else {
+            break;
+        };
+
+        let after_open = start_idx + open_tag.len();
+        let rest_lower = &lower[after_open..];
+        if let Some(rel_end) = rest_lower.find(close_tag) {
+            let close_start = after_open + rel_end;
+            let close_end = close_start + close_tag.len();
+            let inner = remaining[after_open..close_start].trim();
+            if !inner.is_empty() {
+                thinking_parts.push(inner.to_string());
+            }
+            let mut next = String::with_capacity(remaining.len());
+            next.push_str(&remaining[..start_idx]);
+            next.push_str(&remaining[close_end..]);
+            remaining = next;
+        } else {
+            let inner = remaining[after_open..].trim();
+            if !inner.is_empty() {
+                thinking_parts.push(inner.to_string());
+            }
+            remaining.truncate(start_idx);
+            break;
+        }
+    }
+
+    for &(_, close_tag) in TAG_PAIRS {
+        let lower = remaining.to_ascii_lowercase();
+        if let Some(idx) = lower.find(close_tag) {
+            let mut next = String::with_capacity(remaining.len());
+            next.push_str(&remaining[..idx]);
+            next.push_str(&remaining[idx + close_tag.len()..]);
+            remaining = next;
+        }
+    }
+
+    let clean_content = remaining.trim().to_string();
+    let thinking = if thinking_parts.is_empty() {
+        None
+    } else {
+        Some(thinking_parts.join("\n\n"))
+    };
+    (clean_content, thinking)
+}
+
+pub fn strip_think_tags(raw: &str) -> String {
+    split_thinking_and_content(raw, None).0
+}
+
+pub fn sanitize_session_key(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "default".into()
+    } else {
+        cleaned
+    }
+}
+
+/// Rough token estimate (~1.5 chars per token for CJK, ~4 chars for ASCII).
+pub fn estimate_tokens(text: &str) -> usize {
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    (ascii.div_ceil(4) + non_ascii.saturating_mul(2).div_ceil(3)).max(1)
 }

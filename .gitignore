@@ -26,3 +26,5 @@ state.json
 .chaobot/
 .chaobot-worktrees/
 chaobot-supervisor.toml
+
+release/

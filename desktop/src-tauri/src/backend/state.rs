@@ -13,12 +13,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{broadcast, RwLock};
+use zeroclaw_memory::SqliteMemory;
+use zeroclaw_session::SessionStore;
 
 pub struct BackendState {
     pub data_dir: PathBuf,
     pub started_at: Instant,
     pub config: RwLock<StoredConfig>,
     pub state: RwLock<PersistedState>,
+    pub memory: SqliteMemory,
+    pub session_store: SessionStore,
     pub tool_scans: RwLock<Vec<ToolScanItem>>,
     pub dsh_bridge: Arc<DshDesktopBridge>,
     pub model_latency_ms: RwLock<Option<u64>>,
@@ -49,6 +53,34 @@ impl BackendState {
         let persisted = load_json::<PersistedState>(&data_dir.join("state.json"))
             .unwrap_or_else(|| default_initial_state(&cfg));
 
+        let memory = SqliteMemory::open(&data_dir.join("memory").join("brain.db"))
+            .or_else(|_| SqliteMemory::open_in_memory())
+            .expect("open trimmed zeroclaw SqliteMemory");
+        let session_store = SessionStore::open(&data_dir.join("sessions.db"))
+            .or_else(|_| SessionStore::open_in_memory())
+            .expect("open trimmed zeroclaw SessionStore");
+
+        // Idempotently backfill persisted chat messages into the ZeroClaw SQLite FTS5 session store.
+        for (sid, msgs) in &persisted.messages {
+            for m in msgs {
+                if m.role == "user" || m.role == "assistant" {
+                    let clean = if m.role == "assistant" {
+                        zeroclaw_api::strip_think_tags(&m.content)
+                    } else {
+                        m.content.clone()
+                    };
+                    let _ = session_store.append(
+                        &m.id,
+                        sid,
+                        &m.role,
+                        &clean,
+                        m.source.as_deref(),
+                        &m.created_at,
+                    );
+                }
+            }
+        }
+
         let dsh_bridge = DshDesktopBridge::new();
         let scans = scan_dsh_desktop_tool(&dsh_bridge, &cfg).await;
         let (events_tx, _) = broadcast::channel(128);
@@ -58,6 +90,8 @@ impl BackendState {
             started_at: Instant::now(),
             config: RwLock::new(cfg),
             state: RwLock::new(persisted),
+            memory,
+            session_store,
             tool_scans: RwLock::new(scans),
             dsh_bridge,
             model_latency_ms: RwLock::new(None),
@@ -70,9 +104,10 @@ impl BackendState {
         app.push_log("INFO chaobot::backend — 本机回环服务已启动 (127.0.0.1:8787)")
             .await;
 
-        // Subscribe to DSH Desktop Bridge connect/disconnect events to broadcast live status updates
-        let watcher = Arc::clone(&app);
-        let mut rx = watcher.dsh_bridge.subscribe();
+        // Subscribe to DSH Desktop Bridge connect/disconnect events using a Weak ref
+        // so dropping BackendState closes SQLite handles and stops the watcher cleanly.
+        let weak_app = Arc::downgrade(&app);
+        let mut rx = app.dsh_bridge.subscribe();
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -80,6 +115,7 @@ impl BackendState {
                         client_id,
                         host_home,
                     }) => {
+                        let Some(watcher) = weak_app.upgrade() else { break };
                         watcher
                             .push_log(format!(
                                 "INFO chaobot::dsh_bridge — DSH 桌面端桥接插件已连入 (client={client_id}, home={host_home})"
@@ -88,6 +124,7 @@ impl BackendState {
                         watcher.refresh_dsh_status_and_broadcast().await;
                     }
                     Ok(DshBridgeEvent::Disconnected { reason }) => {
+                        let Some(watcher) = weak_app.upgrade() else { break };
                         watcher
                             .push_log(format!(
                                 "WARN chaobot::dsh_bridge — DSH 桌面端桥接断开：{reason}"
@@ -197,6 +234,21 @@ impl BackendState {
     }
 
     pub async fn append_message(&self, msg: ChatMessage) {
+        if msg.role == "user" || msg.role == "assistant" {
+            let clean = if msg.role == "assistant" {
+                zeroclaw_api::strip_think_tags(&msg.content)
+            } else {
+                msg.content.clone()
+            };
+            let _ = self.session_store.append(
+                &msg.id,
+                &msg.session_id,
+                &msg.role,
+                &clean,
+                msg.source.as_deref(),
+                &msg.created_at,
+            );
+        }
         {
             let mut st = self.state.write().await;
             st.messages

@@ -1,7 +1,7 @@
 use crate::backend::dsh_bridge::{
     run_dsh_desktop_turn, sync_dsh_bridge_file_config, DshSessionSummary, DshWorkspaceInfo,
 };
-use crate::backend::llm::{chat_with_supervisor, probe_model};
+use crate::backend::llm::{chat_with_supervisor, maybe_compact_master_session, probe_model};
 use crate::backend::models::{
     DshOptions, ActivityEvent, ApprovalRequest, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
     ExecutionStep, InlineErrorCardData, RoutineItem, StoredConfig, StoredModelConfig,
@@ -577,6 +577,19 @@ pub(super) struct MasterMessageOutcome {
     #[allow(dead_code)]
     pub dispatched_task_id: Option<String>,
     pub workspace_choices: Vec<DshWorkspaceInfo>,
+    pub outbound_files: Vec<std::path::PathBuf>,
+}
+
+impl MasterMessageOutcome {
+    fn text(reply: String) -> Self {
+        Self {
+            reply,
+            intercepted: false,
+            dispatched_task_id: None,
+            workspace_choices: Vec::new(),
+            outbound_files: Vec::new(),
+        }
+    }
 }
 
 async fn maybe_intercept_high_risk(
@@ -679,7 +692,7 @@ async fn maybe_intercept_high_risk(
 
 async fn clarify_dispatch(st: &Arc<BackendState>, reply: String) -> MasterMessageOutcome {
     append_assistant_reply(st, "chaobot", reply.clone(), None, None).await;
-    MasterMessageOutcome { reply, intercepted: false, dispatched_task_id: None, workspace_choices: vec![] }
+    MasterMessageOutcome::text(reply)
 }
 
 pub(super) async fn handle_master_message(
@@ -688,12 +701,7 @@ pub(super) async fn handle_master_message(
 ) -> MasterMessageOutcome {
     let content = input.content.trim().to_string();
     if content.is_empty() {
-        return MasterMessageOutcome {
-            reply: "消息内容不能为空。".into(),
-            intercepted: false,
-            dispatched_task_id: None,
-            workspace_choices: Vec::new(),
-        };
+        return MasterMessageOutcome::text("消息内容不能为空。".into());
     }
 
     let now = Utc::now().to_rfc3339();
@@ -730,9 +738,11 @@ pub(super) async fn handle_master_message(
         pre_det,
         Some(
             MasterIntent::ReadWorkspaceContext { .. }
-                | MasterIntent::ListRunningSessions
-                | MasterIntent::ListAllSessions
+                | MasterIntent::ListRunningSessions { .. }
+                | MasterIntent::ListAllSessions { .. }
                 | MasterIntent::ListWorkspaces
+                | MasterIntent::ListDshOptions { .. }
+                | MasterIntent::SendWeComFile { .. }
                 | MasterIntent::DshStatus
         )
     );
@@ -743,60 +753,104 @@ pub(super) async fn handle_master_message(
                 intercepted: true,
                 dispatched_task_id: None,
                 workspace_choices: Vec::new(),
+                outbound_files: Vec::new(),
             };
         }
     }
 
-    let intent = match pre_det {
-        Some(det) => det,
-        None => route_master_message(&cfg, &content, input.force_dispatch).await,
+    let (intent, router_diag) = match pre_det {
+        Some(det) => (det, None),
+        None => {
+            let router_ctx = if !input.force_dispatch && !cfg.model.api_key.trim().is_empty() {
+                Some(build_router_context(&st, &cfg, &user_msg_id, &content).await)
+            } else {
+                None
+            };
+            route_master_message(&cfg, &content, input.force_dispatch, router_ctx.as_deref()).await
+        }
     };
-    st.push_log(format!(
-        "INFO chaobot::router — 意图识别结果：{intent:?} (source={})",
-        input.source
-    ))
-    .await;
+    if let Some(diag) = router_diag {
+        st.push_log(format!(
+            "WARN chaobot::router — 路由器回退 ({diag}) -> {intent:?} (source={})",
+            input.source
+        ))
+        .await;
+    } else {
+        st.push_log(format!(
+            "INFO chaobot::router — 意图识别结果：{intent:?} (source={})",
+            input.source
+        ))
+        .await;
+    }
 
     match intent {
-        MasterIntent::ListRunningSessions => {
-            let reply = build_running_sessions_reply(&st).await;
+        MasterIntent::ListRunningSessions { workspace_hint } => {
+            let reply = build_running_sessions_reply(&st, workspace_hint.as_deref()).await;
             append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
-            MasterMessageOutcome {
-                reply,
-                intercepted: false,
-                dispatched_task_id: None,
-                workspace_choices: Vec::new(),
-            }
+            MasterMessageOutcome::text(reply)
         }
-        MasterIntent::ListAllSessions => {
-            let reply = build_all_sessions_reply(&st).await;
+        MasterIntent::ListAllSessions { workspace_hint } => {
+            let reply = build_all_sessions_reply(&st, workspace_hint.as_deref()).await;
             append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
-            MasterMessageOutcome {
-                reply,
-                intercepted: false,
-                dispatched_task_id: None,
-                workspace_choices: Vec::new(),
-            }
+            MasterMessageOutcome::text(reply)
         }
         MasterIntent::ListWorkspaces => {
             let reply = build_workspaces_reply(&st).await;
             append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
-            MasterMessageOutcome {
-                reply,
-                intercepted: false,
-                dispatched_task_id: None,
-                workspace_choices: Vec::new(),
-            }
+            MasterMessageOutcome::text(reply)
         }
+        MasterIntent::ListDshOptions { session_hint } => {
+            let reply = build_dsh_options_reply(&st, session_hint.as_deref()).await;
+            append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
+            MasterMessageOutcome::text(reply)
+        }
+        MasterIntent::ConfigureDshSession {
+            workspace_hint,
+            session_hint,
+            dsh_options,
+        } => {
+            let reply = apply_dsh_session_options_reply(
+                &st,
+                workspace_hint.as_deref(),
+                session_hint.as_deref(),
+                &dsh_options,
+            )
+            .await;
+            append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
+            MasterMessageOutcome::text(reply)
+        }
+        MasterIntent::SendWeComFile {
+            file_path,
+            workspace_hint,
+        } => match resolve_local_file_for_wecom(&st, &file_path, workspace_hint.as_deref()).await {
+            Ok(resolved) => {
+                let name = resolved
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_path);
+                let reply = if input.source == "wecom" {
+                    format!("正在发送文件 `{name}` 到企业微信…")
+                } else {
+                    format!("已定位文件 `{}`（仅在企业微信会话中可直接回传文件消息）。", resolved.display())
+                };
+                append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
+                MasterMessageOutcome {
+                    reply,
+                    intercepted: false,
+                    dispatched_task_id: None,
+                    workspace_choices: Vec::new(),
+                    outbound_files: vec![resolved],
+                }
+            }
+            Err(err) => {
+                append_assistant_reply(&st, "chaobot", err.clone(), None, None).await;
+                MasterMessageOutcome::text(err)
+            }
+        },
         MasterIntent::DshStatus => {
             let reply = build_dsh_status_reply(&st).await;
             append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
-            MasterMessageOutcome {
-                reply,
-                intercepted: false,
-                dispatched_task_id: None,
-                workspace_choices: Vec::new(),
-            }
+            MasterMessageOutcome::text(reply)
         }
         MasterIntent::ReadWorkspaceContext {
             workspace_hint,
@@ -811,61 +865,138 @@ pub(super) async fn handle_master_message(
             )
             .await;
             append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
-            MasterMessageOutcome {
-                reply,
-                intercepted: false,
-                dispatched_task_id: None,
-                workspace_choices: Vec::new(),
-            }
+            MasterMessageOutcome::text(reply)
         }
         MasterIntent::DispatchDshTask {
             task_prompt,
             workspace_hint,
             session_hint,
+            dsh_options: router_dsh_options,
+            deliver_files_to_wecom,
         } => {
             let worker = WorkerKind::Dsh;
-            let workspaces = st.dsh_bridge.workspaces_snapshot().await;
+            let cached_workspaces = st.dsh_bridge.workspaces_snapshot().await;
+            let needs_session_lookup = session_hint.is_some()
+                || (input.repo_root.is_none()
+                    && (cached_workspaces.is_empty()
+                        || workspace_hint.as_deref().is_some_and(|wh| {
+                            match_workspace(&cached_workspaces, wh).is_none()
+                        })));
+            let (workspaces, sessions) = if needs_session_lookup {
+                effective_workspaces(&st).await
+            } else {
+                (cached_workspaces, Vec::new())
+            };
+            let resolved_session = match session_hint.as_deref() {
+                Some(hint) => {
+                    resolve_dsh_session(
+                        &st,
+                        &workspaces,
+                        &sessions,
+                        workspace_hint.as_deref(),
+                        hint,
+                    )
+                    .await
+                }
+                None => None,
+            };
+            if session_hint.is_some() && resolved_session.is_none() {
+                return clarify_dispatch(
+                    &st,
+                    "还未派单。无法定位指定的会话，请确认 DSH 工作区和会话名称。".into(),
+                )
+                .await;
+            }
+            let (native_session_id, session_cwd) = match resolved_session {
+                Some(s) => (
+                    Some(s.session_id),
+                    s.cwd.filter(|c| !c.trim().is_empty()),
+                ),
+                None => (None, None),
+            };
+            let resolved_session_title = native_session_id.as_deref().and_then(|sid| {
+                sessions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.title.clone())
+            });
             let repo_root = match resolve_repo_root(
                 &workspaces,
-                input.repo_root.as_deref(),
+                input.repo_root.as_deref().or(session_cwd.as_deref()),
                 workspace_hint.as_deref(),
                 &content,
                 &cfg.tools.default_repo_root,
             ) {
                 Ok(path) => path,
-                Err(reason) if input.source == "wecom" && !workspaces.is_empty() && session_hint.is_none() => {
-                    let choices = workspaces.iter().enumerate().map(|(index, ws)| {
-                        let duplicate = workspaces.iter().any(|w| w.id != ws.id && w.name == ws.name);
-                        let name = if duplicate { &ws.path } else { &ws.name };
-                        format!("{}. {name}", index + 1)
-                    }).collect::<Vec<_>>().join("\n");
-                    let mut result = clarify_dispatch(&st, format!(
-                        "{reason}\n{choices}\n请在 5 分钟内回复工作区编号，或回复「取消」。"
-                    )).await;
+                Err(reason)
+                    if input.source == "wecom"
+                        && !workspaces.is_empty()
+                        && native_session_id.is_none() =>
+                {
+                    let choices = workspaces
+                        .iter()
+                        .enumerate()
+                        .map(|(index, ws)| {
+                            let duplicate =
+                                workspaces.iter().any(|w| w.id != ws.id && w.name == ws.name);
+                            let name = if duplicate { &ws.path } else { &ws.name };
+                            format!("{}. {name}", index + 1)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut result = clarify_dispatch(
+                        &st,
+                        format!("{reason}\n{choices}\n请在 5 分钟内回复工作区编号，或回复「取消」。"),
+                    )
+                    .await;
                     result.workspace_choices = workspaces;
                     return result;
                 }
                 Err(reason) => return clarify_dispatch(&st, reason).await,
             };
-            let native_session_id = match session_hint.as_deref() {
-                Some(hint) => resolve_dsh_session_id(&st, &workspaces, workspace_hint.as_deref(), hint).await,
-                None => None,
-            };
-            if session_hint.is_some() && native_session_id.is_none() {
-                return clarify_dispatch(&st, "还未派单。无法定位指定的会话，请确认 DSH 工作区和会话名称。".into()).await;
-            }
             if input.source == "wecom" && !st.dsh_bridge.is_connected() {
                 return clarify_dispatch(&st, "还未派单。请打开 DSH 桌面端并连接桥接插件，再重新发送任务。".into()).await;
             }
+            let resolved_dsh_options = if input.dsh_options.is_some() {
+                input.dsh_options
+            } else if let Some(raw_opts) = router_dsh_options.as_ref() {
+                let catalog = match st.dsh_bridge.fetch_options_catalog().await {
+                    Ok(c) => c,
+                    Err(err) => return clarify_dispatch(&st, format!("还未派单。{err}")).await,
+                };
+                match catalog.resolve_options(
+                    raw_opts.model.as_deref(),
+                    raw_opts.reasoning_effort.as_deref(),
+                    raw_opts.permission.as_deref(),
+                    raw_opts.agent_teams,
+                ) {
+                    Ok(opts) => Some(opts),
+                    Err(err) => return clarify_dispatch(&st, format!("还未派单。{err}")).await,
+                }
+            } else {
+                None
+            };
+            let options_note = resolved_dsh_options
+                .as_ref()
+                .map(format_dsh_options_summary)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("，配置：{s}"))
+                .unwrap_or_default();
+            let polished_prompt = polish_dsh_prompt(
+                &task_prompt,
+                resolved_session_title.as_deref(),
+                deliver_files_to_wecom,
+            );
             let task = spawn_worker_task(
                 st,
                 worker,
-                task_prompt,
+                polished_prompt,
                 repo_root,
                 native_session_id.is_none() && cfg.safety.isolate_worktrees_by_default,
                 native_session_id,
                 input.source,
-                input.dsh_options,
+                resolved_dsh_options,
+                deliver_files_to_wecom,
             )
             .await;
             let session_note = if task.native_session_id.is_some() { "，续接原会话" } else { "" };
@@ -874,14 +1005,16 @@ pub(super) async fn handle_master_message(
                 .as_deref()
                 .map(|b| format!("，分支 `{b}`"))
                 .unwrap_or_default();
+            let file_note = if deliver_files_to_wecom { "，完成后自动回传文件" } else { "" };
             MasterMessageOutcome {
                 reply: format!(
-                    "{} 已接单 · {} · `{}`{session_note}{branch_note}。遇到阻塞或完成时会在这里回复。",
+                    "{} 已接单 · {} · `{}`{session_note}{branch_note}{options_note}{file_note}。遇到阻塞或完成时会在这里回复。",
                     worker.display_name(), task.project_name, task.id
                 ),
                 intercepted: false,
                 dispatched_task_id: Some(task.id),
                 workspace_choices: Vec::new(),
+                outbound_files: Vec::new(),
             }
         }
         MasterIntent::Chat => {
@@ -893,6 +1026,7 @@ pub(super) async fn handle_master_message(
 
             match chat_with_supervisor(
                 &cfg,
+                Some((&st, input.source)),
                 &history,
                 Some(&user_msg_id),
                 &content,
@@ -909,11 +1043,28 @@ pub(super) async fn handle_master_message(
                         None,
                     )
                     .await;
+                    let st_compact = Arc::clone(&st);
+                    let cfg_compact = cfg.clone();
+                    tokio::spawn(async move {
+                        if let zeroclaw_session::CompactionOutcome::Compacted {
+                            dropped_messages,
+                            tokens_before,
+                            tokens_after,
+                        } = maybe_compact_master_session(&cfg_compact, &st_compact.session_store).await
+                        {
+                            st_compact
+                                .push_log(format!(
+                                    "INFO chaobot::session — ZeroClaw 会话压缩完成：归档 {dropped_messages} 条消息 ({tokens_before} -> {tokens_after} tokens)"
+                                ))
+                                .await;
+                        }
+                    });
                     MasterMessageOutcome {
                         reply: reply.content,
                         intercepted: false,
-                        dispatched_task_id: None,
+                        dispatched_task_id: reply.dispatched_task_id,
                         workspace_choices: Vec::new(),
+                        outbound_files: reply.outbound_files,
                     }
                 }
                 Err(err_msg) => {
@@ -938,12 +1089,7 @@ pub(super) async fn handle_master_message(
                         }),
                     })
                     .await;
-                    MasterMessageOutcome {
-                        reply: err_msg,
-                        intercepted: false,
-                        dispatched_task_id: None,
-                        workspace_choices: Vec::new(),
-                    }
+                    MasterMessageOutcome::text(err_msg)
                 }
             }
         }
@@ -1023,10 +1169,20 @@ pub(super) async fn continue_dsh_task(
 
     let cfg = st.config.read().await.clone();
     if let Some(reply) = maybe_intercept_high_risk(st, &cfg, session_id, &content).await {
-        return MasterMessageOutcome { reply, intercepted: true, dispatched_task_id: None, workspace_choices: vec![] };
+        return MasterMessageOutcome {
+            reply,
+            intercepted: true,
+            dispatched_task_id: None,
+            workspace_choices: vec![],
+            outbound_files: vec![],
+        };
     }
+    let deliver_files = crate::backend::routing::wants_wecom_file_delivery(&content);
+    let polished = polish_dsh_prompt(&content, Some(&task.title), deliver_files);
     task.status = TaskStatus::Running;
-    task.last_prompt = content.clone();
+    task.last_prompt = polished.clone();
+    task.deliver_files_to_wecom = deliver_files;
+    task.output_files.clear();
     task.last_output_preview = "正在 DSH 桌面端继续执行…".into();
     task.updated_at = Utc::now().to_rfc3339();
     task.error_message = None;
@@ -1034,9 +1190,15 @@ pub(super) async fn continue_dsh_task(
     let reply = format!("已续接 {} 的 DSH 会话（{}）。完成后会在这里回复。", task.project_name, task.id);
     let st_bg = st.clone();
     tokio::spawn(async move {
-        run_worker_in_background(st_bg, task, content, options).await;
+        run_worker_in_background(st_bg, task, polished, options).await;
     });
-    MasterMessageOutcome { reply, intercepted: false, dispatched_task_id: Some(session_id.to_owned()), workspace_choices: vec![] }
+    MasterMessageOutcome {
+        reply,
+        intercepted: false,
+        dispatched_task_id: Some(session_id.to_owned()),
+        workspace_choices: vec![],
+        outbound_files: vec![],
+    }
 }
 
 async fn append_assistant_reply(
@@ -1185,27 +1347,117 @@ fn session_in_workspace(s: &DshSessionSummary, ws: &DshWorkspaceInfo) -> bool {
     !ws_norm.is_empty() && (cwd_norm == ws_norm || cwd_norm.starts_with(&format!("{ws_norm}/")))
 }
 
-async fn resolve_dsh_session_id(
+struct ResolvedDshSession {
+    session_id: String,
+    cwd: Option<String>,
+}
+
+/// Merge explicitly synced DSH workspaces with unique working directories discovered from
+/// live/recent DSH main sessions so directories like `E:\wangzi` remain visible and addressable
+/// even when `workspace/follow` has not synced any workspace entries.
+pub(super) async fn effective_workspaces(
+    st: &BackendState,
+) -> (Vec<DshWorkspaceInfo>, Vec<DshSessionSummary>) {
+    let mut workspaces = st.dsh_bridge.workspaces_snapshot().await;
+    let mut seen: std::collections::HashSet<String> = workspaces
+        .iter()
+        .map(|w| normalize_workspace_key(&w.path))
+        .filter(|k| !k.is_empty())
+        .collect();
+
+    let mut sessions = if st.dsh_bridge.is_connected() {
+        tokio::time::timeout(Duration::from_secs(4), st.dsh_bridge.session_activity())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !s.is_subagent)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    sessions.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+
+    for s in &sessions {
+        let Some(cwd) = s.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        let key = normalize_workspace_key(cwd);
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        let name = cwd
+            .split(['/', '\\'])
+            .rfind(|seg| !seg.is_empty())
+            .unwrap_or(cwd)
+            .to_string();
+        workspaces.push(DshWorkspaceInfo::from_path(
+            format!("cwd:{key}"),
+            name,
+            cwd.to_string(),
+        ));
+    }
+
+    (workspaces, sessions)
+}
+
+async fn resolve_dsh_session(
     st: &BackendState,
     workspaces: &[DshWorkspaceInfo],
+    sessions: &[DshSessionSummary],
     workspace_hint: Option<&str>,
     session_hint: &str,
-) -> Option<String> {
+) -> Option<ResolvedDshSession> {
     let hint = session_hint.trim();
-    if hint.is_empty() || !st.dsh_bridge.is_connected() {
+    if hint.is_empty() {
         return None;
     }
-    let list = tokio::time::timeout(Duration::from_secs(6), st.dsh_bridge.session_list(usize::MAX))
+    // Support referencing a ChaoBot task ID (e.g. `t-105`) directly.
+    if let Some(task) = st
+        .state
+        .read()
         .await
-        .ok()?
-        .ok()?;
+        .tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(hint) && !t.archived)
+        .cloned()
+    {
+        if let Some(sid) = task.native_session_id.filter(|s| !s.trim().is_empty()) {
+            let cwd = (!task.working_dir.trim().is_empty()).then_some(task.working_dir);
+            return Some(ResolvedDshSession {
+                session_id: sid,
+                cwd,
+            });
+        }
+    }
+    if !st.dsh_bridge.is_connected() {
+        return None;
+    }
     let matched_ws = workspace_hint.and_then(|wh| match_workspace(workspaces, wh));
     let pool: Vec<&DshSessionSummary> = match matched_ws {
-        Some(ws) => list.iter().filter(|s| session_in_workspace(s, ws)).collect(),
-        None => list.iter().collect(),
+        Some(ws) => {
+            let scoped: Vec<&DshSessionSummary> = sessions
+                .iter()
+                .filter(|s| session_in_workspace(s, ws))
+                .collect();
+            if scoped.is_empty() {
+                sessions.iter().collect()
+            } else {
+                scoped
+            }
+        }
+        None => sessions.iter().collect(),
     };
     if let Some(exact) = pool.iter().find(|s| s.id.eq_ignore_ascii_case(hint)) {
-        return Some(exact.id.clone());
+        return Some(ResolvedDshSession {
+            session_id: exact.id.clone(),
+            cwd: exact.cwd.clone(),
+        });
     }
     let lower = hint.to_ascii_lowercase();
     let mut matches = pool
@@ -1215,47 +1467,156 @@ async fn resolve_dsh_session_id(
     if matches.next().is_some() {
         return None;
     }
-    Some(first.id.clone())
+    Some(ResolvedDshSession {
+        session_id: first.id.clone(),
+        cwd: first.cwd.clone(),
+    })
 }
 
-pub(super) async fn build_workspace_context_reply(
+async fn build_router_context(
+    st: &BackendState,
+    cfg: &StoredConfig,
+    current_user_msg_id: &str,
+    current_input: &str,
+) -> String {
+    let (workspaces, sessions) = effective_workspaces(st).await;
+    let mut lines = Vec::new();
+    let default_root = cfg.tools.default_repo_root.trim();
+    if !default_root.is_empty() {
+        lines.push(format!("默认工作目录: {default_root}"));
+    }
+    if !workspaces.is_empty() {
+        lines.push("可用工作目录:".to_string());
+        for ws in workspaces.iter().take(10) {
+            lines.push(format!("- {} ({})", ws.name, ws.path));
+        }
+    }
+    if !sessions.is_empty() {
+        lines.push("最近 DSH 会话:".to_string());
+        for s in sessions.iter().take(8) {
+            let state = if s.active { "运行中" } else { "空闲" };
+            let cwd = s.cwd.as_deref().unwrap_or("-");
+            lines.push(format!("- id={} title={} cwd={} [{}]", s.id, s.title, cwd, state));
+        }
+    }
+    let (recent_lines, recent_mentions_options) = {
+        let guard = st.state.read().await;
+        if !guard.tasks.is_empty() {
+            lines.push("最近任务:".to_string());
+            for t in guard.tasks.iter().filter(|t| !t.archived).take(5) {
+                let sid = t.native_session_id.as_deref().unwrap_or("-");
+                lines.push(format!(
+                    "- {} [{}] session={} title={} [{:?}]",
+                    t.id, t.project_name, sid, t.title, t.status
+                ));
+            }
+        }
+        let mut rlines = Vec::new();
+        let mut mentions = false;
+        if let Some(history) = guard.messages.get("chaobot") {
+            let recent: Vec<&ChatMessage> = history
+                .iter()
+                .rev()
+                .filter(|m| m.id != current_user_msg_id && (m.role == "user" || m.role == "assistant"))
+                .take(4)
+                .collect();
+            for m in recent.into_iter().rev() {
+                let snippet: String = m.content.chars().take(120).collect();
+                if snippet.contains("模型") || snippet.contains("权限") || snippet.contains("强度") {
+                    mentions = true;
+                }
+                rlines.push(format!("- {}: {}", m.role, snippet.replace('\n', " ")));
+            }
+        }
+        (rlines, mentions)
+    };
+    let lower_in = current_input.to_ascii_lowercase();
+    let wants_options_ctx = recent_mentions_options
+        || ["模型", "权限", "强度", "智能体", "替换", "换成", "切换", "改成", "hy4", "gpt", "glm", "claude", "deepseek", "workbuddy", "worker"]
+            .iter()
+            .any(|kw| lower_in.contains(kw));
+    if wants_options_ctx && st.dsh_bridge.is_connected() {
+        if let Ok(Ok(catalog)) = tokio::time::timeout(
+            Duration::from_millis(800),
+            st.dsh_bridge.fetch_options_catalog(),
+        )
+        .await
+        {
+            if !catalog.models.is_empty() {
+                let ids: Vec<&str> = catalog.models.iter().take(24).map(|m| m.id.as_str()).collect();
+                lines.push(format!("可用 DSH 模型: {}", ids.join(", ")));
+            }
+            if !catalog.permissions.is_empty() {
+                let perms: Vec<&str> = catalog.permissions.iter().map(|p| p.value.as_str()).collect();
+                lines.push(format!("可用 DSH 权限: {}", perms.join(", ")));
+            }
+        }
+    }
+    if !recent_lines.is_empty() {
+        lines.push("最近对话:".to_string());
+        lines.extend(recent_lines);
+    }
+    lines.join("\n")
+}
+
+pub(super) async fn fetch_workspace_context_markdown(
     st: &Arc<BackendState>,
     workspace_hint: Option<&str>,
     session_hint: Option<&str>,
     question: &str,
-) -> String {
+) -> Result<String, String> {
     let status = st.build_dsh_bridge_status().await;
     if !status.connected {
-        return format!(
+        return Err(format!(
             "当前 **DSH 桌面端尚未连接**，暂时无法读取工作区或会话内容。\n\n\
             请在 DSH Desktop 左侧「插件 → 添加插件」安装并启用 `{}`，连入 `{}` 后再试。",
             status.plugin_path_hint, status.bridge_url
-        );
+        ));
     }
 
-    let workspaces = st.dsh_bridge.workspaces_snapshot().await;
-    let sessions = match tokio::time::timeout(Duration::from_secs(6), st.dsh_bridge.session_activity())
-        .await
-    {
-        Ok(Ok(all)) => {
-            let mut main_sessions: Vec<DshSessionSummary> =
-                all.into_iter().filter(|s| !s.is_subagent).collect();
-            main_sessions.sort_by(|a, b| {
-                b.active
-                    .cmp(&a.active)
-                    .then_with(|| b.updated_at.cmp(&a.updated_at))
-            });
-            main_sessions
+    let (workspaces, sessions) = effective_workspaces(st).await;
+    // Allow reading a ChaoBot task by ID (e.g. `t-105`) directly.
+    let task_resolved_sid = if let Some(sh) = session_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let task_opt = st
+            .state
+            .read()
+            .await
+            .tasks
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(sh) && !t.archived)
+            .cloned();
+        if let Some(task) = task_opt {
+            if let Some(sid) = task.native_session_id.filter(|s| !s.trim().is_empty()) {
+                Some(sid)
+            } else {
+                let detail = st
+                    .state
+                    .read()
+                    .await
+                    .messages
+                    .get(&task.id)
+                    .and_then(|msgs| {
+                        msgs.iter()
+                            .rev()
+                            .find(|m| m.role == "assistant")
+                            .map(|m| m.content.clone())
+                    })
+                    .unwrap_or_else(|| task.last_output_preview.clone());
+                return Err(format!("### {} (`{}`)\n\n{}", task.title, task.id, detail));
+            }
+        } else {
+            None
         }
-        Ok(Err(err)) => return format!("读取 DSH 会话列表失败：{err}"),
-        Err(_) => return "读取 DSH 会话列表超时，请确认桌面端桥接响应正常。".into(),
+    } else {
+        None
     };
+    let effective_session_hint = task_resolved_sid.as_deref().or(session_hint);
 
     let matched_ws = workspace_hint.and_then(|h| match_workspace(&workspaces, h));
     let wants_single = ["最近一条", "最新一条", "最后一条", "刚才的"]
         .iter()
         .any(|kw| question.contains(kw));
-    let selected: Vec<&DshSessionSummary> = if let Some(sh) = session_hint.map(str::trim).filter(|s| !s.is_empty()) {
+    let selected: Vec<&DshSessionSummary> = if let Some(sh) = effective_session_hint.map(str::trim).filter(|s| !s.is_empty()) {
         let pool: Vec<&DshSessionSummary> = match matched_ws {
             Some(ws) => {
                 let scoped: Vec<&DshSessionSummary> =
@@ -1282,7 +1643,7 @@ pub(super) async fn build_workspace_context_reply(
                     let cwd = s.cwd.as_deref().unwrap_or("未指定目录");
                     out.push_str(&format!("- **{}** (`{}`) · `{}`\n", s.title, s.id, cwd));
                 }
-                return out;
+                return Err(out);
             }
             if matches.is_empty() {
                 let mut out = format!("没有找到与 `{sh}` 匹配的 DSH 会话。");
@@ -1292,7 +1653,7 @@ pub(super) async fn build_workspace_context_reply(
                         out.push_str(&format!("- **{}** (`{}`)\n", s.title, s.id));
                     }
                 }
-                return out;
+                return Err(out);
             }
             matches
         }
@@ -1322,7 +1683,7 @@ pub(super) async fn build_workspace_context_reply(
                     out.push_str(&format!("- **{}** · `{}`\n", ws.name, ws.path));
                 }
             }
-            return out;
+            return Err(out);
         }
         matches
     } else {
@@ -1331,7 +1692,7 @@ pub(super) async fn build_workspace_context_reply(
     };
 
     if selected.is_empty() {
-        return "DSH 桌面端当前还没有可读取的会话记录。".into();
+        return Err("DSH 桌面端当前还没有可读取的会话记录。".into());
     }
 
     let mut fetched: Vec<(&DshSessionSummary, String)> = Vec::new();
@@ -1345,10 +1706,10 @@ pub(super) async fn build_workspace_context_reply(
     }
 
     if fetched.is_empty() {
-        return format!(
+        return Err(format!(
             "读取 DSH 对话失败：{}",
             last_err.unwrap_or_else(|| "未知错误".into())
-        );
+        ));
     }
 
     let raw_markdown = if fetched.len() == 1 {
@@ -1381,6 +1742,20 @@ pub(super) async fn build_workspace_context_reply(
         out.trim_end().to_string()
     };
 
+    Ok(raw_markdown)
+}
+
+pub(super) async fn build_workspace_context_reply(
+    st: &Arc<BackendState>,
+    workspace_hint: Option<&str>,
+    session_hint: Option<&str>,
+    question: &str,
+) -> String {
+    let raw_markdown = match fetch_workspace_context_markdown(st, workspace_hint, session_hint, question).await {
+        Ok(md) => md,
+        Err(msg) => return msg,
+    };
+
     if is_raw_transcript_command(question) {
         return raw_markdown;
     }
@@ -1393,7 +1768,7 @@ pub(super) async fn build_workspace_context_reply(
     let synthesis_context = format!(
         "以下是刚从本机 DSH 桌面端实时读取的工作区与会话正文，请严格基于这些内容，用简洁清晰的中文回答用户问题（结论先行，不编造不存在的细节，必要时标注会话标题和 ID）：\n\n{raw_markdown}"
     );
-    match chat_with_supervisor(&cfg, &[], None, question, &synthesis_context).await {
+    match chat_with_supervisor(&cfg, None, &[], None, question, &synthesis_context).await {
         Ok(reply) if !reply.content.trim().is_empty() => reply.content,
         _ => raw_markdown,
     }
@@ -1422,7 +1797,25 @@ pub(super) async fn read_transcript(st: &BackendState, query: &str) -> Result<St
     Ok(format!("### {}\n\n{}", selected.title, transcript))
 }
 
-async fn build_running_sessions_reply(st: &Arc<BackendState>) -> String {
+fn session_matches_workspace_hint(
+    s: &DshSessionSummary,
+    matched_ws: Option<&DshWorkspaceInfo>,
+    hint: &str,
+) -> bool {
+    if let Some(ws) = matched_ws {
+        return session_in_workspace(s, ws);
+    }
+    let h = normalize_workspace_key(hint);
+    if h.is_empty() {
+        return true;
+    }
+    s.cwd.as_deref().is_some_and(|cwd| {
+        let norm = normalize_workspace_key(cwd);
+        norm == h || workspace_basename(cwd) == h || norm.contains(&h)
+    })
+}
+
+async fn build_running_sessions_reply(st: &Arc<BackendState>, workspace_hint: Option<&str>) -> String {
     let status = st.build_dsh_bridge_status().await;
     if !status.connected {
         return format!(
@@ -1434,23 +1827,41 @@ async fn build_running_sessions_reply(st: &Arc<BackendState>) -> String {
         );
     }
 
+    let hint = workspace_hint.map(str::trim).filter(|s| !s.is_empty());
+    let synced_workspaces = st.dsh_bridge.workspaces_snapshot().await;
+    let matched_ws = hint.and_then(|h| match_workspace(&synced_workspaces, h));
+
     match tokio::time::timeout(Duration::from_secs(6), st.dsh_bridge.session_activity()).await {
         Ok(Ok(all_sessions)) => {
+            let main_pool: Vec<&DshSessionSummary> = all_sessions
+                .iter()
+                .filter(|s| {
+                    !s.is_subagent
+                        && hint.is_none_or(|h| session_matches_workspace_hint(s, matched_ws, h))
+                })
+                .collect();
             let running: Vec<&DshSessionSummary> =
-                all_sessions.iter().filter(|s| s.active && !s.is_subagent).collect();
-            let running_subagents: Vec<&DshSessionSummary> =
-                all_sessions.iter().filter(|s| s.active && s.is_subagent).collect();
+                main_pool.iter().copied().filter(|s| s.active).collect();
+            let running_subagents: Vec<&DshSessionSummary> = all_sessions
+                .iter()
+                .filter(|s| {
+                    s.active
+                        && s.is_subagent
+                        && (hint.is_none()
+                            || running.iter().any(|p| Some(p.id.as_str()) == s.parent_session_id.as_deref()))
+                })
+                .collect();
+
+            let scope_label = hint
+                .map(|h| format!("目录 `{}` 下", matched_ws.map_or(h, |w| w.name.as_str())))
+                .unwrap_or_else(|| "当前 DSH 桌面端".to_string());
 
             if running.is_empty() && running_subagents.is_empty() {
-                let total_main = all_sessions.iter().filter(|s| !s.is_subagent).count();
+                let total_main = main_pool.len();
                 let mut msg = format!(
-                    "当前 DSH 桌面端**没有正在运行中的会话**（已连接，共发现 {total_main} 个空闲/历史会话）。"
+                    "{scope_label}**没有正在运行中的会话**（已连接，共发现 {total_main} 个空闲/历史会话）。"
                 );
-                let recent: Vec<&DshSessionSummary> = all_sessions
-                    .iter()
-                    .filter(|s| !s.is_subagent)
-                    .take(5)
-                    .collect();
+                let recent: Vec<&DshSessionSummary> = main_pool.into_iter().take(5).collect();
                 if !recent.is_empty() {
                     msg.push_str("\n\n最近会话：\n");
                     for s in recent {
@@ -1462,7 +1873,7 @@ async fn build_running_sessions_reply(st: &Arc<BackendState>) -> String {
             }
 
             let mut out = format!(
-                "当前 DSH 桌面端共有 **{}** 个运行中的会话{}：\n\n",
+                "{scope_label}共有 **{}** 个运行中的会话{}：\n\n",
                 running.len(),
                 if running_subagents.is_empty() {
                     String::new()
@@ -1495,7 +1906,7 @@ async fn build_running_sessions_reply(st: &Arc<BackendState>) -> String {
     }
 }
 
-async fn build_all_sessions_reply(st: &Arc<BackendState>) -> String {
+async fn build_all_sessions_reply(st: &Arc<BackendState>, workspace_hint: Option<&str>) -> String {
     let status = st.build_dsh_bridge_status().await;
     if !status.connected {
         return format!(
@@ -1504,43 +1915,459 @@ async fn build_all_sessions_reply(st: &Arc<BackendState>) -> String {
         );
     }
 
-    match tokio::time::timeout(Duration::from_secs(6), st.dsh_bridge.session_list(15)).await {
-        Ok(Ok(sessions)) => {
-            if sessions.is_empty() {
-                return "DSH 桌面端当前还没有任何会话记录。".into();
+    let hint = workspace_hint.map(str::trim).filter(|s| !s.is_empty());
+    let (all_workspaces, all_sessions) = effective_workspaces(st).await;
+    let matched_ws = hint.and_then(|h| match_workspace(&all_workspaces, h));
+    let filtered: Vec<&DshSessionSummary> = all_sessions
+        .iter()
+        .filter(|s| hint.is_none_or(|h| session_matches_workspace_hint(s, matched_ws, h)))
+        .take(15)
+        .collect();
+
+    if filtered.is_empty() {
+        if let Some(h) = hint {
+            let mut out = format!("目录 `{h}` 下当前没有 DSH 会话。");
+            if !all_workspaces.is_empty() {
+                out.push_str("\n\n当前可用目录：\n");
+                for ws in &all_workspaces {
+                    out.push_str(&format!("- **{}** · `{}`\n", ws.name, ws.path));
+                }
             }
-            let mut out = format!("DSH 桌面端最近 **{}** 个会话：\n\n", sessions.len());
-            out.push_str("点击侧栏中的 DSH 对话，或输入「查看 DSH 对话 会话ID」读取正文。\n\n");
-            for s in sessions {
-                let badge = if s.active { "🟢 运行中" } else { "⚪ 空闲" };
-                let cwd = s.cwd.as_deref().unwrap_or("未指定目录");
+            return out;
+        }
+        return "DSH 桌面端当前还没有任何会话记录。".into();
+    }
+
+    let mut out = if let Some(h) = hint {
+        let label = matched_ws
+            .map(|w| format!("`{}` (`{}`)", w.name, w.path))
+            .unwrap_or_else(|| format!("`{h}`"));
+        format!("目录 {label} 下共有 **{}** 个 DSH 会话：\n\n", filtered.len())
+    } else {
+        format!("DSH 桌面端最近 **{}** 个会话：\n\n", filtered.len())
+    };
+    out.push_str("可直接点名会话标题续跑，或输入「查看 DSH 对话 会话ID」读取正文。\n\n");
+    for s in filtered {
+        let badge = if s.active { "🟢 运行中" } else { "⚪ 空闲" };
+        let cwd = s.cwd.as_deref().unwrap_or("未指定目录");
+        out.push_str(&format!(
+            "- {badge} **{}** (`{}`) · `{}`\n",
+            s.title, s.id, cwd
+        ));
+    }
+    out
+}
+
+fn format_dsh_options_summary(opts: &DshOptions) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = opts.model.as_deref() {
+        let eff = opts
+            .reasoning_effort
+            .as_deref()
+            .map(|e| format!("（推理强度 {e}）"))
+            .unwrap_or_default();
+        parts.push(format!("模型 `{m}`{eff}"));
+    }
+    if let Some(p) = opts.permission.as_deref() {
+        parts.push(format!("权限 `{p}`"));
+    }
+    if let Some(enabled) = opts.agent_teams {
+        parts.push(format!("智能体团队 `{}`", if enabled { "开启" } else { "关闭" }));
+    }
+    parts.join(" · ")
+}
+
+async fn build_dsh_options_reply(st: &Arc<BackendState>, session_hint: Option<&str>) -> String {
+    let catalog = match st.dsh_bridge.fetch_options_catalog().await {
+        Ok(c) => c,
+        Err(err) => return err,
+    };
+    let mut out = String::from("DSH 桌面端当前可选配置如下：\n\n");
+
+    if catalog.models.is_empty() {
+        out.push_str("**模型**：暂未读取到可用模型列表。\n\n");
+    } else {
+        out.push_str(&format!("**可用模型（共 {} 个）与推理强度**：\n", catalog.models.len()));
+        for m in catalog.models.iter().take(18) {
+            let eff = if m.efforts.is_empty() {
+                "默认".to_string()
+            } else {
+                m.efforts.join(" / ")
+            };
+            out.push_str(&format!("- `{}`（{}）· 推理强度：{eff}\n", m.id, m.group));
+        }
+        if catalog.models.len() > 18 {
+            out.push_str(&format!("- ……其余 {} 个模型可直接报名称匹配\n", catalog.models.len() - 18));
+        }
+        out.push('\n');
+    }
+
+    if !catalog.permissions.is_empty() {
+        out.push_str("**文件与执行权限预设**：\n");
+        for p in &catalog.permissions {
+            let desc = p
+                .description
+                .as_deref()
+                .map(|d| format!(" — {d}"))
+                .unwrap_or_default();
+            out.push_str(&format!("- `{}`{desc}\n", p.value));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("**智能体团队（Agent Teams）**：支持 `开启` / `关闭`。\n");
+
+    if let Some(hint) = session_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let (workspaces, sessions) = effective_workspaces(st).await;
+        if let Some(resolved) = resolve_dsh_session(st, &workspaces, &sessions, None, hint).await {
+            if let Some(s) = sessions.iter().find(|s| s.id == resolved.session_id) {
+                let perm = s.permission_preset.as_deref().unwrap_or("默认");
                 out.push_str(&format!(
-                    "- {badge} **{}** (`{}`) · `{}`\n",
-                    s.title, s.id, cwd
+                    "\n当前会话「{}」（`{}`）权限预设：`{perm}`。\n",
+                    s.title, s.id
                 ));
             }
-            out
         }
-        Ok(Err(err)) => format!("读取 DSH 桌面端会话列表失败：{err}"),
-        Err(_) => "读取 DSH 桌面端会话列表超时。".into(),
     }
+
+    out.push_str("\n你可以直接一句话设置并执行，例如：「用 `auto/gpt-6-luna` 推理强度 high，权限 `workspace-write`，开启智能体团队，续跑调研本周末体育比赛：补充明天赛程」。");
+    out
+}
+
+pub(super) struct ToolExecOutcome {
+    pub text: String,
+    pub dispatched_task_id: Option<String>,
+    pub outbound_file: Option<std::path::PathBuf>,
+}
+
+impl ToolExecOutcome {
+    fn text(text: String) -> Self {
+        Self {
+            text,
+            dispatched_task_id: None,
+            outbound_file: None,
+        }
+    }
+}
+
+pub(super) async fn execute_supervisor_tool(
+    st: &Arc<BackendState>,
+    source: &'static str,
+    name: &str,
+    args: &Value,
+) -> ToolExecOutcome {
+    use zeroclaw_api::{Memory as _, MemoryCategory};
+
+    let opt_str = |k: &str| {
+        args[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    st.push_log(format!("INFO chaobot::tool — 主控调用工具 `{name}` (source={source})"))
+        .await;
+
+    match name {
+        "dsh_list_workspaces" => ToolExecOutcome::text(build_workspaces_reply(st).await),
+        "dsh_list_sessions" => {
+            let ws = opt_str("workspace");
+            let running_only = args["running_only"].as_bool().unwrap_or(false);
+            let text = if running_only {
+                build_running_sessions_reply(st, ws.as_deref()).await
+            } else {
+                build_all_sessions_reply(st, ws.as_deref()).await
+            };
+            ToolExecOutcome::text(text)
+        }
+        "dsh_read_session" => {
+            let session = opt_str("session");
+            let ws = opt_str("workspace");
+            let q = format!("查看 DSH 对话 {}", session.as_deref().unwrap_or("最近一条"));
+            let text = match fetch_workspace_context_markdown(st, ws.as_deref(), session.as_deref(), &q).await {
+                Ok(md) | Err(md) => md,
+            };
+            ToolExecOutcome::text(text)
+        }
+        "dsh_list_options" => {
+            let session = opt_str("session");
+            ToolExecOutcome::text(build_dsh_options_reply(st, session.as_deref()).await)
+        }
+        "dsh_configure_session" => {
+            let ws = opt_str("workspace");
+            let session = opt_str("session");
+            let raw_opts = crate::backend::routing::RouterDshOptions {
+                model: opt_str("model"),
+                reasoning_effort: opt_str("reasoning_effort"),
+                permission: opt_str("permission"),
+                agent_teams: args["agent_teams"].as_bool(),
+            };
+            if raw_opts.is_empty() {
+                return ToolExecOutcome::text(
+                    "未提供任何要修改的配置项（model / reasoning_effort / permission / agent_teams）。".into(),
+                );
+            }
+            ToolExecOutcome::text(
+                apply_dsh_session_options_reply(st, ws.as_deref(), session.as_deref(), &raw_opts)
+                    .await,
+            )
+        }
+        "dsh_dispatch_or_resume" => {
+            let Some(prompt) = opt_str("prompt") else {
+                return ToolExecOutcome::text("缺少 prompt 参数，未派单。".into());
+            };
+            let cfg = st.config.read().await.clone();
+            if let Some(msg) = maybe_intercept_high_risk(st, &cfg, "chaobot", &prompt).await {
+                return ToolExecOutcome::text(format!("高风险拦截：{msg}"));
+            }
+            if !st.dsh_bridge.is_connected() {
+                return ToolExecOutcome::text("还未派单。DSH 桌面端尚未连接。".into());
+            }
+            let ws_hint = opt_str("workspace");
+            let session_hint = opt_str("session");
+            let deliver_files = args["deliver_files_to_wecom"].as_bool().unwrap_or(false);
+            let raw_opts = crate::backend::routing::RouterDshOptions {
+                model: opt_str("model"),
+                reasoning_effort: opt_str("reasoning_effort"),
+                permission: opt_str("permission"),
+                agent_teams: args["agent_teams"].as_bool(),
+            };
+            let resolved_opts = if !raw_opts.is_empty() {
+                let catalog = match st.dsh_bridge.fetch_options_catalog().await {
+                    Ok(c) => c,
+                    Err(e) => return ToolExecOutcome::text(format!("还未派单。{e}")),
+                };
+                match catalog.resolve_options(
+                    raw_opts.model.as_deref(),
+                    raw_opts.reasoning_effort.as_deref(),
+                    raw_opts.permission.as_deref(),
+                    raw_opts.agent_teams,
+                ) {
+                    Ok(o) => Some(o),
+                    Err(e) => return ToolExecOutcome::text(format!("还未派单。{e}")),
+                }
+            } else {
+                None
+            };
+            let (workspaces, sessions) = effective_workspaces(st).await;
+            let resolved_session = match session_hint.as_deref() {
+                Some(h) => resolve_dsh_session(st, &workspaces, &sessions, ws_hint.as_deref(), h).await,
+                None => None,
+            };
+            if session_hint.is_some() && resolved_session.is_none() {
+                return ToolExecOutcome::text(
+                    "还未派单。未找到指定 DSH 会话，请先调用 dsh_list_sessions 确认会话 ID。".into(),
+                );
+            }
+            let (native_session_id, session_cwd) = match resolved_session {
+                Some(s) => (Some(s.session_id), s.cwd.filter(|c| !c.trim().is_empty())),
+                None => (None, None),
+            };
+            let resolved_title = native_session_id
+                .as_deref()
+                .and_then(|sid| sessions.iter().find(|s| s.id == sid).map(|s| s.title.clone()));
+            let repo_root = match resolve_repo_root(
+                &workspaces,
+                session_cwd.as_deref(),
+                ws_hint.as_deref(),
+                &prompt,
+                &cfg.tools.default_repo_root,
+            ) {
+                Ok(p) => p,
+                Err(e) => return ToolExecOutcome::text(e),
+            };
+            let polished = polish_dsh_prompt(&prompt, resolved_title.as_deref(), deliver_files);
+            let options_note = resolved_opts
+                .as_ref()
+                .map(format_dsh_options_summary)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("，配置：{s}"))
+                .unwrap_or_default();
+            let task = spawn_worker_task(
+                Arc::clone(st),
+                WorkerKind::Dsh,
+                polished,
+                repo_root,
+                native_session_id.is_none() && cfg.safety.isolate_worktrees_by_default,
+                native_session_id,
+                source,
+                resolved_opts,
+                deliver_files,
+            )
+            .await;
+            let session_note = if task.native_session_id.is_some() { "，续接原会话" } else { "" };
+            let file_note = if deliver_files { "，完成后自动回传文件" } else { "" };
+            ToolExecOutcome {
+                text: format!(
+                    "已真实派发给 DSH 桌面端：任务 `{}` · 工作区 `{}`{session_note}{options_note}{file_note}。",
+                    task.id, task.project_name
+                ),
+                dispatched_task_id: Some(task.id),
+                outbound_file: None,
+            }
+        }
+        "wecom_send_file" => {
+            let Some(fp) = opt_str("file_path") else {
+                return ToolExecOutcome::text("缺少 file_path 参数。".into());
+            };
+            let ws = opt_str("workspace");
+            match resolve_local_file_for_wecom(st, &fp, ws.as_deref()).await {
+                Ok(path) => ToolExecOutcome {
+                    text: format!("已加入企业微信文件发送队列：{}", path.display()),
+                    dispatched_task_id: None,
+                    outbound_file: Some(path),
+                },
+                Err(err) => ToolExecOutcome::text(err),
+            }
+        }
+        "memory_store" => {
+            let key = opt_str("key").unwrap_or_else(|| "note".into());
+            let content = opt_str("content").unwrap_or_default();
+            let cat = opt_str("category")
+                .as_deref()
+                .map(MemoryCategory::parse)
+                .unwrap_or(MemoryCategory::Core);
+            let text = match st.memory.store(&key, &content, cat, None).await {
+                Ok(id) if !id.is_empty() => format!("已保存长期记忆 ({id}): [{key}] {content}"),
+                Ok(_) => "记忆内容为空，未保存。".into(),
+                Err(e) => format!("保存记忆失败：{e}"),
+            };
+            ToolExecOutcome::text(text)
+        }
+        "memory_recall" => {
+            let query = opt_str("query").unwrap_or_default();
+            let limit = args["limit"].as_u64().unwrap_or(5) as usize;
+            let text = match st.memory.recall(&query, limit, None).await {
+                Ok(entries) if entries.is_empty() => "未检索到匹配的长期记忆。".into(),
+                Ok(entries) => entries
+                    .into_iter()
+                    .map(|e| format!("- [{}] {}: {}", e.category.as_str(), e.key, e.content))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Err(e) => format!("检索记忆失败：{e}"),
+            };
+            ToolExecOutcome::text(text)
+        }
+        "session_search" => {
+            let query = opt_str("query").unwrap_or_default();
+            let limit = args["limit"].as_u64().unwrap_or(6) as usize;
+            let text = match st.session_store.search(&query, None, limit) {
+                Ok(hits) if hits.is_empty() => "未检索到匹配的历史对话记录。".into(),
+                Ok(hits) => hits
+                    .into_iter()
+                    .map(|h| {
+                        let snippet: String = h.content.chars().take(160).collect();
+                        format!("- [{} {}] {}", h.session_id, h.role, snippet.replace('\n', " "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Err(e) => format!("检索历史对话失败：{e}"),
+            };
+            ToolExecOutcome::text(text)
+        }
+        other => ToolExecOutcome::text(format!("未知工具：{other}")),
+    }
+}
+
+async fn apply_dsh_session_options_reply(
+    st: &Arc<BackendState>,
+    workspace_hint: Option<&str>,
+    session_hint: Option<&str>,
+    raw_opts: &crate::backend::routing::RouterDshOptions,
+) -> String {
+    if !st.dsh_bridge.is_connected() {
+        return "DSH 桌面端尚未连接，无法修改会话设置。".into();
+    }
+    let catalog = match st.dsh_bridge.fetch_options_catalog().await {
+        Ok(c) => c,
+        Err(err) => return err,
+    };
+    let resolved_opts = match catalog.resolve_options(
+        raw_opts.model.as_deref(),
+        raw_opts.reasoning_effort.as_deref(),
+        raw_opts.permission.as_deref(),
+        raw_opts.agent_teams,
+    ) {
+        Ok(o) => o,
+        Err(err) => return err,
+    };
+    let (workspaces, sessions) = effective_workspaces(st).await;
+    let target = if let Some(hint) = session_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        resolve_dsh_session(st, &workspaces, &sessions, workspace_hint, hint).await
+    } else if let Some(wh) = workspace_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let matched_ws = match_workspace(&workspaces, wh);
+        sessions
+            .iter()
+            .find(|s| session_matches_workspace_hint(s, matched_ws, wh))
+            .map(|s| ResolvedDshSession {
+                session_id: s.id.clone(),
+                cwd: s.cwd.clone(),
+            })
+    } else {
+        sessions.first().map(|s| ResolvedDshSession {
+            session_id: s.id.clone(),
+            cwd: s.cwd.clone(),
+        })
+    };
+    let Some(target) = target else {
+        return "未找到要修改设置的 DSH 会话，请指明会话名称或先发起一个任务。".into();
+    };
+    if let Err(err) = st.dsh_bridge.apply_options(&target.session_id, &resolved_opts).await {
+        return format!("修改 DSH 会话 `{}` 设置失败：{err}", target.session_id);
+    }
+    let summary = format_dsh_options_summary(&resolved_opts);
+    format!("已为 DSH 会话 `{}` 应用设置：{summary}。", target.session_id)
 }
 
 async fn build_workspaces_reply(st: &Arc<BackendState>) -> String {
     let status = st.build_dsh_bridge_status().await;
+    let default_root = st.config.read().await.tools.default_repo_root.trim().to_string();
     if !status.connected {
-        return format!(
-            "当前 **DSH 桌面端尚未连接**，无法读取工作区列表。请确认桥接插件已连入 `{}`。",
+        let mut msg = format!(
+            "当前 **DSH 桌面端尚未连接**，无法读取实时工作区列表。请确认桥接插件已连入 `{}`。",
             status.bridge_url
         );
+        if !default_root.is_empty() {
+            msg.push_str(&format!("\n\n当前默认工作目录（设置）：`{default_root}`"));
+        }
+        return msg;
     }
-    if status.workspaces.is_empty() {
-        return "DSH 桌面端已连接，当前尚未同步到已打开的工作区目录。".into();
+    let (all_workspaces, _) = effective_workspaces(st).await;
+    let synced_count = status.workspaces.len();
+    let discovered: Vec<&DshWorkspaceInfo> = all_workspaces.iter().skip(synced_count).collect();
+
+    if all_workspaces.is_empty() && default_root.is_empty() {
+        return "DSH 桌面端已连接，当前尚未同步到工作区目录，也未在「设置 → DSH 桌面端」配置默认工作目录。".into();
     }
-    let mut out = format!("DSH 桌面端当前已同步 **{}** 个工作区：\n\n", status.workspaces.len());
-    for ws in &status.workspaces {
-        out.push_str(&format!("- **{}** · `{}`\n", ws.name, ws.path));
+
+    let mut out = String::new();
+    if !default_root.is_empty() {
+        out.push_str(&format!(
+            "默认工作目录（在「设置 → DSH 桌面端」配置）：`{default_root}`\n\n"
+        ));
     }
+    if !status.workspaces.is_empty() {
+        out.push_str(&format!(
+            "DSH 桌面端已同步 **{}** 个工作区：\n",
+            status.workspaces.len()
+        ));
+        for ws in &status.workspaces {
+            out.push_str(&format!("- **{}** · `{}`\n", ws.name, ws.path));
+        }
+        out.push('\n');
+    }
+    if !discovered.is_empty() {
+        out.push_str(&format!(
+            "从当前 DSH 会话中识别到 **{}** 个工作目录：\n",
+            discovered.len()
+        ));
+        for ws in &discovered {
+            out.push_str(&format!("- **{}** · `{}`\n", ws.name, ws.path));
+        }
+        out.push('\n');
+    }
+    out.push_str("直接在对话里说目录名或任务内容即可指挥 DSH（未指定目录时默认使用默认工作目录）。");
     out
 }
 
@@ -1582,24 +2409,19 @@ async fn build_dsh_status_reply(st: &Arc<BackendState>) -> String {
 
 async fn build_live_supervisor_context(st: &Arc<BackendState>) -> String {
     let status = st.build_dsh_bridge_status().await;
+    let default_root = st.config.read().await.tools.default_repo_root.trim().to_string();
     let mut lines = Vec::new();
+    if !default_root.is_empty() {
+        lines.push(format!("默认工作目录（设置）：{default_root}"));
+    }
     if status.connected {
+        let (all_workspaces, main_sessions) = effective_workspaces(st).await;
         lines.push(format!(
-            "DSH 桌面端：已连接（桥接地址 {}，已同步 {} 个工作区）",
-            status.bridge_url, status.workspace_count
+            "DSH 桌面端：已连接（桥接地址 {}，已同步 {} 个工作区，识别到 {} 个可用工作目录）",
+            status.bridge_url,
+            status.workspace_count,
+            all_workspaces.len()
         ));
-        let sessions = tokio::time::timeout(Duration::from_secs(3), st.dsh_bridge.session_activity())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let mut main_sessions: Vec<DshSessionSummary> =
-            sessions.into_iter().filter(|s| !s.is_subagent).collect();
-        main_sessions.sort_by(|a, b| {
-            b.active
-                .cmp(&a.active)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
 
         let running_count = main_sessions.iter().filter(|s| s.active).count();
         lines.push(format!(
@@ -1607,12 +2429,12 @@ async fn build_live_supervisor_context(st: &Arc<BackendState>) -> String {
             main_sessions.len()
         ));
 
-        if status.workspaces.is_empty() {
-            lines.push("已同步工作区：暂无".to_string());
+        if all_workspaces.is_empty() {
+            lines.push("可用工作目录：暂无".to_string());
         } else {
-            lines.push("已同步工作区及会话：".to_string());
-            for ws in &status.workspaces {
-                lines.push(format!("- 工作区 **{}** (`{}`)", ws.name, ws.path));
+            lines.push("可用工作目录及会话：".to_string());
+            for ws in &all_workspaces {
+                lines.push(format!("- 工作目录 **{}** (`{}`)", ws.name, ws.path));
                 let ws_sessions: Vec<&DshSessionSummary> = main_sessions
                     .iter()
                     .filter(|s| session_in_workspace(s, ws))
@@ -1635,11 +2457,11 @@ async fn build_live_supervisor_context(st: &Arc<BackendState>) -> String {
 
         let ungrouped: Vec<&DshSessionSummary> = main_sessions
             .iter()
-            .filter(|s| !status.workspaces.iter().any(|ws| session_in_workspace(s, ws)))
+            .filter(|s| !all_workspaces.iter().any(|ws| session_in_workspace(s, ws)))
             .take(5)
             .collect();
         if !ungrouped.is_empty() {
-            lines.push("- 其他/未归类工作区会话：".to_string());
+            lines.push("- 其他未指定目录会话：".to_string());
             for s in ungrouped {
                 let badge = if s.active { "运行中" } else { "空闲" };
                 lines.push(format!(
@@ -1662,14 +2484,20 @@ async fn build_live_supervisor_context(st: &Arc<BackendState>) -> String {
         lines.push("ChaoBot 派发任务记录：暂无。".to_string());
     } else {
         lines.push("ChaoBot 最近派发任务：".to_string());
-        for t in guard.tasks.iter().take(5) {
+        for t in guard.tasks.iter().filter(|t| !t.archived).take(5) {
             let sid = t
                 .native_session_id
                 .as_deref()
                 .map(|id| format!(" session={id}"))
                 .unwrap_or_default();
+            let preview = t.last_output_preview.trim();
+            let preview_note = if preview.is_empty() {
+                String::new()
+            } else {
+                format!(" | 摘要: {}", preview.chars().take(80).collect::<String>())
+            };
             lines.push(format!(
-                "- {} [{}] (DSH 桌面端{sid}): {} [{:?}]",
+                "- {} [{}] (DSH 桌面端{sid}): {} [{:?}]{preview_note}",
                 t.id, t.project_name, t.title, t.status
             ));
         }
@@ -1687,6 +2515,238 @@ pub(super) struct DispatchTaskBody {
     repo_root: Option<String>,
     isolate_worktree: Option<bool>,
     native_session_id: Option<String>,
+}
+
+/// Clean and polish a prompt before handing it to DSH Desktop:
+/// 1) Strip channel-layer WeCom delivery clauses so DSH never tries to invoke a WeCom plugin.
+/// 2) Replace internal ChaoBot task IDs (e.g. `t-106`) when resuming a DSH session that has its own context.
+/// 3) When ChaoBot will deliver generated files to WeCom natively, append a concise file-path contract.
+pub(super) fn polish_dsh_prompt(
+    raw_prompt: &str,
+    resolved_session_title: Option<&str>,
+    deliver_files_to_wecom: bool,
+) -> String {
+    let mut cleaned = raw_prompt.trim().to_string();
+    for phrase in [
+        "并发送到企业微信给我",
+        "并发到企业微信给我",
+        "并发送给企业微信",
+        "发送到企业微信给我",
+        "发给我企业微信上面",
+        "发给我企业微信上",
+        "发给我企业微信",
+        "发到企业微信上面",
+        "发到企业微信上",
+        "发送到企业微信",
+        "发到企业微信",
+        "发给我企微上",
+        "发给我企微",
+        "发送到企微",
+        "发到企微",
+    ] {
+        cleaned = cleaned.replace(phrase, "");
+    }
+    if let Some(title) = resolved_session_title.map(str::trim).filter(|s| !s.is_empty()) {
+        // Strip ChaoBot-only `t-NNN` / `T-NNN` / `TNNN` internal references when DSH already holds the session.
+        let mut out = String::with_capacity(cleaned.len());
+        let bytes = cleaned.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(bytes[i], b't' | b'T') {
+                let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let mut j = i + 1;
+                if j < bytes.len() && bytes[j] == b'-' {
+                    j += 1;
+                }
+                let digits_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let right_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+                if left_ok && right_ok && j >= digits_start + 2 {
+                    out.push_str(&format!("本会话（{title}）"));
+                    i = j;
+                    continue;
+                }
+            }
+            let ch = cleaned[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        cleaned = out;
+    }
+    cleaned = cleaned
+        .trim()
+        .trim_end_matches(['，', ',', '、', '并'])
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        cleaned = raw_prompt.trim().to_string();
+    }
+    if deliver_files_to_wecom {
+        cleaned.push_str(
+            "\n\n[执行约定] 请直接在当前工作目录生成目标文件。不要调用任何企业微信或外部发送插件，也不要输出 ACTION-CARD。完成后请在回复最后一行严格按格式注明「产出文件：<文件绝对路径>」，并附简短摘要。",
+        );
+    }
+    cleaned
+}
+
+/// Remove DSH-client-only `action-card` fenced JSON blocks and WeCom-connector nag lines
+/// so WeCom and desktop chat stay clean.
+pub(super) fn strip_dsh_action_cards(raw: &str) -> String {
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut in_action_card = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !in_action_card && (lower.starts_with("```action-card") || lower.starts_with("```action_card")) {
+            in_action_card = true;
+            continue;
+        }
+        if in_action_card {
+            if trimmed.starts_with("```") {
+                in_action_card = false;
+            }
+            continue;
+        }
+        if trimmed.contains("尚未安装企业微信连接器")
+            || (trimmed.contains("enable_official_plugin") && trimmed.contains("WeCom"))
+        {
+            continue;
+        }
+        out_lines.push(line);
+    }
+    out_lines.join("\n").trim().to_string()
+}
+
+fn is_safe_outbound_file(path: &std::path::Path, data_dir: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 20 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(canon_file) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if let Ok(canon_data) = std::fs::canonicalize(data_dir) {
+        if canon_file.starts_with(&canon_data) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract generated file paths from a DSH reply (`产出文件：<path>` or referenced filenames existing on disk).
+pub(super) fn extract_output_files(
+    reply: &str,
+    working_dir: &str,
+    data_dir: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let try_push = |candidate: std::path::PathBuf,
+                    found: &mut Vec<std::path::PathBuf>,
+                    seen: &mut std::collections::HashSet<String>| {
+        if is_safe_outbound_file(&candidate, data_dir) {
+            let key = candidate.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                found.push(candidate);
+            }
+        }
+    };
+
+    // 1) Explicit `产出文件：<path>` contract lines take highest priority.
+    for line in reply.lines() {
+        let trimmed = line.trim();
+        for prefix in ["产出文件：", "产出文件:", "输出文件：", "输出文件:", "文件路径：", "文件路径:"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let raw_path = rest.trim().trim_matches(|c: char| {
+                    matches!(c, '`' | '"' | '\'' | '<' | '>' | '「' | '」' | '《' | '》' | '。')
+                });
+                if !raw_path.is_empty() {
+                    let p = std::path::PathBuf::from(raw_path);
+                    if p.is_absolute() {
+                        try_push(p, &mut found, &mut seen);
+                    } else if !working_dir.trim().is_empty() {
+                        try_push(std::path::Path::new(working_dir).join(p), &mut found, &mut seen);
+                    }
+                }
+            }
+        }
+    }
+    if !found.is_empty() {
+        return found;
+    }
+
+    // 2) Fallback: scan tokens/code spans with common document/image extensions inside `working_dir`.
+    const EXTS: &[&str] = &[
+        ".md", ".txt", ".pdf", ".docx", ".xlsx", ".csv", ".zip", ".json", ".png", ".jpg", ".jpeg",
+        ".webp", ".html",
+    ];
+    for token in reply.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '，' | ',' | '。' | '；' | ';'
+            )
+    }) {
+        let tok = token.trim_matches(|c: char| matches!(c, '*' | ':' | '：'));
+        if tok.len() < 4 || tok.starts_with("http://") || tok.starts_with("https://") {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if !EXTS.iter().any(|ext| lower.ends_with(ext)) {
+            continue;
+        }
+        let p = std::path::PathBuf::from(tok);
+        if p.is_absolute() {
+            try_push(p, &mut found, &mut seen);
+        } else if !working_dir.trim().is_empty() {
+            try_push(std::path::Path::new(working_dir).join(p), &mut found, &mut seen);
+        }
+    }
+    found
+}
+
+async fn resolve_local_file_for_wecom(
+    st: &BackendState,
+    raw_file: &str,
+    workspace_hint: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_file.trim().trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '「' | '」'));
+    if trimmed.is_empty() {
+        return Err("请提供要发送的文件路径或文件名。".into());
+    }
+    let direct = std::path::PathBuf::from(trimmed);
+    if direct.is_absolute() {
+        return if is_safe_outbound_file(&direct, &st.data_dir) {
+            Ok(direct)
+        } else {
+            Err(format!("无法发送文件 `{trimmed}`（文件不存在、超过 20MB 或位于受保护目录）。"))
+        };
+    }
+    let (workspaces, _) = effective_workspaces(st).await;
+    let mut search_dirs: Vec<String> = Vec::new();
+    if let Some(wh) = workspace_hint {
+        if let Some(ws) = match_workspace(&workspaces, wh) {
+            search_dirs.push(ws.path.clone());
+        }
+    }
+    let default_root = st.config.read().await.tools.default_repo_root.trim().to_string();
+    if !default_root.is_empty() {
+        search_dirs.push(default_root);
+    }
+    for ws in workspaces {
+        search_dirs.push(ws.path);
+    }
+    for dir in search_dirs {
+        let cand = std::path::Path::new(&dir).join(trimmed);
+        if is_safe_outbound_file(&cand, &st.data_dir) {
+            return Ok(cand);
+        }
+    }
+    Err(format!("在已配置工作目录中未找到可发送的文件 `{trimmed}`。"))
 }
 
 pub(super) async fn post_dispatch_task(
@@ -1714,11 +2774,13 @@ pub(super) async fn post_dispatch_task(
         body.native_session_id,
         "desktop",
         body.dsh_options,
+        false,
     )
     .await;
     Json(task).into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_worker_task(
     st: Arc<BackendState>,
     worker: WorkerKind,
@@ -1728,6 +2790,7 @@ async fn spawn_worker_task(
     native_session_id: Option<String>,
     source: &str,
     options: Option<DshOptions>,
+    deliver_files_to_wecom: bool,
 ) -> WorkerTask {
     let id = {
         let mut guard = st.state.write().await;
@@ -1782,6 +2845,8 @@ async fn spawn_worker_task(
                 .unwrap_or_default()
         )]),
         error_message: None,
+        deliver_files_to_wecom,
+        output_files: Vec::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1875,6 +2940,13 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
     match res {
         Ok(out) => {
             let (diff_summary, diff_patch) = collect_git_diff(&task.working_dir).await;
+            let detected_files = extract_output_files(&out.reply, &task.working_dir, &st.data_dir);
+            let clean_reply = strip_dsh_action_cards(&out.reply);
+            let final_reply = if clean_reply.is_empty() {
+                out.reply.clone()
+            } else {
+                clean_reply
+            };
             task.native_session_id = Some(out.session_id.clone());
             task.status = TaskStatus::Completed;
             task.unread = true;
@@ -1882,8 +2954,11 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
             task.diff_summary = diff_summary.clone();
             task.diff_patch = diff_patch;
             task.terminal_tail = Some(out.terminal_tail);
-            task.last_output_preview = out
-                .reply
+            task.output_files = detected_files
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            task.last_output_preview = final_reply
                 .lines()
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("执行完成")
@@ -1897,7 +2972,7 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
                 session_id: task.id.clone(),
                 role: "assistant".into(),
                 source: None,
-                content: out.reply.clone(),
+                content: final_reply.clone(),
                 thinking: out.thinking,
                 created_at: Utc::now().to_rfc3339(),
                 streaming: None,
@@ -1940,7 +3015,7 @@ async fn run_worker_in_background(st: Arc<BackendState>, mut task: WorkerTask, p
                 "chaobot",
                 format!(
                     "任务 `{}`（工作区 `{}`）已完成{diff_note}。\n\n{}",
-                    task.id, task.project_name, out.reply
+                    task.id, task.project_name, final_reply
                 ),
                 None,
                 Some(task.id.clone()),

@@ -76,14 +76,14 @@ jobs:
           - **Linux (x64)**：下载 `.AppImage`、`.deb` 或 `.rpm`
           - **纯静态 Web 产物**：下载 `chaobot-web-static-{tag}.zip`
 
-          ### 企业微信控制 DSH 测试
-          - 在企业微信发送「派单：在 demo 工作区补单测」，将 demo 换成你的工作区名。目标不明确时，5 分钟内回复编号即可选择工作区。
-          - 发送「进度」查状态，发送「结果」取回回复。任务完成后发「继续：列出测试结果」，验证 DSH 沿用原会话。
-          - 请留意审批提醒、子智能体运行期间的任务状态，以及主智能体最终回复是否回到原聊天。主动推送需要企业微信授权。
-          - 桌面端按工作区展开会话，隐藏归档项，分开显示用户与助手消息。输入框可设置模型、推理强度、权限和智能体团队。
+          ### 本次核心能力
+          - **精简 ZeroClaw 底座集成**：复用 5 个精简核心 crate（LLM Provider、SQLite FTS5 长期记忆、会话持久化与自动压缩、工具调用解析），统一单一 Cargo 工作区构建。
+          - **全对话控制 DSH 桌面端**：支持查目录、按目录过滤会话、实时查询/修改模型、推理强度、文件权限与智能体团队，以及语音错词容错与多轮追问执行。
+          - **企业微信原生文件回传**：支持自动润色发给 DSH 的提示词、清理 `ACTION-CARD`，并将产出文件或本机已有文件原生分片上传回传到企业微信。
+          - **验收提示词手册**：详见仓库内 `docs/TEST_PROMPTS.md`。
 
           ### 测试前准备
-          从系统托盘退出旧版，避免端口冲突。确认 DSH 桌面端桥接已连接。建议将企业微信白名单设为自己的 UserID，再启用机器人。测试期间请保持 ChaoBot 运行，重启会清空待发消息和最近任务关联。
+          从系统托盘退出旧版，避免端口冲突。确认 DSH 桌面端桥接已连接，并在「设置 → DSH 桌面端」配置好第一工作目录。建议将企业微信白名单设为自己的 UserID，再启用机器人。
           """)
           with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
               f.write(notes)
@@ -141,18 +141,17 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./desktop/src-tauri -> target"
+          workspaces: ". -> target"
 
       - name: Install frontend dependencies
         working-directory: desktop
         run: npm ci
 
-      - name: Run desktop backend tests
+      - name: Run workspace backend tests
         if: matrix.platform == 'ubuntu-22.04'
-        working-directory: desktop/src-tauri
         run: |
-          npm --prefix .. run build
-          cargo test --release --lib --locked
+          npm --prefix desktop run build
+          cargo test --workspace --lib --locked
 
       - name: Build and upload Tauri 2 bundles
         uses: tauri-apps/tauri-action@v1
@@ -170,10 +169,14 @@ jobs:
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
         shell: pwsh
         run: |
-          $src = "desktop/src-tauri/target/release/chaobot-desktop.exe"
-          $dst = "desktop/ChaoBot_$($env:TAG)_x64-portable.exe"
-          if (-not (Test-Path $src)) {
-            throw "Expected standalone binary not found at $src"
+          $candidates = @(
+            "target/release/chaobot-desktop.exe",
+            "desktop/src-tauri/target/release/chaobot-desktop.exe"
+          )
+          $src = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $src) {
+            throw "Expected standalone binary not found in: $($candidates -join ', ')"
           }
+          $dst = "desktop/ChaoBot_$($env:TAG)_x64-portable.exe"
           Copy-Item -Force $src $dst
           gh release upload $env:TAG $dst --clobber

@@ -3,9 +3,11 @@ use super::models::{
 };
 use super::server::{handle_master_message, MasterMessageInput};
 use super::state::BackendState;
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -16,8 +18,75 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 use uuid::Uuid;
 
 const URL: &str = "wss://openws.work.weixin.qq.com";
+const UPLOAD_CHUNK_BYTES: usize = 512 * 1024;
+const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Result<T> = std::result::Result<T, &'static str>;
+
+/// Pure-Rust RFC 1321 MD5 hex digest for WeCom `aibot_upload_media_init` integrity checks.
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 async fn send(ws: &mut Socket, value: Value) -> Result<()> {
     timeout(
@@ -148,13 +217,195 @@ fn response(req: &str, stream: &str, content: &str, finish: bool) -> Value {
            "body":{"msgtype":"stream","stream":{"id":stream,"content":bounded,"finish":finish}}})
 }
 
+struct FileUploadRequest {
+    chat_id: String,
+    chat_type: u8,
+    path: PathBuf,
+}
+
+enum UploadPhase {
+    Init,
+    Chunk { upload_id: String, index: usize },
+    Finish { upload_id: String },
+    SendMsg { media_id: String },
+}
+
+struct FileUploadJob {
+    chat_id: String,
+    chat_type: u8,
+    path: PathBuf,
+    filename: String,
+    media_type: &'static str,
+    total_size: usize,
+    md5: String,
+    chunks: Vec<String>,
+    phase: UploadPhase,
+    in_flight: Option<(String, Instant)>,
+    attempts: u8,
+}
+
+impl FileUploadJob {
+    fn from_path(chat_id: String, chat_type: u8, path: &Path) -> std::result::Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
+        if bytes.is_empty() {
+            return Err("文件内容为空，无法上传企业微信。".into());
+        }
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err("文件超过企业微信 20MB 上传上限。".into());
+        }
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let lower_name = filename.to_ascii_lowercase();
+        let media_type = if bytes.len() <= 2 * 1024 * 1024
+            && [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                .iter()
+                .any(|ext| lower_name.ends_with(ext))
+        {
+            "image"
+        } else {
+            "file"
+        };
+        let md5 = md5_hex(&bytes);
+        let chunks: Vec<String> = bytes
+            .chunks(UPLOAD_CHUNK_BYTES)
+            .map(|c| base64::engine::general_purpose::STANDARD.encode(c))
+            .collect();
+        if chunks.len() > 100 {
+            return Err("文件分片数超过企业微信 100 片限制。".into());
+        }
+        Ok(Self {
+            chat_id,
+            chat_type,
+            path: path.to_path_buf(),
+            filename,
+            media_type,
+            total_size: bytes.len(),
+            md5,
+            chunks,
+            phase: UploadPhase::Init,
+            in_flight: None,
+            attempts: 0,
+        })
+    }
+
+    fn build_frame(&mut self) -> Value {
+        let req = Uuid::new_v4().simple().to_string();
+        self.in_flight = Some((req.clone(), Instant::now()));
+        self.attempts += 1;
+        match &self.phase {
+            UploadPhase::Init => json!({
+                "cmd": "aibot_upload_media_init",
+                "headers": { "req_id": req },
+                "body": {
+                    "type": self.media_type,
+                    "filename": self.filename,
+                    "total_size": self.total_size,
+                    "total_chunks": self.chunks.len(),
+                    "md5": self.md5,
+                }
+            }),
+            UploadPhase::Chunk { upload_id, index } => json!({
+                "cmd": "aibot_upload_media_chunk",
+                "headers": { "req_id": req },
+                "body": {
+                    "upload_id": upload_id,
+                    "chunk_index": *index,
+                    "base64_data": self.chunks[*index],
+                }
+            }),
+            UploadPhase::Finish { upload_id } => json!({
+                "cmd": "aibot_upload_media_finish",
+                "headers": { "req_id": req },
+                "body": { "upload_id": upload_id }
+            }),
+            UploadPhase::SendMsg { media_id } => {
+                if self.media_type == "image" {
+                    json!({
+                        "cmd": "aibot_send_msg",
+                        "headers": { "req_id": req },
+                        "body": {
+                            "chatid": self.chat_id,
+                            "chat_type": self.chat_type,
+                            "msgtype": "image",
+                            "image": { "media_id": media_id }
+                        }
+                    })
+                } else {
+                    json!({
+                        "cmd": "aibot_send_msg",
+                        "headers": { "req_id": req },
+                        "body": {
+                            "chatid": self.chat_id,
+                            "chat_type": self.chat_type,
+                            "msgtype": "file",
+                            "file": { "media_id": media_id }
+                        }
+                    })
+                }
+            }
+        }
+    }
+
+    fn on_ack(&mut self, frame: &Value) -> std::result::Result<bool, String> {
+        self.in_flight = None;
+        self.attempts = 0;
+        let code = frame["errcode"].as_i64().unwrap_or(-1);
+        if code != 0 {
+            let errmsg = frame["errmsg"].as_str().unwrap_or("unknown");
+            return Err(format!("企微接口返回错误 ({code}: {errmsg})"));
+        }
+        match &self.phase {
+            UploadPhase::Init => {
+                let upload_id = frame["body"]["upload_id"]
+                    .as_str()
+                    .or_else(|| frame["upload_id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "企微未返回 upload_id".to_string())?
+                    .to_string();
+                self.phase = UploadPhase::Chunk { upload_id, index: 0 };
+                Ok(false)
+            }
+            UploadPhase::Chunk { upload_id, index } => {
+                let next = index + 1;
+                if next < self.chunks.len() {
+                    self.phase = UploadPhase::Chunk {
+                        upload_id: upload_id.clone(),
+                        index: next,
+                    };
+                } else {
+                    self.phase = UploadPhase::Finish {
+                        upload_id: upload_id.clone(),
+                    };
+                }
+                Ok(false)
+            }
+            UploadPhase::Finish { .. } => {
+                let media_id = frame["body"]["media_id"]
+                    .as_str()
+                    .or_else(|| frame["media_id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "企微未返回 media_id".to_string())?
+                    .to_string();
+                self.phase = UploadPhase::SendMsg { media_id };
+                Ok(false)
+            }
+            UploadPhase::SendMsg { .. } => Ok(true),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ConversationState {
     seen: VecDeque<String>,
-    jobs: JoinSet<(Value, Option<(String, Delivery)>)>,
+    jobs: JoinSet<(Value, Option<(String, Delivery)>, Vec<FileUploadRequest>)>,
     chats: HashMap<(u8, String, String), Arc<Mutex<ChatContext>>>,
     // Retain destination and unacknowledged chunks across socket reconnects.
     deliveries: HashMap<String, Delivery>,
+    file_uploads: VecDeque<FileUploadJob>,
 }
 
 #[derive(Default)]
@@ -178,6 +429,7 @@ struct Delivery {
     in_flight: Option<(String, Instant)>,
     attempts: u8,
     blocker: Option<String>,
+    files_queued: bool,
 }
 
 impl Delivery {
@@ -191,6 +443,7 @@ impl Delivery {
             in_flight: None,
             attempts: 0,
             blocker: None,
+            files_queued: false,
         }
     }
 
@@ -240,8 +493,106 @@ impl ConversationState {
         });
     }
 
+    async fn enqueue_file(&mut self, st: &BackendState, req: FileUploadRequest) {
+        match FileUploadJob::from_path(req.chat_id, req.chat_type, &req.path) {
+            Ok(job) => self.file_uploads.push_back(job),
+            Err(err) => {
+                st.push_log(format!(
+                    "WARN 企业微信准备上传文件 {} 失败：{err}",
+                    req.path.display()
+                ))
+                .await;
+            }
+        }
+    }
+
+    async fn handle_upload_ack(
+        &mut self,
+        st: &BackendState,
+        ws: &mut Socket,
+        req: &str,
+        frame: &Value,
+    ) -> Result<bool> {
+        let matches_front = self
+            .file_uploads
+            .front()
+            .and_then(|j| j.in_flight.as_ref())
+            .is_some_and(|(id, _)| id == req);
+        if !matches_front {
+            return Ok(false);
+        }
+        let outcome = self.file_uploads.front_mut().unwrap().on_ack(frame);
+        match outcome {
+            Ok(true) => {
+                if let Some(done) = self.file_uploads.pop_front() {
+                    st.push_log(format!(
+                        "INFO 企业微信原生文件发送成功：{} ({})",
+                        done.filename,
+                        done.path.display()
+                    ))
+                    .await;
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if let Some(failed) = self.file_uploads.pop_front() {
+                    st.push_log(format!(
+                        "WARN 企业微信文件 {} 上传失败：{err}",
+                        failed.filename
+                    ))
+                    .await;
+                    let notice_req = Uuid::new_v4().simple().to_string();
+                    let _ = send(
+                        ws,
+                        json!({
+                            "cmd": "aibot_send_msg",
+                            "headers": { "req_id": notice_req },
+                            "body": {
+                                "chatid": failed.chat_id,
+                                "chat_type": failed.chat_type,
+                                "msgtype": "markdown",
+                                "markdown": {
+                                    "content": format!("文件 `{}` 发送到企业微信失败（{err}），本机路径：`{}`", failed.filename, failed.path.display())
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            }
+        }
+        self.flush_file_uploads(st, ws).await?;
+        Ok(true)
+    }
+
+    async fn flush_file_uploads(&mut self, st: &BackendState, ws: &mut Socket) -> Result<()> {
+        while let Some(job) = self.file_uploads.front_mut() {
+            if job
+                .in_flight
+                .as_ref()
+                .is_some_and(|(_, sent)| sent.elapsed() < Duration::from_secs(20))
+            {
+                break;
+            }
+            if job.attempts >= 3 {
+                let failed = self.file_uploads.pop_front().unwrap();
+                st.push_log(format!(
+                    "WARN 企业微信文件 {} 上传超时重试耗尽，已放弃",
+                    failed.filename
+                ))
+                .await;
+                continue;
+            }
+            let frame = job.build_frame();
+            send(ws, frame).await?;
+            break;
+        }
+        Ok(())
+    }
+
     async fn flush(&mut self, st: &BackendState, ws: &mut Socket) -> Result<()> {
         let mut failed = Vec::new();
+        let mut newly_queued_files: Vec<FileUploadRequest> = Vec::new();
         for (key, delivery) in &mut self.deliveries {
             let task = delivery.task_id.clone();
             if delivery
@@ -274,6 +625,20 @@ impl ConversationState {
                 {
                     delivery.blocker = None;
                     delivery.queue(reply);
+                    if !delivery.files_queued {
+                        if let Some(active) = state.tasks.iter().find(|t| t.id == task) {
+                            if active.deliver_files_to_wecom && !active.output_files.is_empty() {
+                                delivery.files_queued = true;
+                                for p in &active.output_files {
+                                    newly_queued_files.push(FileUploadRequest {
+                                        chat_id: delivery.chat_id.clone(),
+                                        chat_type: delivery.chat_type,
+                                        path: PathBuf::from(p),
+                                    });
+                                }
+                            }
+                        }
+                    }
                 } else if let Some(active) = state.tasks.iter().find(|t| t.id == task) {
                     delivery.queue_status(&task, active.status, &active.updated_at);
                 }
@@ -291,6 +656,10 @@ impl ConversationState {
             ))
             .await;
         }
+        for req in newly_queued_files {
+            self.enqueue_file(st, req).await;
+        }
+        self.flush_file_uploads(st, ws).await?;
         Ok(())
     }
 }
@@ -329,22 +698,22 @@ async fn answer(
     st: Arc<BackendState>,
     msg: &Incoming,
     context: &mut ChatContext,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Vec<PathBuf>) {
     if msg.content.is_empty() {
-        return ("请发送文字消息。".into(), None);
+        return ("请发送文字消息。".into(), None, Vec::new());
     }
     if matches!(msg.content.as_str(), "帮助" | "怎么派单" | "DSH 帮助") {
-        return ("派单：在 demo 工作区补单测\n进度 — 查看最近任务\n结果 — 取回最近一次回复\n继续：列出测试结果 — 在原会话追问".into(), None);
+        return ("派单：在 demo 工作区补单测\n进度 — 查看最近任务\n结果 — 取回最近一次回复\n继续：列出测试结果 — 在原会话追问".into(), None, Vec::new());
     }
     let mut content = msg.content.clone();
     let mut repo_root = None;
     if let Some(pending) = context.pending.take() {
         if matches!(content.as_str(), "取消" | "算了" | "不用了") {
-            return ("已取消，本次没有派单。".into(), None);
+            return ("已取消，本次没有派单。".into(), None, Vec::new());
         }
         if content.chars().all(|c| c.is_ascii_digit()) {
             if pending.created.elapsed() > Duration::from_secs(300) {
-                return ("工作区选择已过期，请重新发送任务。".into(), None);
+                return ("工作区选择已过期，请重新发送任务。".into(), None, Vec::new());
             }
             let index = content.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
             let Some(selected) = index.and_then(|i| pending.choices.get(i)) else {
@@ -352,14 +721,21 @@ async fn answer(
                 return (
                     "编号不在列表里，请回复列表中的编号或「取消」。".into(),
                     None,
+                    Vec::new(),
                 );
             };
-            let workspaces = st.dsh_bridge.workspaces_snapshot().await;
-            if !workspaces
+            let cached = st.dsh_bridge.workspaces_snapshot().await;
+            let mut still_valid = cached
                 .iter()
-                .any(|w| w.id == selected.id && w.path == selected.path)
-            {
-                return ("工作区已变更，未派单。请重新发送任务。".into(), None);
+                .any(|w| w.id == selected.id && w.path == selected.path);
+            if !still_valid {
+                let (all, _) = super::server::effective_workspaces(&st).await;
+                still_valid = all
+                    .iter()
+                    .any(|w| w.id == selected.id && w.path == selected.path);
+            }
+            if !still_valid {
+                return ("工作区已变更，未派单。请重新发送任务。".into(), None, Vec::new());
             }
             content = pending.prompt;
             repo_root = Some(selected.path.clone());
@@ -382,32 +758,73 @@ async fn answer(
             .and_then(|n| n.trim().parse::<usize>().ok()),
     };
     let outcome = if status_query || result_query.is_some() || followup.is_some() {
-        let Some((id, first)) = context.recent.as_ref() else {
-            return (
-                "当前聊天还没有你的 DSH 任务。发送「派单：任务内容」即可开始。".into(),
-                None,
-            );
+        let recent_target = if let Some((id, first)) = context.recent.as_ref() {
+            Some((id.clone(), *first))
+        } else if msg.chat_type == 1 {
+            // In private DM only, fall back to the latest non-archived task across restarts/desktop.
+            let archived = st.dsh_bridge.archived_session_ids().await;
+            let state = st.state.read().await;
+            state
+                .tasks
+                .iter()
+                .find(|task| {
+                    !task.archived
+                        && !task
+                            .native_session_id
+                            .as_ref()
+                            .is_some_and(|sid| archived.contains(sid))
+                })
+                .map(|task| (task.id.clone(), 0))
+        } else {
+            None
         };
-        if status_query || result_query.is_some() {
+        if let Some(prompt) = followup {
+            if prompt.is_empty() {
+                return ("请在「继续：」后面写上要追问的内容。".into(), None, Vec::new());
+            }
+            if let Some((id, _)) = recent_target {
+                super::server::continue_dsh_task(&st, &id, prompt.to_owned(), "wecom", None).await
+            } else {
+                handle_master_message(
+                    st,
+                    MasterMessageInput {
+                        content: msg.content.clone(),
+                        source: "wecom",
+                        force_dispatch: false,
+                        repo_root: None,
+                        dsh_options: None,
+                        worker: None,
+                    },
+                )
+                .await
+            }
+        } else {
+            let Some((id, first)) = recent_target else {
+                return (
+                    "当前聊天还没有你的 DSH 任务。直接告诉我你想让 DSH 做什么即可开始。".into(),
+                    None,
+                    Vec::new(),
+                );
+            };
             let archived = st.dsh_bridge.archived_session_ids().await;
             let state = st.state.read().await;
             let Some(task) = state.tasks.iter().find(|task| {
-                &task.id == id
+                task.id == id
                     && !task.archived
                     && !task
                         .native_session_id
                         .as_ref()
                         .is_some_and(|sid| archived.contains(sid))
             }) else {
-                return ("上次任务已归档或不存在。".into(), None);
+                return ("上次任务已归档或不存在。".into(), None, Vec::new());
             };
             if let Some(page) = result_query {
                 if let Some(reply) = state
                     .messages
                     .get("chaobot")
-                    .and_then(|messages| turn_reply(messages, id, *first))
+                    .and_then(|messages| turn_reply(messages, &id, first))
                 {
-                    return (result_page(reply, page), None);
+                    return (result_page(reply, page), None, Vec::new());
                 }
             }
             let status = match task.status {
@@ -425,13 +842,9 @@ async fn answer(
                     task.project_name, task.last_output_preview
                 ),
                 None,
+                Vec::new(),
             );
         }
-        let prompt = followup.unwrap_or_default();
-        if prompt.is_empty() {
-            return ("请在「继续：」后面写上要追问的内容。".into(), None);
-        }
-        super::server::continue_dsh_task(&st, id, prompt.to_owned(), "wecom", None).await
     } else {
         handle_master_message(
             st,
@@ -460,13 +873,14 @@ async fn answer(
                 outcome.reply
             ),
             None,
+            Vec::new(),
         );
     }
     let mut reply = outcome.reply;
     if outcome.dispatched_task_id.is_some() && followup.is_none() {
         reply.push_str("\n发「进度」查状态，「结果」取回回复，「继续：问题」接着聊。");
     }
-    (reply, outcome.dispatched_task_id)
+    (reply, outcome.dispatched_task_id, outcome.outbound_files)
 }
 
 async fn status(st: &BackendState, latency: Option<u64>) {
@@ -490,7 +904,7 @@ pub(super) async fn listen(
     let mut pending: HashMap<String, tokio::sync::oneshot::Sender<()>> = HashMap::new();
     loop {
         tokio::select! {
-            _ = delivery_tick.tick(), if !conversation.deliveries.is_empty() => {
+            _ = delivery_tick.tick(), if !conversation.deliveries.is_empty() || !conversation.file_uploads.is_empty() => {
                 conversation.flush(&st, &mut ws).await?;
             }
             _ = heartbeat.tick() => {
@@ -498,11 +912,17 @@ pub(super) async fn listen(
                 send(&mut ws, json!({"cmd":"ping","headers":{"req_id":Uuid::new_v4().to_string()}})).await?;
             }
             Some(result) = conversation.jobs.join_next(), if !conversation.jobs.is_empty() => {
-                if let Ok((reply, dispatch)) = result {
+                if let Ok((reply, dispatch, files)) = result {
                     if let Some((task, delivery)) = dispatch {
                         conversation.deliveries.insert(task, delivery);
                     }
                     send(&mut ws, reply).await?;
+                    if !files.is_empty() {
+                        for req in files {
+                            conversation.enqueue_file(&st, req).await;
+                        }
+                        conversation.flush_file_uploads(&st, &mut ws).await?;
+                    }
                 }
                 pending.retain(|_, tx| !tx.is_closed());
             }
@@ -512,10 +932,16 @@ pub(super) async fn listen(
                 let Message::Text(text) = frame else { continue };
                 let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
                 if frame["body"]["event"]["eventtype"] == "disconnected_event" { return Err("机器人已断开"); }
-                if frame["errcode"].as_i64().is_some_and(|code| code != 0) {
+                let mut handled_upload = false;
+                if frame["errcode"].is_number() {
+                    if let Some(req) = frame["headers"]["req_id"].as_str() {
+                        handled_upload = conversation.handle_upload_ack(&st, &mut ws, req, &frame).await?;
+                    }
+                }
+                if !handled_upload && frame["errcode"].as_i64().is_some_and(|code| code != 0) {
                     st.push_log("WARN 企业微信未接受请求，请检查机器人连接").await;
                 }
-                if frame["errcode"] == 0 {
+                if !handled_upload && frame["errcode"] == 0 {
                     if let Some(req) = frame["headers"]["req_id"].as_str() {
                         conversation.acknowledge(req);
                     }
@@ -544,7 +970,7 @@ pub(super) async fn listen(
                 conversation.jobs.spawn(async move {
                     let mut context = lock.lock().await;
                     let first = state.state.read().await.messages.get("chaobot").map_or(0, Vec::len);
-                    let ((reply, task), _) = tokio::join!(
+                    let ((reply, task, files), _) = tokio::join!(
                         answer(state, &msg, &mut context),
                         timeout(Duration::from_secs(3), ack)
                     );
@@ -552,7 +978,15 @@ pub(super) async fn listen(
                         context.recent = Some((id.clone(), first));
                         (msg.id.clone(), Delivery::new(&msg, id, first))
                     });
-                    (response(&msg.req, &stream, &reply, true), delivery)
+                    let upload_reqs = files
+                        .into_iter()
+                        .map(|path| FileUploadRequest {
+                            chat_id: msg.chat_id.clone(),
+                            chat_type: msg.chat_type,
+                            path,
+                        })
+                        .collect();
+                    (response(&msg.req, &stream, &reply, true), delivery, upload_reqs)
                 });
             }
         }
@@ -599,6 +1033,16 @@ pub async fn run(st: Arc<BackendState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn md5_matches_rfc1321_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+    }
 
     #[test]
     fn long_results_can_be_retrieved_without_cutting_utf8() {

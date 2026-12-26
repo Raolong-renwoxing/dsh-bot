@@ -64,7 +64,7 @@ async fn wecom_subscribes_deduplicates_and_shares_master_thread() {
     let mock_model = Router::new().route(
         "/chat/completions",
         post(|Json(body): Json<Value>| async move {
-            if body["max_tokens"] == 256 {
+            if body["temperature"].as_f64() == Some(0.0) {
                 return Json(json!({
                     "choices": [{"message": {"content": r#"{"intent":"chat","confidence":0.99}"#}}]
                 }));
@@ -186,7 +186,7 @@ async fn wecom_subscribes_deduplicates_and_shares_master_thread() {
     assert!(master.iter().any(|m| m.source.as_deref() == Some("wecom")));
     assert_eq!(master.len(), 8);
     handle.abort();
-    std::fs::remove_dir_all(&st.data_dir).unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
 }
 
 #[tokio::test]
@@ -482,7 +482,7 @@ async fn wecom_dispatches_dsh_task_and_reports_completion_to_master() {
     assert_eq!(task.native_session_id.as_deref(), Some("dsh-sess-1"));
     assert_eq!(task.project_name, "demo-ws");
     wecom_handle.abort();
-    std::fs::remove_dir_all(&st.data_dir).unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
 }
 
 #[tokio::test]
@@ -555,7 +555,7 @@ async fn dsh_reads_selected_session_without_starting_an_agent() {
     assert!(reply.contains("测试会话") && reply.contains("你好") && reply.contains("已完成"));
     assert!(reply.find("已完成").unwrap() < reply.find("追问").unwrap());
     assert!(!reply.contains("private"));
-    std::fs::remove_dir_all(&st.data_dir).unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
 }
 
 #[tokio::test]
@@ -702,7 +702,7 @@ async fn workspace_context_query_reads_transcript_and_synthesizes_with_llm() {
 
     dsh_responder.await.unwrap();
     assert!(st.state.read().await.tasks.is_empty());
-    std::fs::remove_dir_all(&st.data_dir).unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
 }
 
 #[tokio::test]
@@ -920,5 +920,1118 @@ async fn http_dsh_transcript_endpoint_and_dispatch_with_native_session_id() {
     })
     .await
     .unwrap();
-    std::fs::remove_dir_all(&st.data_dir).unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
+}
+
+#[tokio::test]
+async fn list_workspaces_discovers_session_cwds_and_default_repo_when_follow_empty() {
+    let st = fixture().await;
+    st.config.write().await.tools.default_repo_root = "E:/dsh-bot".into();
+
+    let bridge_app = Router::new()
+        .route("/bridge", get(server::ws_dsh_bridge))
+        .with_state(st.clone());
+    let bridge_addr = serve(bridge_app).await;
+    let mut events = st.dsh_bridge.subscribe();
+    let (mut dsh_ws, _) = connect_async(format!("ws://{bridge_addr}/bridge"))
+        .await
+        .unwrap();
+    dsh_ws
+        .send(frame(json!({"type": "hello", "clientId": "test-empty-ws"})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let dsh_mock = tokio::spawn(async move {
+        let msg = receive(&mut dsh_ws).await;
+        assert_eq!(msg["endpoint"], "session/list");
+        dsh_ws
+            .send(frame(json!({
+                "type": "rpc-result",
+                "id": msg["id"],
+                "ok": true,
+                "value": {
+                    "items": [
+                        {"sessionId": "s-1", "cwd": "E:\\wangzi", "running": false, "projections": {"values": {"title": "调研本周末体育比赛"}}},
+                        {"sessionId": "s-2", "cwd": "C:\\Users\\raolong\\Downloads", "running": false, "projections": {"values": {"title": "整理下载目录"}}}
+                    ]
+                }
+            })))
+            .await
+            .unwrap();
+    });
+
+    let outcome = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "当前有哪些工作目录？".into(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
+    dsh_mock.await.unwrap();
+
+    assert!(outcome.reply.contains("E:/dsh-bot"), "{}", outcome.reply);
+    assert!(outcome.reply.contains("E:\\wangzi"), "{}", outcome.reply);
+    assert!(
+        outcome.reply.contains("C:\\Users\\raolong\\Downloads"),
+        "{}",
+        outcome.reply
+    );
+    assert!(
+        !outcome.reply.contains("尚未同步到已打开的工作区目录"),
+        "{}",
+        outcome.reply
+    );
+    let _ = std::fs::remove_dir_all(&st.data_dir);
+}
+
+#[tokio::test]
+async fn wecom_resumes_existing_dsh_session_by_title_with_router_context() {
+    let st = fixture().await;
+    st.config.write().await.tools.default_repo_root.clear();
+
+    let mock_model = Router::new().route(
+        "/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let user_msg = body["messages"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            assert!(
+                user_msg.contains("调研本周末体育比赛") && user_msg.contains("E:/wangzi"),
+                "router payload missing live session context: {user_msg}"
+            );
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"intent":"dispatch_task","task":"补充明天的赛程","session":"sess-sports","confidence":0.95}"#
+                    }
+                }]
+            }))
+        }),
+    );
+    let model_addr = serve(mock_model).await;
+    {
+        let mut cfg = st.config.write().await;
+        cfg.model.base_url = format!("http://{model_addr}");
+        cfg.model.api_key = "test".into();
+    }
+
+    let bridge_app = Router::new()
+        .route("/bridge", get(server::ws_dsh_bridge))
+        .with_state(st.clone());
+    let bridge_addr = serve(bridge_app).await;
+    let mut events = st.dsh_bridge.subscribe();
+    let (mut dsh_ws, _) = connect_async(format!("ws://{bridge_addr}/bridge"))
+        .await
+        .unwrap();
+    dsh_ws
+        .send(frame(json!({"type": "hello", "clientId": "test-resume"})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let dsh_mock = tokio::spawn(async move {
+        let mut follow_id = String::new();
+        loop {
+            let msg = receive(&mut dsh_ws).await;
+            match msg["endpoint"].as_str().unwrap_or("") {
+                "session/list" => {
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {
+                                "items": [{
+                                    "sessionId": "sess-sports",
+                                    "cwd": "E:/wangzi",
+                                    "running": false,
+                                    "projections": {"values": {"title": "调研本周末体育比赛"}}
+                                }]
+                            }
+                        })))
+                        .await
+                        .unwrap();
+                }
+                "session/create" => panic!("should resume existing session, not create a new one"),
+                "session/follow" => {
+                    follow_id = msg["streamId"].as_str().unwrap().to_string();
+                }
+                "session/prompt" => {
+                    assert_eq!(msg["args"]["request"]["sessionId"], "sess-sports");
+                    assert_eq!(msg["args"]["request"]["content"][0]["text"], "补充明天的赛程");
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {"ok": true}
+                        })))
+                        .await
+                        .unwrap();
+                    for event in [
+                        json!({"type": "assistant/message", "message": {"content": [{"type": "text", "text": "明天共有 3 场焦点赛程"}]}}),
+                        json!({"type": "turn/end"}),
+                    ] {
+                        dsh_ws
+                            .send(frame(json!({
+                                "type": "stream-item",
+                                "streamId": follow_id,
+                                "value": {"type": "event", "event": event}
+                            })))
+                            .await
+                            .unwrap();
+                    }
+                    let list = receive(&mut dsh_ws).await;
+                    assert_eq!(list["endpoint"], "session/list");
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": list["id"],
+                            "ok": true,
+                            "value": {"items": [{"sessionId": "sess-sports", "running": false}]}
+                        })))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let outcome = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "给调研本周末体育比赛继续问一下明天的赛程".into(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
+    assert!(outcome.dispatched_task_id.is_some(), "{}", outcome.reply);
+    assert!(outcome.reply.contains("续接原会话"), "{}", outcome.reply);
+    let task_id = outcome.dispatched_task_id.unwrap();
+
+    dsh_mock.await.unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let done = st
+                .state
+                .read()
+                .await
+                .messages
+                .get("chaobot")
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m.dispatch_task_id.as_deref() == Some(task_id.as_str())
+                            && m.content.contains("明天共有 3 场焦点赛程")
+                    })
+                });
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
+}
+
+#[tokio::test]
+async fn conversational_dsh_options_query_and_dispatch_apply_options() {
+    let st = fixture().await;
+    st.config.write().await.tools.default_repo_root = "E:/wangzi".into();
+
+    let mock_model = Router::new().route(
+        "/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            // Confirm router omits max_tokens so reasoning models do not truncate inside <think>.
+            assert!(body.get("max_tokens").is_none(), "router must omit max_tokens: {body}");
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "reasoning_content": "用户想用 gpt-6-luna high + workspace-write + 开启智能体团队续跑会话",
+                        "content": r#"{"intent":"dispatch_task","task":"调研今天天气","session":"sess-sports","model":"gpt-6-luna","reasoningEffort":"high","permission":"workspace-write","agentTeams":true,"confidence":0.96}"#
+                    }
+                }]
+            }))
+        }),
+    );
+    let model_addr = serve(mock_model).await;
+    {
+        let mut cfg = st.config.write().await;
+        cfg.model.base_url = format!("http://{model_addr}");
+        cfg.model.api_key = "test".into();
+    }
+
+    let bridge_app = Router::new()
+        .route("/bridge", get(server::ws_dsh_bridge))
+        .with_state(st.clone());
+    let bridge_addr = serve(bridge_app).await;
+    let mut events = st.dsh_bridge.subscribe();
+    let (mut dsh_ws, _) = connect_async(format!("ws://{bridge_addr}/bridge"))
+        .await
+        .unwrap();
+    dsh_ws
+        .send(frame(json!({"type": "hello", "clientId": "test-opts"})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let dsh_mock = tokio::spawn(async move {
+        let mut follow_id = String::new();
+        let mut selected_model = false;
+        let mut set_teams = false;
+        let mut set_perm = false;
+        loop {
+            let msg = receive(&mut dsh_ws).await;
+            match msg["endpoint"].as_str().unwrap_or("") {
+                "models/catalog" => {
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {
+                                "groups": [{
+                                    "id": "magpie",
+                                    "name": "Magpie",
+                                    "models": [{
+                                        "id": "auto/gpt-6-luna",
+                                        "name": "GPT-6 Luna",
+                                        "reasoning": {"efforts": [{"id": "low"}, {"id": "high"}]}
+                                    }]
+                                }]
+                            }
+                        })))
+                        .await
+                        .unwrap();
+                }
+                "permissionPresets/catalog" => {
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {
+                                "options": [
+                                    {"name": "read-only", "value": "read-only"},
+                                    {"name": "workspace-write", "value": "workspace-write"}
+                                ]
+                            }
+                        })))
+                        .await
+                        .unwrap();
+                }
+                "session/list" => {
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {
+                                "items": [{
+                                    "sessionId": "sess-sports",
+                                    "cwd": "E:/wangzi",
+                                    "running": false,
+                                    "projections": {"values": {"title": "调研本周末体育比赛"}}
+                                }]
+                            }
+                        })))
+                        .await
+                        .unwrap();
+                }
+                "session/selectModel" => {
+                    assert_eq!(msg["args"]["request"]["provider"], "magpie");
+                    assert_eq!(msg["args"]["request"]["model"], "auto/gpt-6-luna");
+                    assert_eq!(msg["args"]["request"]["reasoningEffort"], "high");
+                    selected_model = true;
+                    dsh_ws
+                        .send(frame(json!({"type": "rpc-result", "id": msg["id"], "ok": true, "value": {}})))
+                        .await
+                        .unwrap();
+                }
+                "agentTeams/setEnabled" => {
+                    assert_eq!(msg["args"]["agentId"], "sess-sports");
+                    assert_eq!(msg["args"]["enabled"], true);
+                    set_teams = true;
+                    dsh_ws
+                        .send(frame(json!({"type": "rpc-result", "id": msg["id"], "ok": true, "value": {}})))
+                        .await
+                        .unwrap();
+                }
+                "permissionPresets/set" => {
+                    assert_eq!(msg["args"]["request"]["preset"], "workspace-write");
+                    set_perm = true;
+                    dsh_ws
+                        .send(frame(json!({"type": "rpc-result", "id": msg["id"], "ok": true, "value": {}})))
+                        .await
+                        .unwrap();
+                }
+                "session/follow" => {
+                    follow_id = msg["streamId"].as_str().unwrap().to_string();
+                }
+                "session/prompt" => {
+                    assert!(selected_model && set_teams && set_perm, "options must be applied before prompt");
+                    assert_eq!(msg["args"]["request"]["sessionId"], "sess-sports");
+                    assert_eq!(msg["args"]["request"]["content"][0]["text"], "调研今天天气");
+                    dsh_ws
+                        .send(frame(json!({"type": "rpc-result", "id": msg["id"], "ok": true, "value": {"ok": true}})))
+                        .await
+                        .unwrap();
+                    for event in [
+                        json!({"type": "assistant/message", "message": {"content": [{"type": "text", "text": "今日晴，18-25度"}]}}),
+                        json!({"type": "turn/end"}),
+                    ] {
+                        dsh_ws
+                            .send(frame(json!({
+                                "type": "stream-item",
+                                "streamId": follow_id,
+                                "value": {"type": "event", "event": event}
+                            })))
+                            .await
+                            .unwrap();
+                    }
+                    let list = receive(&mut dsh_ws).await;
+                    assert_eq!(list["endpoint"], "session/list");
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": list["id"],
+                            "ok": true,
+                            "value": {"items": [{"sessionId": "sess-sports", "running": false}]}
+                        })))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // 1) Query available DSH models and settings
+    let opts_reply = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "OK，你看一下有哪些模型可以选择，还有哪些设置我可以选择。".into(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
+    assert!(opts_reply.reply.contains("auto/gpt-6-luna"), "{}", opts_reply.reply);
+    assert!(opts_reply.reply.contains("workspace-write"), "{}", opts_reply.reply);
+    assert!(opts_reply.reply.contains("智能体团队"), "{}", opts_reply.reply);
+
+    // 2) Dispatch with model, reasoning effort, permission, and agent teams
+    let dispatch = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "用 gpt-6-luna 推理强度 high 权限 workspace-write 开启智能体团队，续发调研今天天气".into(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
+    assert!(dispatch.dispatched_task_id.is_some(), "{}", dispatch.reply);
+    assert!(dispatch.reply.contains("auto/gpt-6-luna"), "{}", dispatch.reply);
+    assert!(dispatch.reply.contains("workspace-write"), "{}", dispatch.reply);
+    let task_id = dispatch.dispatched_task_id.unwrap();
+
+    dsh_mock.await.unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let done = st
+                .state
+                .read()
+                .await
+                .messages
+                .get("chaobot")
+                .is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m.dispatch_task_id.as_deref() == Some(task_id.as_str())
+                            && m.content.contains("今日晴，18-25度")
+                    })
+                });
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
+}
+
+#[tokio::test]
+async fn list_sessions_filters_by_directory_hint() {
+    let st = fixture().await;
+    let bridge_app = Router::new()
+        .route("/bridge", get(server::ws_dsh_bridge))
+        .with_state(st.clone());
+    let bridge_addr = serve(bridge_app).await;
+    let mut events = st.dsh_bridge.subscribe();
+    let (mut dsh_ws, _) = connect_async(format!("ws://{bridge_addr}/bridge"))
+        .await
+        .unwrap();
+    dsh_ws
+        .send(frame(json!({"type": "hello", "clientId": "test-filter"})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let dsh_mock = tokio::spawn(async move {
+        let msg = receive(&mut dsh_ws).await;
+        assert_eq!(msg["endpoint"], "session/list");
+        dsh_ws
+            .send(frame(json!({
+                "type": "rpc-result",
+                "id": msg["id"],
+                "ok": true,
+                "value": {
+                    "items": [
+                        {"sessionId": "s-wangzi", "cwd": "E:\\wangzi", "running": false, "projections": {"values": {"title": "调研本周末体育比赛"}}},
+                        {"sessionId": "s-dl", "cwd": "C:\\Users\\raolong\\Downloads", "running": false, "projections": {"values": {"title": "今日体育比赛查询"}}}
+                    ]
+                }
+            })))
+            .await
+            .unwrap();
+    });
+
+    let outcome = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "我只看WANGZI那个目录下的会话".into(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
+    dsh_mock.await.unwrap();
+
+    assert!(outcome.reply.contains("调研本周末体育比赛"), "{}", outcome.reply);
+    assert!(!outcome.reply.contains("今日体育比赛查询"), "{}", outcome.reply);
+    assert!(!outcome.reply.contains("Downloads"), "{}", outcome.reply);
+    let _ = std::fs::remove_dir_all(&st.data_dir);
+}
+
+#[tokio::test]
+async fn wecom_polishes_prompt_strips_action_card_and_uploads_file_natively() {
+    let st = fixture().await;
+    let demo_repo = std::env::temp_dir().join(format!("chaobot-repo-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&demo_repo).unwrap();
+    let md_path = demo_repo.join("ai-2027-summary.md");
+    let md_bytes = b"# 2027 AI Summary\n\nClean report delivered natively.";
+    std::fs::write(&md_path, md_bytes).unwrap();
+    let md_path_str = md_path.to_string_lossy().to_string();
+    let demo_repo_str = demo_repo.to_string_lossy().to_string();
+
+    let mock_model = Router::new().route(
+        "/chat/completions",
+        post(|| async move {
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"intent":"dispatch_task","task":"把 t-106 整理成一份精简版 Markdown 文件并发送到企业微信给我","session":"sess-ai","deliverFilesToWecom":true,"confidence":0.97}"#
+                    }
+                }]
+            }))
+        }),
+    );
+    let model_addr = serve(mock_model).await;
+    {
+        let mut cfg = st.config.write().await;
+        cfg.model.base_url = format!("http://{model_addr}");
+        cfg.model.api_key = "test".into();
+        cfg.tools.default_repo_root = demo_repo_str.clone();
+        cfg.wecom.bot_id = "testbot".into();
+        cfg.wecom.allowed_user_id = "alice".into();
+    }
+
+    let bridge_app = Router::new()
+        .route("/bridge", get(server::ws_dsh_bridge))
+        .with_state(st.clone());
+    let bridge_addr = serve(bridge_app).await;
+    let mut events = st.dsh_bridge.subscribe();
+    let (mut dsh_ws, _) = connect_async(format!("ws://{bridge_addr}/bridge"))
+        .await
+        .unwrap();
+    dsh_ws
+        .send(frame(json!({"type": "hello", "clientId": "test-upload"})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let md_path_clone = md_path_str.clone();
+    let repo_clone = demo_repo_str.clone();
+    let dsh_mock = tokio::spawn(async move {
+        let mut follow_id = String::new();
+        loop {
+            let msg = receive(&mut dsh_ws).await;
+            match msg["endpoint"].as_str().unwrap_or("") {
+                "session/list" => {
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {
+                                "items": [{
+                                    "sessionId": "sess-ai",
+                                    "cwd": repo_clone,
+                                    "running": false,
+                                    "projections": {"values": {"title": "明年 AI 发展走向调研"}}
+                                }]
+                            }
+                        })))
+                        .await
+                        .unwrap();
+                }
+                "session/follow" => {
+                    follow_id = msg["streamId"].as_str().unwrap().to_string();
+                }
+                "session/prompt" => {
+                    let sent_prompt = msg["args"]["request"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap();
+                    assert!(!sent_prompt.contains("t-106"), "internal task ID leaked: {sent_prompt}");
+                    assert!(sent_prompt.contains("本会话（明年 AI 发展走向调研）"), "{sent_prompt}");
+                    assert!(sent_prompt.contains("不要调用任何企业微信"), "{sent_prompt}");
+                    assert!(sent_prompt.contains("产出文件："), "{sent_prompt}");
+                    dsh_ws
+                        .send(frame(json!({"type": "rpc-result", "id": msg["id"], "ok": true, "value": {"ok": true}})))
+                        .await
+                        .unwrap();
+                    let reply_with_card = format!(
+                        "精简版已整理完成。\n\n当前会话尚未安装企业微信连接器，暂时无法直接发送。\n```action-card\n{{\"action\":\"enable_official_plugin\",\"title\":\"WeCom\"}}\n```\n\n产出文件：{md_path_clone}"
+                    );
+                    for event in [
+                        json!({"type": "assistant/message", "message": {"content": [{"type": "text", "text": reply_with_card}]}}),
+                        json!({"type": "turn/end"}),
+                    ] {
+                        dsh_ws
+                            .send(frame(json!({
+                                "type": "stream-item",
+                                "streamId": follow_id,
+                                "value": {"type": "event", "event": event}
+                            })))
+                            .await
+                            .unwrap();
+                    }
+                    let list = receive(&mut dsh_ws).await;
+                    assert_eq!(list["endpoint"], "session/list");
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": list["id"],
+                            "ok": true,
+                            "value": {"items": [{"sessionId": "sess-ai", "running": false}]}
+                        })))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let wecom_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wecom_url = format!("ws://{}", wecom_listener.local_addr().unwrap());
+    let state = st.clone();
+    let wecom_handle = tokio::spawn(async move {
+        let ws = wecom::connect(&wecom_url, "testbot", "fake").await.unwrap();
+        let cfg = state.config.read().await.wecom.clone();
+        wecom::listen(state, ws, &cfg, &mut Default::default()).await
+    });
+    let mut wecom_ws = accept_async(wecom_listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    let auth = receive(&mut wecom_ws).await;
+    wecom_ws
+        .send(frame(json!({"headers": auth["headers"], "errcode": 0})))
+        .await
+        .unwrap();
+
+    wecom_ws
+        .send(frame(json!({
+            "cmd": "aibot_msg_callback",
+            "headers": {"req_id": "file-req"},
+            "body": {
+                "msgid": "file-req",
+                "from": {"userid": "alice"},
+                "chattype": "single",
+                "msgtype": "text",
+                "text": {"content": "让 t-106 整理成精简妈当文件发给我企业微信上面"}
+            }
+        })))
+        .await
+        .unwrap();
+
+    // Opening stream + final ack stream
+    let opening = receive(&mut wecom_ws).await;
+    wecom_ws.send(frame(json!({"headers": opening["headers"], "errcode": 0}))).await.unwrap();
+    let ack_stream = receive(&mut wecom_ws).await;
+    assert!(ack_stream["body"]["stream"]["content"].as_str().unwrap().contains("完成后自动回传文件"));
+
+    let mut saw_markdown = false;
+    let mut saw_init = false;
+    let mut saw_chunk = false;
+    let mut saw_finish = false;
+    let mut saw_file_msg = false;
+
+    for _ in 0..8 {
+        let f = receive(&mut wecom_ws).await;
+        match f["cmd"].as_str().unwrap_or("") {
+            "aibot_send_msg" if f["body"]["msgtype"] == "markdown" => {
+                let text = f["body"]["markdown"]["content"].as_str().unwrap();
+                assert!(text.contains("精简版已整理完成"), "{text}");
+                assert!(!text.contains("enable_official_plugin"), "action-card leaked: {text}");
+                assert!(!text.contains("尚未安装企业微信连接器"), "nag line leaked: {text}");
+                saw_markdown = true;
+                wecom_ws.send(frame(json!({"headers": f["headers"], "errcode": 0}))).await.unwrap();
+            }
+            "aibot_upload_media_init" => {
+                assert_eq!(f["body"]["type"], "file");
+                assert_eq!(f["body"]["filename"], "ai-2027-summary.md");
+                assert_eq!(f["body"]["total_size"], md_bytes.len());
+                assert_eq!(f["body"]["total_chunks"], 1);
+                saw_init = true;
+                wecom_ws.send(frame(json!({
+                    "headers": f["headers"],
+                    "errcode": 0,
+                    "body": {"upload_id": "up-123"}
+                }))).await.unwrap();
+            }
+            "aibot_upload_media_chunk" => {
+                assert_eq!(f["body"]["upload_id"], "up-123");
+                assert_eq!(f["body"]["chunk_index"], 0);
+                let encoded = f["body"]["base64_data"].as_str().unwrap();
+                use base64::Engine as _;
+                let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+                assert_eq!(decoded, md_bytes);
+                saw_chunk = true;
+                wecom_ws.send(frame(json!({"headers": f["headers"], "errcode": 0}))).await.unwrap();
+            }
+            "aibot_upload_media_finish" => {
+                assert_eq!(f["body"]["upload_id"], "up-123");
+                saw_finish = true;
+                wecom_ws.send(frame(json!({
+                    "headers": f["headers"],
+                    "errcode": 0,
+                    "body": {"media_id": "med-999"}
+                }))).await.unwrap();
+            }
+            "aibot_send_msg" if f["body"]["msgtype"] == "file" => {
+                assert_eq!(f["body"]["chatid"], "alice");
+                assert_eq!(f["body"]["file"]["media_id"], "med-999");
+                saw_file_msg = true;
+                wecom_ws.send(frame(json!({"headers": f["headers"], "errcode": 0}))).await.unwrap();
+            }
+            other => panic!("unexpected frame: {other} => {f}"),
+        }
+        if saw_markdown && saw_init && saw_chunk && saw_finish && saw_file_msg {
+            break;
+        }
+    }
+    assert!(
+        saw_markdown && saw_init && saw_chunk && saw_finish && saw_file_msg,
+        "flags: md={saw_markdown} init={saw_init} chunk={saw_chunk} finish={saw_finish} file={saw_file_msg}"
+    );
+    dsh_mock.await.unwrap();
+    wecom_handle.abort();
+    std::fs::remove_dir_all(&demo_repo).unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
+}
+
+#[tokio::test]
+async fn supervisor_uses_zeroclaw_memory_and_session_search_tools() {
+    let st = fixture().await;
+    // Seed a historical message that FTS5 session_search should retrieve.
+    st.append_message(ChatMessage {
+        id: "u-old-1".into(),
+        session_id: "chaobot".into(),
+        role: "user".into(),
+        source: Some("wecom".into()),
+        content: "上周我们在 E:\\wangzi 做了英超赔率泊松模型对比".into(),
+        thinking: None,
+        created_at: Utc::now().to_rfc3339(),
+        streaming: None,
+        steps: None,
+        dispatch_task_id: None,
+        approval_id: None,
+        error_card: None,
+    })
+    .await;
+
+    let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let step_clone = Arc::clone(&step);
+    let mock_model = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let step = Arc::clone(&step_clone);
+            async move {
+                if body["temperature"].as_f64() == Some(0.0) {
+                    return Json(json!({
+                        "choices": [{"message": {"content": r#"{"intent":"chat","confidence":0.99}"#}}]
+                    }));
+                }
+                let n = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // First supervisor turn: invoke ZeroClaw native tools (memory_store + session_search)
+                    assert!(
+                        body["tools"].as_array().is_some_and(|t| t.len() == 10),
+                        "expected 10 unified DSH/WeCom/ZeroClaw tools: {body}"
+                    );
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_mem_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "memory_store",
+                                            "arguments": r#"{"key":"research_dir","content":"调研任务默认放 E:\\wangzi","category":"core"}"#
+                                        }
+                                    },
+                                    {
+                                        "id": "call_search_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "session_search",
+                                            "arguments": r#"{"query":"泊松模型","limit":3}"#
+                                        }
+                                    }
+                                ]
+                            }
+                        }]
+                    }))
+                } else {
+                    // Second supervisor turn: verify both tool results came back into context!
+                    let tool_msgs: Vec<&str> = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|m| m["role"] == "tool")
+                        .filter_map(|m| m["content"].as_str())
+                        .collect();
+                    assert_eq!(tool_msgs.len(), 2, "missing tool results: {tool_msgs:?}");
+                    assert!(tool_msgs[0].contains("已保存长期记忆"), "{tool_msgs:?}");
+                    assert!(tool_msgs[1].contains("泊松模型"), "{tool_msgs:?}");
+                    Json(json!({
+                        "choices": [{"message": {"content": "已记住偏好，并检出上周英超泊松模型记录。"}}]
+                    }))
+                }
+            }
+        }),
+    );
+    let addr = serve(mock_model).await;
+    {
+        let mut cfg = st.config.write().await;
+        cfg.model.base_url = format!("http://{addr}");
+        cfg.model.api_key = "test".into();
+    }
+
+    let outcome = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "记住以后调研默认用 wangzi，另外帮我找一下之前聊过的泊松模型".into(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
+    assert!(outcome.reply.contains("已记住偏好"), "{}", outcome.reply);
+
+    use zeroclaw_api::Memory as _;
+    let recalled = st.memory.recall("wangzi", 5, None).await.unwrap();
+    assert_eq!(recalled.len(), 1);
+    assert!(recalled[0].content.contains("E:\\wangzi"));
+    let _ = std::fs::remove_dir_all(&st.data_dir);
+}
+
+#[tokio::test]
+async fn supervisor_chat_tool_loop_configures_and_dispatches_dsh_on_followup() {
+    let st = fixture().await;
+    let demo_repo = std::env::temp_dir().join(format!("chaobot-wangzi-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&demo_repo).unwrap();
+    let repo_str = demo_repo.to_string_lossy().to_string();
+
+    let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let step_clone = Arc::clone(&step);
+    let mock_model = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let step = Arc::clone(&step_clone);
+            async move {
+                if body["temperature"].as_f64() == Some(0.0) {
+                    return Json(json!({
+                        "choices": [{"message": {"content": r#"{"intent":"chat","confidence":0.95}"#}}]
+                    }));
+                }
+                let n = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // Round 1: look up live options so voice-garbled "HY4.1worker布" maps to exact ID.
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_opts",
+                                    "type": "function",
+                                    "function": {"name": "dsh_list_options", "arguments": "{}"}
+                                }]
+                            }
+                        }]
+                    }))
+                } else if n == 1 {
+                    // Round 2: configure DSH session in wangzi AND dispatch resume.
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_cfg",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "dsh_configure_session",
+                                            "arguments": r#"{"workspace":"wangzi","model":"workbuddy-ai/hy4.1-flash","permission":"workspace-write"}"#
+                                        }
+                                    },
+                                    {
+                                        "id": "call_disp",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "dsh_dispatch_or_resume",
+                                            "arguments": r#"{"workspace":"wangzi","session":"sess-wangzi","prompt":"检查赛程更新"}"#
+                                        }
+                                    }
+                                ]
+                            }
+                        }]
+                    }))
+                } else {
+                    Json(json!({
+                        "choices": [{
+                            "message": {"content": "已把 wangzi 会话切到 workbuddy-ai/hy4.1-flash（workspace-write）并续跑检查赛程更新。"}
+                        }]
+                    }))
+                }
+            }
+        }),
+    );
+    let model_addr = serve(mock_model).await;
+    {
+        let mut cfg = st.config.write().await;
+        cfg.model.base_url = format!("http://{model_addr}");
+        cfg.model.api_key = "test".into();
+        cfg.tools.default_repo_root = repo_str.clone();
+    }
+
+    let bridge_app = Router::new()
+        .route("/bridge", get(server::ws_dsh_bridge))
+        .with_state(st.clone());
+    let bridge_addr = serve(bridge_app).await;
+    let mut events = st.dsh_bridge.subscribe();
+    let (mut dsh_ws, _) = connect_async(format!("ws://{bridge_addr}/bridge"))
+        .await
+        .unwrap();
+    dsh_ws
+        .send(frame(json!({
+            "type": "stream-item",
+            "streamId": "$workspaces",
+            "value": {
+                "type": "baseline",
+                "value": {"items": [{"workspaceId": "ws-wz", "path": repo_str, "title": "wangzi"}]}
+            }
+        })))
+        .await
+        .unwrap();
+    dsh_ws
+        .send(frame(json!({"type": "hello", "clientId": "test-followup"})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_workspace(&st, 1).await;
+
+    let repo_clone = repo_str.clone();
+    let dsh_mock = tokio::spawn(async move {
+        let mut follow_id = String::new();
+        let mut model_set = false;
+        let mut perm_set = false;
+        loop {
+            let msg = receive(&mut dsh_ws).await;
+            match msg["endpoint"].as_str().unwrap_or("") {
+                "models/catalog" => {
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {
+                                "groups": [{
+                                    "id": "magpie",
+                                    "name": "Magpie",
+                                    "models": [{
+                                        "id": "workbuddy-ai/hy4.1-flash",
+                                        "name": "HY 4.1 Flash",
+                                        "reasoning": {"efforts": [{"id": "high"}]}
+                                    }]
+                                }]
+                            }
+                        })))
+                        .await
+                        .unwrap();
+                }
+                "permissionPresets/catalog" => {
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {"options": [{"name": "workspace-write", "value": "workspace-write"}]}
+                        })))
+                        .await
+                        .unwrap();
+                }
+                "session/list" => {
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": msg["id"],
+                            "ok": true,
+                            "value": {
+                                "items": [{
+                                    "sessionId": "sess-wangzi",
+                                    "cwd": repo_clone,
+                                    "running": false,
+                                    "projections": {"values": {"title": "调研本周末体育比赛"}}
+                                }]
+                            }
+                        })))
+                        .await
+                        .unwrap();
+                }
+                "session/selectModel" => {
+                    assert_eq!(msg["args"]["request"]["model"], "workbuddy-ai/hy4.1-flash");
+                    model_set = true;
+                    dsh_ws
+                        .send(frame(json!({"type": "rpc-result", "id": msg["id"], "ok": true, "value": {}})))
+                        .await
+                        .unwrap();
+                }
+                "permissionPresets/set" => {
+                    assert_eq!(msg["args"]["request"]["preset"], "workspace-write");
+                    perm_set = true;
+                    dsh_ws
+                        .send(frame(json!({"type": "rpc-result", "id": msg["id"], "ok": true, "value": {}})))
+                        .await
+                        .unwrap();
+                }
+                "session/follow" => {
+                    follow_id = msg["streamId"].as_str().unwrap().to_string();
+                }
+                "session/prompt" => {
+                    assert!(model_set && perm_set, "must configure model and permission first");
+                    assert_eq!(msg["args"]["request"]["sessionId"], "sess-wangzi");
+                    dsh_ws
+                        .send(frame(json!({"type": "rpc-result", "id": msg["id"], "ok": true, "value": {"ok": true}})))
+                        .await
+                        .unwrap();
+                    for event in [
+                        json!({"type": "assistant/message", "message": {"content": [{"type": "text", "text": "赛程已核对完毕"}]}}),
+                        json!({"type": "turn/end"}),
+                    ] {
+                        dsh_ws
+                            .send(frame(json!({
+                                "type": "stream-item",
+                                "streamId": follow_id,
+                                "value": {"type": "event", "event": event}
+                            })))
+                            .await
+                            .unwrap();
+                    }
+                    let list = receive(&mut dsh_ws).await;
+                    assert_eq!(list["endpoint"], "session/list");
+                    dsh_ws
+                        .send(frame(json!({
+                            "type": "rpc-result",
+                            "id": list["id"],
+                            "ok": true,
+                            "value": {"items": [{"sessionId": "sess-wangzi", "running": false}]}
+                        })))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let outcome = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "WANGZI".into(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
+    assert!(outcome.dispatched_task_id.is_some(), "{}", outcome.reply);
+    assert!(outcome.reply.contains("workbuddy-ai/hy4.1-flash"), "{}", outcome.reply);
+    dsh_mock.await.unwrap();
+    let _ = std::fs::remove_dir_all(&demo_repo);
+    let _ = std::fs::remove_dir_all(&st.data_dir);
 }

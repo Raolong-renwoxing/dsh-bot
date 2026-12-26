@@ -681,8 +681,21 @@ export function SettingsWizardModal() {
                 </div>
               )}
 
-              {/* Bridge Port, Token & Default Workspace */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {/* Default Working Directory (First Workspace) */}
+              <Field
+                label="第一工作目录（默认工作目录）"
+                hint="通过桌面端主对话或企业微信指挥 DSH 且未指定目录时，默认在此目录执行。"
+              >
+                <input
+                  value={defaultRepoRoot}
+                  onChange={(e) => setDefaultRepoRoot(e.target.value)}
+                  placeholder="例如 E:\dsh-bot"
+                  className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[12.5px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)] focus:border-[var(--accent)]/60 focus:outline-none"
+                />
+              </Field>
+
+              {/* Bridge Port & Token */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field label="DSH 桥接端口">
                   <input
                     type="number"
@@ -697,13 +710,6 @@ export function SettingsWizardModal() {
                     onChange={(e) => setDshBridgeToken(e.target.value)}
                     placeholder="与 app-config.json 保持一致"
                     className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[12.5px] text-[var(--on-surface)] placeholder:text-[var(--on-surface-muted)]"
-                  />
-                </Field>
-                <Field label="默认代码仓库根目录">
-                  <input
-                    value={defaultRepoRoot}
-                    onChange={(e) => setDefaultRepoRoot(e.target.value)}
-                    className="w-full rounded-[12px] border border-[var(--hairline)] bg-[var(--surface-input)] px-3 py-2 font-mono text-[12.5px] text-[var(--on-surface)]"
                   />
                 </Field>
               </div>

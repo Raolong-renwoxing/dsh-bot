@@ -391,6 +391,10 @@ pub struct WorkerTask {
     pub diff_patch: Option<String>,
     pub terminal_tail: Option<Vec<String>>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub deliver_files_to_wecom: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_files: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
