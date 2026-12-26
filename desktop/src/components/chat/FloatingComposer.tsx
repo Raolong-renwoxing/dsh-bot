@@ -25,6 +25,7 @@ export function FloatingComposer() {
     draftsBySession,
     setSessionDraft,
     clearSessionDraftIfVersion,
+    tasks,
     workspaceWorkers,
     config,
     dshBridge,
@@ -59,8 +60,8 @@ export function FloatingComposer() {
   }, [activeSessionId]);
 
   const { workspace, sessionItem, isNewSession } = useMemo(
-    () => resolveWorkspaceContext(activeSessionId, workspaceWorkers),
-    [activeSessionId, workspaceWorkers]
+    () => resolveWorkspaceContext(activeSessionId, workspaceWorkers, tasks),
+    [activeSessionId, tasks, workspaceWorkers]
   );
   const activeTask = sessionItem?.kind === "task" ? sessionItem.task : undefined;
   const activeDshSession =

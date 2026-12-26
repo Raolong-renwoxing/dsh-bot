@@ -104,14 +104,40 @@ function isSessionRunning(item: WorkspaceSessionItem): boolean {
     : item.active;
 }
 
+function isTerminalTaskStatus(status: TaskStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function taskPriority(task: WorkerTask): number {
+  if (task.status === "waiting_approval") return 4;
+  if (task.status === "waiting_input") return 3;
+  if (task.status === "running" || task.status === "queued") return 2;
+  return 1;
+}
+
+function isPreferredTask(candidate: WorkerTask, current: WorkerTask): boolean {
+  const pDiff = taskPriority(candidate) - taskPriority(current);
+  if (pDiff !== 0) return pDiff > 0;
+  const tDiff = toTimestamp(candidate.updatedAt) - toTimestamp(current.updatedAt);
+  if (tDiff !== 0) return tDiff > 0;
+  return candidate.updatedAt.localeCompare(current.updatedAt) > 0;
+}
+
+export interface BuildWorkspaceWorkersOptions {
+  dshConnected?: boolean;
+  dshSessionsLoaded?: boolean;
+}
+
 export function buildWorkspaceWorkers(
   workspaces: DshWorkspaceInfo[],
   dshSessions: DshSessionSummary[],
   tasks: WorkerTask[],
   defaultRepoRoot: string,
-  archivedIds: string[] = []
+  archivedIds: string[] = [],
+  options?: BuildWorkspaceWorkersOptions
 ): WorkspaceWorker[] {
   const buckets = new Map<string, WorkspaceWorker>();
+  const syncedWorkspacePaths = new Set<string>();
 
   const ensureBucket = (rawPath: string, explicitName?: string, worker: WorkerKind = "dsh"): WorkspaceWorker | undefined => {
     const candidatePath = rawPath.trim() || defaultRepoRoot.trim();
@@ -145,32 +171,87 @@ export function buildWorkspaceWorkers(
   };
 
   for (const ws of workspaces) {
+    const norm = normalizeWorkspacePath(ws.path);
+    if (norm) syncedWorkspacePaths.add(norm);
     ensureBucket(ws.path, ws.name);
   }
 
   const hidden = new Set(archivedIds);
-  const boundNativeIds = new Set<string>();
+  const liveDshById = new Map<string, DshSessionSummary>();
+  for (const session of dshSessions) {
+    if (!session.isSubagent && !hidden.has(session.id)) {
+      liveDshById.set(session.id, session);
+    }
+  }
+
+  const pruneStaleDshTasks = Boolean(options?.dshConnected && options?.dshSessionsLoaded);
+  const canonicalTaskByNativeId = new Map<string, WorkerTask>();
+  const standaloneTasks: WorkerTask[] = [];
+
   for (const task of tasks) {
+    if (task.archived) continue;
+    if (task.worker === "dsh" && task.nativeSessionId) {
+      if (hidden.has(task.nativeSessionId)) continue;
+      if (
+        pruneStaleDshTasks &&
+        isTerminalTaskStatus(task.status) &&
+        !liveDshById.has(task.nativeSessionId)
+      ) {
+        continue;
+      }
+      const existing = canonicalTaskByNativeId.get(task.nativeSessionId);
+      if (!existing || isPreferredTask(task, existing)) {
+        canonicalTaskByNativeId.set(task.nativeSessionId, task);
+      }
+      continue;
+    }
+    standaloneTasks.push(task);
+  }
+
+  const boundNativeIds = new Set<string>();
+  const selectedTasks = [...canonicalTaskByNativeId.values(), ...standaloneTasks];
+  for (const task of selectedTasks) {
+    const liveSession =
+      task.worker === "dsh" && task.nativeSessionId
+        ? liveDshById.get(task.nativeSessionId)
+        : undefined;
     if (task.worker === "dsh" && task.nativeSessionId) {
       boundNativeIds.add(task.nativeSessionId);
-      if (hidden.has(task.nativeSessionId)) continue;
     }
-    if (task.archived) continue;
-    const bucket = ensureBucket(task.repoRoot || task.workingDir, task.projectName, task.worker);
+    const bucket = ensureBucket(
+      liveSession?.cwd || task.repoRoot || task.workingDir,
+      task.projectName,
+      task.worker
+    );
     if (!bucket) continue;
+    const liveTitle = liveSession?.title?.trim();
+    const resolvedTitle =
+      liveTitle && liveTitle !== "新对话" ? liveTitle : task.title;
     bucket.sessions.push({
       kind: "task",
       id: task.id,
       nativeSessionId: task.nativeSessionId,
-      title: task.title,
+      title: resolvedTitle,
       status: task.status,
-      updatedAt: task.updatedAt,
+      updatedAt:
+        liveSession?.updatedAt && toTimestamp(liveSession.updatedAt) > toTimestamp(task.updatedAt)
+          ? liveSession.updatedAt
+          : task.updatedAt,
       task,
     });
   }
 
   for (const session of dshSessions) {
     if (hidden.has(session.id) || session.isSubagent || boundNativeIds.has(session.id)) continue;
+    const sessionCwdNorm = normalizeWorkspacePath(session.cwd ?? "");
+    if (
+      !session.active &&
+      session.title.trim() === "新对话" &&
+      syncedWorkspacePaths.size > 0 &&
+      !syncedWorkspacePaths.has(sessionCwdNorm)
+    ) {
+      continue;
+    }
     const bucket = ensureBucket(session.cwd ?? defaultRepoRoot);
     if (!bucket) continue;
     bucket.sessions.push({
@@ -275,7 +356,8 @@ export function getPreferredWorkspaceSessionId(worker: WorkspaceWorker): string 
 
 export function resolveWorkspaceContext(
   activeSessionId: string,
-  workers: WorkspaceWorker[]
+  workers: WorkspaceWorker[],
+  allTasks?: WorkerTask[]
 ): WorkspaceContext {
   if (!activeSessionId || activeSessionId === "chaobot") {
     return { isNewSession: false };
@@ -291,6 +373,38 @@ export function resolveWorkspaceContext(
     if (sessionItem) {
       return { workspace, sessionItem, isNewSession: false };
     }
+  }
+
+  const fallbackTask = allTasks?.find((t) => t.id === activeSessionId);
+  if (fallbackTask) {
+    const targetNorm = normalizeWorkspacePath(fallbackTask.repoRoot || fallbackTask.workingDir);
+    const matchedWorkspace =
+      workers.find((w) => normalizeWorkspacePath(w.path) === targetNorm) ?? {
+        key: `${WORKSPACE_KEY_PREFIX}${fallbackTask.worker}:${targetNorm || fallbackTask.id}`,
+        name: fallbackTask.projectName || getWorkspaceBasename(fallbackTask.repoRoot || fallbackTask.workingDir) || "工作区",
+        displayName:
+          fallbackTask.projectName || getWorkspaceBasename(fallbackTask.repoRoot || fallbackTask.workingDir) || "工作区",
+        path: fallbackTask.repoRoot || fallbackTask.workingDir,
+        sessions: [],
+        worker: fallbackTask.worker,
+        runningCount: 0,
+        waitingInputCount: 0,
+        waitingApprovalCount: 0,
+        unread: false,
+      };
+    return {
+      workspace: matchedWorkspace,
+      sessionItem: {
+        kind: "task",
+        id: fallbackTask.id,
+        nativeSessionId: fallbackTask.nativeSessionId,
+        title: fallbackTask.title,
+        status: fallbackTask.status,
+        updatedAt: fallbackTask.updatedAt,
+        task: fallbackTask,
+      },
+      isNewSession: false,
+    };
   }
 
   return { isNewSession: false };

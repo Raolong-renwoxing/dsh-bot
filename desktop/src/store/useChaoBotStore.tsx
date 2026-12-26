@@ -162,6 +162,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const [toolScans, setToolScans] = useState<ToolScanItem[]>(initial.toolScans);
   const [dshBridge, setDshBridge] = useState<DshBridgeStatus>(initial.dshBridge);
   const [dshSessionsError, setDshSessionsError] = useState("");
+  const [dshSessionsLoaded, setDshSessionsLoaded] = useState(false);
   const [archivedIds, setArchivedIds] = useState<string[]>([]);
   const [dshSessions, setDshSessions] = useState<DshSessionSummary[]>(initial.dshSessions);
   const [tasks, setTasks] = useState<WorkerTask[]>(initial.tasks);
@@ -357,10 +358,15 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const [refreshIndex, setRefreshIndex] = useState(0);
   const refreshDshSessions = useCallback(() => setRefreshIndex((i) => i + 1), []);
   useEffect(() => {
-    if (connectionMode !== "live") return;
+    if (connectionMode !== "live") {
+      setDshSessionsLoaded(false);
+      return;
+    }
     setDshSessionsError("");
     if (!dshBridge.connected) {
       setDshSessions([]);
+      setArchivedIds([]);
+      setDshSessionsLoaded(false);
       return;
     }
     let cancelled = false;
@@ -375,6 +381,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         setDshSessionsError("");
         setDshSessions(res.sessions);
         setArchivedIds(res.archivedSessionIds ?? []);
+        setDshSessionsLoaded(true);
       } catch {
         if (!cancelled) setDshSessionsError("读取超时，请刷新重试");
       }
@@ -463,9 +470,22 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         dshSessions,
         tasks,
         config.tools.defaultRepoRoot,
-        archivedIds
+        archivedIds,
+        {
+          dshConnected: connectionMode === "live" && dshBridge.connected,
+          dshSessionsLoaded,
+        }
       ),
-    [config.tools.defaultRepoRoot, dshBridge.workspaces, dshSessions, tasks, archivedIds]
+    [
+      archivedIds,
+      config.tools.defaultRepoRoot,
+      connectionMode,
+      dshBridge.connected,
+      dshBridge.workspaces,
+      dshSessions,
+      dshSessionsLoaded,
+      tasks,
+    ]
   );
 
   const pendingApprovals = useMemo(

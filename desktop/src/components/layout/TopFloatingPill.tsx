@@ -95,49 +95,51 @@ export function TopFloatingPill({ onOpenMobileDrawer }: TopFloatingPillProps) {
         className="pointer-events-auto flex min-w-0 items-center justify-end gap-1.5 justify-self-end pt-0.5 sm:gap-2"
         data-tauri-drag-region
       >
-        <button
-          id="connection-status-pill"
-          type="button"
-          onClick={() => void reconnectDaemon()}
-          title={
-            connectionMode === "live"
-              ? "已连接本机 ChaoBot 后端 (127.0.0.1:8787)"
-              : "未检测到本机服务，当前仅预览不会执行真实操作，点击重连 127.0.0.1"
-          }
-          aria-label={connectionMode === "live" ? "本机后端已连接，点击刷新" : "仅预览，不执行，点击重连"}
-          className={
-            connectionMode === "demo"
-              ? "inline-flex min-h-8 items-center gap-1.5 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2.5 py-1 text-[length:var(--fs-xs)] font-medium text-[var(--amber)] transition-colors hover:opacity-90"
-              : "glass-surface inline-flex min-h-8 items-center gap-1.5 rounded-full px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
-          }
-        >
-          <StatusDot variant={connectionMode === "live" ? "online" : "warning"} />
-          <span
+        <div className="chaobot-top-utility-pills flex items-center gap-1.5 sm:gap-2">
+          <button
+            id="connection-status-pill"
+            type="button"
+            onClick={() => void reconnectDaemon()}
+            title={
+              connectionMode === "live"
+                ? "已连接本机 ChaoBot 后端 (127.0.0.1:8787)"
+                : "未检测到本机服务，当前仅预览不会执行真实操作，点击重连 127.0.0.1"
+            }
+            aria-label={connectionMode === "live" ? "本机后端已连接，点击刷新" : "仅预览，不执行，点击重连"}
             className={
               connectionMode === "demo"
-                ? "chaobot-pill-label-long whitespace-nowrap"
-                : "chaobot-pill-label-long hidden font-mono text-[length:var(--fs-2xs)] xl:inline"
+                ? "inline-flex min-h-8 items-center gap-1.5 rounded-full border border-[var(--amber-border)] bg-[var(--amber-bg)] px-2.5 py-1 text-[length:var(--fs-xs)] font-medium text-[var(--amber)] transition-colors hover:opacity-90"
+                : "glass-surface inline-flex min-h-8 items-center gap-1.5 rounded-full px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
             }
           >
-            {connectionMode === "live" ? "127.0.0.1" : "仅预览，不执行"}
-          </span>
-          <RefreshCw className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
-        </button>
+            <StatusDot variant={connectionMode === "live" ? "online" : "warning"} />
+            <span
+              className={
+                connectionMode === "demo"
+                  ? "chaobot-pill-label-long whitespace-nowrap"
+                  : "chaobot-pill-label-long hidden font-mono text-[length:var(--fs-2xs)] xl:inline"
+              }
+            >
+              {connectionMode === "live" ? "127.0.0.1" : "仅预览，不执行"}
+            </span>
+            <RefreshCw className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
+          </button>
 
-        <button
-          id="top-cmdk-btn"
-          type="button"
-          onClick={() => setCommandPaletteOpen(true)}
-          title="搜索会话或快捷操作 (Ctrl+K)"
-          aria-label="搜索会话或快捷操作"
-          className="glass-surface inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
-        >
-          <Command className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span className="font-mono text-[length:var(--fs-2xs)]">K</span>
-        </button>
+          <button
+            id="top-cmdk-btn"
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="搜索会话或快捷操作 (Ctrl+K)"
+            aria-label="搜索会话或快捷操作"
+            className="glass-surface inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-1 text-[length:var(--fs-xs)] text-[var(--on-surface-variant)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--on-surface)]"
+          >
+            <Command className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span className="font-mono text-[length:var(--fs-2xs)]">K</span>
+          </button>
+        </div>
 
         {isTauriDesktop() && (
-          <div className="ml-0.5 flex items-center border-l border-[var(--hairline)] pl-1 text-[var(--on-surface-variant)]">
+          <div className="chaobot-window-controls ml-0.5 flex items-center border-l border-[var(--hairline)] pl-1 text-[var(--on-surface-variant)]">
             <button
               type="button"
               title="最小化"

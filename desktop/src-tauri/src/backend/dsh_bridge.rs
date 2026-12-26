@@ -42,20 +42,34 @@ impl DshWorkspaceInfo {
 struct WorkspaceCache {
     items: Vec<DshWorkspaceInfo>,
     archived: HashSet<String>,
+    archived_workspaces: HashSet<String>,
 }
 
 impl WorkspaceCache {
     fn apply(&mut self, frame: &Value) {
         let baseline = matches!(frame["type"].as_str(), Some("baseline" | "replace") | None);
         if baseline || frame["type"] == "archived" {
-            self.archived = frame["value"]["archivedSessionIds"]
+            if let Some(arr) = frame["value"]["archivedSessionIds"]
                 .as_array()
                 .or_else(|| frame["archivedSessionIds"].as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
+                .or_else(|| (frame["type"] == "archived").then(|| frame["value"]["sessionIds"].as_array().or_else(|| frame["sessionIds"].as_array())).flatten())
+            {
+                self.archived = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            if let Some(arr) = frame["value"]["archivedWorkspaceIds"]
+                .as_array()
+                .or_else(|| frame["archivedWorkspaceIds"].as_array())
+            {
+                self.archived_workspaces = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
         }
         apply_workspace_follow_frame(&mut self.items, frame);
     }
@@ -65,6 +79,7 @@ impl WorkspaceCache {
             .iter()
             .filter(|w| {
                 !w.archived
+                    && !self.archived_workspaces.contains(&w.id)
                     && (w.session_ids.is_empty()
                         || w.session_ids.iter().any(|id| !self.archived.contains(id)))
             })
@@ -74,7 +89,11 @@ impl WorkspaceCache {
 
     fn archived_ids(&self) -> HashSet<String> {
         let mut ids = self.archived.clone();
-        for workspace in self.items.iter().filter(|w| w.archived) {
+        for workspace in self
+            .items
+            .iter()
+            .filter(|w| w.archived || self.archived_workspaces.contains(&w.id))
+        {
             ids.extend(workspace.session_ids.iter().cloned());
         }
         ids
@@ -134,6 +153,7 @@ pub enum DshBridgeEvent {
     Disconnected {
         reason: String,
     },
+    WorkspacesChanged,
     StreamItem {
         stream_id: String,
         value: Value,
@@ -463,8 +483,11 @@ impl DshDesktopBridge {
                                                 }
                                             }
                                         } else if stream_id == "$workspaces" {
-                                            let mut guard = me.workspaces_cache.write().await;
-                                            guard.apply(&value);
+                                            {
+                                                let mut guard = me.workspaces_cache.write().await;
+                                                guard.apply(&value);
+                                            }
+                                            let _ = me.events_tx.send(DshBridgeEvent::WorkspacesChanged);
                                         } else if !stream_id.is_empty() {
                                             let _ = me.events_tx.send(DshBridgeEvent::StreamItem {
                                                 stream_id: stream_id.to_string(),
@@ -1846,6 +1869,10 @@ fn is_archived(value: &Value) -> bool {
     value["archived"] == true || value["isArchived"] == true || !value["archivedAt"].is_null()
 }
 
+fn is_blank_session(session: &Value, values: &Value) -> bool {
+    values["sessionListMetadata"]["blank"] == true || session["blank"] == true
+}
+
 fn session_id(value: &Value) -> Option<&str> {
     value["sessionId"]
         .as_str()
@@ -1867,9 +1894,17 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
         let Some(parent_id) = session_id(parent) else {
             continue;
         };
-        if let Some(items) = parent["projections"]["values"]["subagentCatalog"].as_array() {
+        let subagent_catalog = &parent["projections"]["values"]["subagentCatalog"];
+        if let Some(items) = subagent_catalog
+            .as_array()
+            .or_else(|| subagent_catalog["head"]["values"].as_array())
+        {
             for child in items {
-                if let Some(id) = session_id(child) {
+                if let Some(id) = child["childId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| session_id(child))
+                {
                     catalog.insert(id, (parent_id, child["label"].as_str()));
                 }
             }
@@ -1881,6 +1916,14 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
             let id = session_id(s)?;
             let values = &s["projections"]["values"];
             if is_archived(s) || is_archived(values) {
+                return None;
+            }
+            let active = running_parents.contains(id)
+                || s["running"]
+                    .as_bool()
+                    .or_else(|| s["active"].as_bool())
+                    .unwrap_or(false);
+            if !active && is_blank_session(s, values) {
                 return None;
             }
             let parent = catalog.get(id);
@@ -1938,10 +1981,7 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
                     .or_else(|| s["projectPath"].as_str())
                     .map(str::to_string),
                 updated_at,
-                active: running_parents.contains(id) || s["running"]
-                    .as_bool()
-                    .or_else(|| s["active"].as_bool())
-                    .unwrap_or(false),
+                active,
             })
         })
         .take(limit)
@@ -2007,6 +2047,79 @@ mod tests {
             1,
         );
         assert_eq!(sessions[0].id, "b");
+    }
+
+    #[test]
+    fn filters_blank_draft_sessions_and_parses_nested_subagent_catalog() {
+        let sample = json!({
+            "items": [
+                {
+                    "sessionId": "session-blank-removed-ws",
+                    "cwd": "E:\\wechat_data",
+                    "running": false,
+                    "projections": {
+                        "values": {
+                            "title": null,
+                            "sessionListMetadata": { "blank": true, "lastPromptAt": null }
+                        }
+                    }
+                },
+                {
+                    "sessionId": "session-real",
+                    "cwd": "E:\\wangzi",
+                    "running": false,
+                    "projections": {
+                        "values": {
+                            "title": "企业微信无法停止远程dsh",
+                            "sessionListMetadata": { "blank": false, "lastPromptAt": 1798282246734i64 },
+                            "subagentCatalog": {
+                                "head": {
+                                    "values": [
+                                        { "childId": "child-nested", "label": "调研企微接口" }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "sessionId": "child-nested",
+                    "cwd": "E:\\wangzi",
+                    "running": false
+                }
+            ]
+        });
+        let list = parse_session_list(&sample, 10);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|s| s.id != "session-blank-removed-ws"));
+        assert_eq!(list[0].id, "session-real");
+        assert!(!list[0].is_subagent);
+        assert_eq!(list[1].id, "child-nested");
+        assert!(list[1].is_subagent);
+        assert_eq!(list[1].title, "调研企微接口");
+        assert_eq!(list[1].parent_session_id.as_deref(), Some("session-real"));
+    }
+
+    #[test]
+    fn workspace_cache_preserves_archived_across_replace_without_archived_field() {
+        let mut cache = WorkspaceCache::default();
+        cache.apply(&json!({"type":"baseline","value":{
+            "archivedSessionIds":["s1"],
+            "archivedWorkspaceIds":["ws-old"],
+            "items":[
+                {"workspaceId":"ws-old","path":"E:\\wechat_data"},
+                {"workspaceId":"ws-live","path":"E:\\wangzi","sessionIds":["s2"]}
+            ]
+        }}));
+        assert_eq!(cache.visible().len(), 1);
+        assert_eq!(cache.visible()[0].id, "ws-live");
+        cache.apply(&json!({"type":"replace","value":{
+            "items":[
+                {"workspaceId":"ws-live","path":"E:\\wangzi","sessionIds":["s1","s2"]}
+            ]
+        }}));
+        assert!(cache.archived_ids().contains("s1"));
+        assert_eq!(cache.visible().len(), 1);
     }
 
     #[test]

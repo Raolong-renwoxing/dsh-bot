@@ -29,6 +29,7 @@ import { StepsDisclosure } from "@/components/chat/StepsDisclosure";
 import { TaskDispatchCard } from "@/components/chat/TaskDispatchCard";
 import { ThinkingDisclosure } from "@/components/chat/ThinkingDisclosure";
 import { BotAvatar } from "@/components/ui/BotAvatar";
+import { ScrollArea } from "@/components/ui/ScrollArea";
 import { ChatSkeleton } from "@/components/ui/SkeletonShimmer";
 import { StatusDot } from "@/components/ui/StatusDot";
 import { cn, formatClockTime, getWorkerMeta, splitThinkingContent, TASK_STATUS_META } from "@/lib/utils";
@@ -103,6 +104,7 @@ export function ChatCanvas() {
     connectionMode,
     activeSessionId,
     selectSession,
+    tasks,
     workspaceWorkers,
     messagesBySession,
     approvals,
@@ -132,8 +134,8 @@ export function ChatCanvas() {
   const morePopoverRef = useRef<HTMLDivElement | null>(null);
 
   const { workspace, sessionItem, isNewSession } = useMemo(
-    () => resolveWorkspaceContext(activeSessionId, workspaceWorkers),
-    [activeSessionId, workspaceWorkers]
+    () => resolveWorkspaceContext(activeSessionId, workspaceWorkers, tasks),
+    [activeSessionId, tasks, workspaceWorkers]
   );
 
   const activeTask: WorkerTask | undefined =
@@ -250,7 +252,12 @@ export function ChatCanvas() {
 
   useEffect(() => {
     if (!activeDshSession && !isNewSession && pinnedToBottomRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      const el = scrollContainerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      } else {
+        bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      }
     }
   }, [
     activeDshSession,
@@ -269,6 +276,12 @@ export function ChatCanvas() {
     const pinned = distanceFromBottom <= 96;
     pinnedToBottomRef.current = pinned;
     setShowJumpBottom(!pinned && el.scrollHeight > el.clientHeight + 160);
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      pinnedToBottomRef.current = false;
+    }
   };
 
   const handleRefreshState = async () => {
@@ -487,12 +500,17 @@ export function ChatCanvas() {
         </div>
       )}
 
-      <div
+      <ScrollArea
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        onWheel={handleWheel}
         key={`${activeSessionId}-${workerSubView}`}
-        className={cn(
-          "animate-session-enter flex-1 overflow-y-auto px-[var(--canvas-px)] pb-3",
+        showTopShadow={!isMasterView && Boolean(workspace)}
+        showBottomShadow
+        railOffsetTop={!isMasterView && workspace ? "6px" : "var(--master-top-offset)"}
+        className="animate-session-enter"
+        viewportClassName={cn(
+          "px-[var(--canvas-px)] pb-3",
           !isMasterView && workspace
             ? "pt-4 scroll-pt-4"
             : "pt-[var(--master-top-offset)] scroll-pt-[var(--master-top-offset)]"
@@ -954,7 +972,7 @@ export function ChatCanvas() {
             </div>
           )}
         </div>
-      </div>
+      </ScrollArea>
 
       {showJumpBottom && (
         <button
@@ -962,9 +980,12 @@ export function ChatCanvas() {
           onClick={() => {
             pinnedToBottomRef.current = true;
             setShowJumpBottom(false);
-            bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+            scrollContainerRef.current?.scrollTo({
+              top: scrollContainerRef.current.scrollHeight,
+              behavior: "smooth",
+            });
           }}
-          className="glass-surface absolute right-[var(--canvas-px)] bottom-4 z-20 inline-flex min-h-8 items-center gap-1.5 rounded-full px-3 py-1.5 text-[length:var(--fs-xs)] text-[var(--on-surface)] shadow-md hover:bg-[var(--surface-active)]"
+          className="glass-surface absolute right-[calc(var(--canvas-px)+0.5rem)] bottom-4 z-20 inline-flex min-h-8 items-center gap-1.5 rounded-full px-3 py-1.5 text-[length:var(--fs-xs)] text-[var(--on-surface)] shadow-md hover:bg-[var(--surface-active)]"
         >
           <ArrowDown className="h-3.5 w-3.5" />
           回到底部

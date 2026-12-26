@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { BotAvatar } from "@/components/ui/BotAvatar";
+import { ScrollArea } from "@/components/ui/ScrollArea";
 import { StatusDot, type DotVariant } from "@/components/ui/StatusDot";
 import { cn, formatRelativeTime, TASK_STATUS_META } from "@/lib/utils";
 import {
@@ -82,7 +83,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
     [tasks, workspaceWorkers]
   );
 
-  const current = resolveWorkspaceContext(activeSessionId, workspaceWorkers).workspace;
+  const current = resolveWorkspaceContext(activeSessionId, workspaceWorkers, tasks).workspace;
   const toggleWorkspace = (key: string) =>
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
 
@@ -173,7 +174,11 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 pb-3">
+      <ScrollArea
+        showTopShadow
+        showBottomShadow
+        viewportClassName="px-3 pb-3"
+      >
         {needsAttention.length > 0 && (
           <div className="mt-2 mb-3.5">
             <div className="mb-1.5 flex items-center justify-between px-2">
@@ -314,7 +319,7 @@ export function BotSidebar({ onNavigate }: BotSidebarProps) {
             </p>
           )}
         </div>
-      </div>
+      </ScrollArea>
 
       <div className="border-t border-[var(--hairline)] p-3">
         {missingSetupItem && (

@@ -139,6 +139,10 @@ impl BackendState {
                             .await;
                         watcher.refresh_dsh_status_and_broadcast().await;
                     }
+                    Ok(DshBridgeEvent::WorkspacesChanged) => {
+                        let Some(watcher) = weak_app.upgrade() else { break };
+                        watcher.refresh_dsh_status_and_broadcast().await;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     _ => {}

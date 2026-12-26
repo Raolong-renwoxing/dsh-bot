@@ -34,8 +34,9 @@
   --hairline: rgba(235, 232, 220, 0.09);
   --hairline-strong: rgba(235, 232, 220, 0.16);
   --specular-top: rgba(235, 232, 220, 0.07);
-  --scrollbar-thumb: #596055;
-  --scrollbar-thumb-hover: #747d6f;
+  --scrollbar-thumb: rgba(215, 212, 198, 0.28);
+  --scrollbar-thumb-hover: rgba(215, 212, 198, 0.50);
+  --scrollbar-thumb-drag: rgba(127, 182, 150, 0.72);
   --scrollbar-track: transparent;
 
   /* Soft Warm Ivory Text Contrast Hierarchy */
@@ -138,8 +139,9 @@
   --hairline: rgba(45, 54, 44, 0.10);
   --hairline-strong: rgba(45, 54, 44, 0.18);
   --specular-top: rgba(255, 255, 255, 0.65);
-  --scrollbar-thumb: #848b7e;
-  --scrollbar-thumb-hover: #646c5f;
+  --scrollbar-thumb: rgba(38, 43, 36, 0.24);
+  --scrollbar-thumb-hover: rgba(38, 43, 36, 0.44);
+  --scrollbar-thumb-drag: rgba(61, 122, 90, 0.68);
   --scrollbar-track: transparent;
 
   --on-surface: #262b24;
