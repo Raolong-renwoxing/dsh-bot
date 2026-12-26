@@ -1,4 +1,5 @@
 //! Local shell approvals are independent of DSH's connection-bound waterfall requests.
+use super::dsh_bridge::same_path;
 use super::models::{
     ApprovalExecution, ApprovalRequest, ChatMessage, StoredConfig, TaskStatus, WorkerKind,
     WsServerEvent,
@@ -111,16 +112,28 @@ pub(super) async fn decide(
 ) -> Result<bool, String> {
     let result = st
         .commit(|state, events| {
-            let apr = state.approvals.get_mut(&id).ok_or("未找到对应的审批记录")?;
-            if apr.status != "pending" || apr.execution.is_some() {
-                return Ok(None);
+            let (apr_task_id, apr_target_path) = {
+                let apr = state.approvals.get(&id).ok_or("未找到对应的审批记录")?;
+                if apr.status != "pending" || apr.execution.is_some() {
+                    return Ok(None);
+                }
+                (apr.task_id.clone(), apr.target_path.clone())
+            };
+            if approved
+                && state.approvals.values().any(|other| {
+                    other.id != id
+                        && other.execution == Some(ApprovalExecution::Running)
+                        && same_path(&other.target_path, &apr_target_path)
+                })
+            {
+                return Err("该目录已有本机审批命令正在执行，请等待完成后再操作。".into());
             }
-            if apr.task_id != "chaobot" {
+            if apr_task_id != "chaobot" {
                 let target = state.tasks.iter_mut().find(|t| {
-                    t.id == apr.task_id
+                    t.id == apr_task_id
                         && !t.archived
                         && t.status == TaskStatus::WaitingApproval
-                        && t.working_dir == apr.target_path
+                        && same_path(&t.working_dir, &apr_target_path)
                         && (t.attempt_id.is_empty() || t.attempt_id == id)
                 });
                 if approved && target.is_none() {
@@ -144,6 +157,7 @@ pub(super) async fn decide(
                     events.push(WsServerEvent::TaskUpdated { task: task.clone() });
                 }
             }
+            let apr = state.approvals.get_mut(&id).ok_or("未找到对应的审批记录")?;
             apr.status = if approved { "approved" } else { "rejected" }.into();
             apr.decided_at = Some(Utc::now().to_rfc3339());
             apr.note = note.filter(|s| !s.trim().is_empty());

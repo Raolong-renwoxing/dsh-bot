@@ -214,7 +214,7 @@ async fn ambiguous_dispatch_asks_before_starting_a_worker() {
             },
         ).await;
         assert!(result.reply.contains("还未派单"), "{}", result.reply);
-        assert!(result.dispatched_task_id.is_none());
+        assert!(result.dispatched_task_id().is_none());
         assert!(st.state.read().await.tasks.is_empty());
     }
 }
@@ -1223,9 +1223,9 @@ async fn wecom_resumes_existing_dsh_session_by_title_with_router_context() {
         },
     )
     .await;
-    assert!(outcome.dispatched_task_id.is_some(), "{}", outcome.reply);
+    assert!(outcome.dispatched_task_id().is_some(), "{}", outcome.reply);
     assert!(outcome.reply.contains("续接原会话"), "{}", outcome.reply);
-    let task_id = outcome.dispatched_task_id.unwrap();
+    let task_id = outcome.dispatched_task_id().unwrap().to_string();
 
     dsh_mock.await.unwrap();
     timeout(Duration::from_secs(4), async {
@@ -1459,10 +1459,10 @@ async fn conversational_dsh_options_query_and_dispatch_apply_options() {
         },
     )
     .await;
-    assert!(dispatch.dispatched_task_id.is_some(), "{}", dispatch.reply);
+    assert!(dispatch.dispatched_task_id().is_some(), "{}", dispatch.reply);
     assert!(dispatch.reply.contains("auto/gpt-6-luna"), "{}", dispatch.reply);
     assert!(dispatch.reply.contains("workspace-write"), "{}", dispatch.reply);
-    let task_id = dispatch.dispatched_task_id.unwrap();
+    let task_id = dispatch.dispatched_task_id().unwrap().to_string();
 
     dsh_mock.await.unwrap();
     timeout(Duration::from_secs(4), async {
@@ -2127,7 +2127,7 @@ async fn supervisor_chat_tool_loop_configures_and_dispatches_dsh_on_followup() {
         },
     )
     .await;
-    assert!(outcome.dispatched_task_id.is_some(), "{}", outcome.reply);
+    assert!(outcome.dispatched_task_id().is_some(), "{}", outcome.reply);
     assert!(outcome.reply.contains("workbuddy-ai/hy4.1-flash"), "{}", outcome.reply);
     dsh_mock.await.unwrap();
     let _ = std::fs::remove_dir_all(&demo_repo);

@@ -37,7 +37,7 @@ pub struct LlmReply {
     pub content: String,
     pub intercepted: bool,
     pub thinking: Option<String>,
-    pub dispatched_task_id: Option<String>,
+    pub dispatched_task_ids: Vec<String>,
     pub outbound_files: Vec<PathBuf>,
 }
 
@@ -262,7 +262,7 @@ pub async fn chat_with_supervisor(
     };
 
     let mut thinking_parts = Vec::new();
-    let mut dispatched_task_id: Option<String> = None;
+    let mut dispatched_task_ids: Vec<String> = Vec::new();
     let mut outbound_files: Vec<PathBuf> = Vec::new();
 
     // A model retry can assign a fresh call id to the same mutation. Compare parsed
@@ -289,8 +289,13 @@ pub async fn chat_with_supervisor(
         let resp = match response {
             Ok(resp) => resp,
             Err(err) if steps.is_empty() => return Err(err),
-            Err(_) => {
-                fallback = "模型连接中断，已停止本轮。请核对执行步骤后继续。".into();
+            Err(err) => {
+                if let Some((st, _)) = tool_ctx {
+                    st.push_log(format!("WARN chaobot::llm — 工具后模型调用失败：{err}"))
+                        .await;
+                }
+                let detail: String = err.chars().take(120).collect();
+                fallback = format!("模型调用失败（{detail}），已停止本轮。请核对执行步骤后继续。");
                 break;
             }
         };
@@ -310,7 +315,7 @@ pub async fn chat_with_supervisor(
                 content,
                 intercepted,
                 thinking,
-                dispatched_task_id,
+                dispatched_task_ids,
                 outbound_files,
             });
         }
@@ -372,7 +377,9 @@ pub async fn chat_with_supervisor(
             })
             .await?;
             if let Some(id) = result.dispatched_task_id {
-                dispatched_task_id = Some(id);
+                if !dispatched_task_ids.contains(&id) {
+                    dispatched_task_ids.push(id);
+                }
             }
             if let Some(path) = result.outbound_file {
                 outbound_files.push(path);
@@ -394,7 +401,7 @@ pub async fn chat_with_supervisor(
         content: format!("{fallback}\n\n{}", super::execution::step_summary(&steps)),
         intercepted,
         thinking: (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n\n")),
-        dispatched_task_id,
+        dispatched_task_ids,
         outbound_files,
     })
 }

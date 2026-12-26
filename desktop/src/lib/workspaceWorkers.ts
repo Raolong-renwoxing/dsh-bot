@@ -82,6 +82,7 @@ function toTimestamp(iso?: string): number {
 
 function sessionPriority(item: WorkspaceSessionItem): number {
   if (item.kind === "task") {
+    if (item.task?.needsReview) return 5;
     if (item.status === "waiting_approval") return 4;
     if (item.status === "waiting_input") return 3;
     if (item.status === "running" || item.status === "queued") return 2;

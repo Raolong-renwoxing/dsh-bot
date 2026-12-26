@@ -416,7 +416,7 @@ pub(super) async fn claim_message(st: &BackendState, key: (String, String)) -> s
 
 #[derive(Default)]
 pub(super) struct ConversationState {
-    jobs: JoinSet<(Value, Option<(String, Delivery)>, Vec<FileUploadRequest>)>,
+    jobs: JoinSet<(Value, Vec<(String, Delivery)>, Vec<FileUploadRequest>)>,
     chats: HashMap<(u8, String, String), Arc<Mutex<ChatContext>>>,
     // Retain destination and unacknowledged chunks across socket reconnects.
     deliveries: HashMap<String, Delivery>,
@@ -745,12 +745,12 @@ async fn answer(
     st: Arc<BackendState>,
     msg: &Incoming,
     context: &mut ChatContext,
-) -> (String, Option<String>, Vec<PathBuf>) {
+) -> (String, Vec<String>, Vec<PathBuf>) {
     if msg.content.is_empty() {
-        return ("请发送文字消息。".into(), None, Vec::new());
+        return ("请发送文字消息。".into(), Vec::new(), Vec::new());
     }
     if matches!(msg.content.as_str(), "帮助" | "怎么派单" | "DSH 帮助") {
-        return ("派单：在 demo 工作区补单测\n进度 — 查看最近任务\n结果 — 取回最近一次回复\n继续：列出测试结果 — 在原会话追问".into(), None, Vec::new());
+        return ("派单：在 demo 工作区补单测\n进度 — 查看最近任务\n结果 — 取回最近一次回复\n继续：列出测试结果 — 在原会话追问".into(), Vec::new(), Vec::new());
     }
     let status_query = matches!(
         msg.content.trim_end_matches(['?', '？']),
@@ -761,7 +761,7 @@ async fn answer(
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
     if let Some(number) = workspace_number {
         if context.pending.is_none() {
-            return ("当前没有需要选择的工作区。".into(), None, vec![]);
+            return ("当前没有需要选择的工作区。".into(), Vec::new(), vec![]);
         }
         content = number.to_owned();
     } else {
@@ -774,7 +774,7 @@ async fn answer(
                         .find(|t| t.id == task && !t.archived).map(|t| t.status);
                     if status == Some(TaskStatus::WaitingApproval) {
                         context.inbox.lock().unwrap().finish(&key, false);
-                        return ("请先在 DSH 桌面端确认，再发「进度」查看待答问题。".into(), None, vec![]);
+                        return ("请先在 DSH 桌面端确认，再发「进度」查看待答问题。".into(), Vec::new(), vec![]);
                     }
                     let live = status == Some(TaskStatus::WaitingInput);
                     let accepted = live && st.dsh_bridge.answer_question(&key, value).await.is_ok();
@@ -795,24 +795,24 @@ async fn answer(
                     }
                 }
             };
-            return (reply, None, vec![]);
+            return (reply, Vec::new(), vec![]);
         }
     }
     let mut repo_root = None;
     if let Some(pending) = context.pending.take_if(|_| !status_query) {
         if matches!(content.as_str(), "取消" | "算了" | "不用了") {
-            return ("已取消，本次没有派单。".into(), None, Vec::new());
+            return ("已取消，本次没有派单。".into(), Vec::new(), Vec::new());
         }
         if content.chars().all(|c| c.is_ascii_digit()) {
             if pending.created.elapsed() > Duration::from_secs(300) {
-                return ("工作区选择已过期，请重新发送任务。".into(), None, Vec::new());
+                return ("工作区选择已过期，请重新发送任务。".into(), Vec::new(), Vec::new());
             }
             let index = content.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
             let Some(selected) = index.and_then(|i| pending.choices.get(i)) else {
                 context.pending = Some(pending);
                 return (
                     "编号不在列表里，请回复列表中的编号或「取消」。".into(),
-                    None,
+                    Vec::new(),
                     Vec::new(),
                 );
             };
@@ -827,7 +827,7 @@ async fn answer(
                     .any(|w| w.id == selected.id && w.path == selected.path);
             }
             if !still_valid {
-                return ("工作区已变更，未派单。请重新发送任务。".into(), None, Vec::new());
+                return ("工作区已变更，未派单。请重新发送任务。".into(), Vec::new(), Vec::new());
             }
             content = pending.prompt;
             repo_root = Some(selected.path.clone());
@@ -867,18 +867,18 @@ async fn answer(
         };
         if let Some(prompt) = followup {
             if prompt.is_empty() {
-                return ("请在「继续：」后面写上要追问的内容。".into(), None, Vec::new());
+                return ("请在「继续：」后面写上要追问的内容。".into(), Vec::new(), Vec::new());
             }
             if let Some((id, _)) = recent_target {
                 super::server::continue_dsh_task(&st, &id, prompt.to_owned(), "wecom", None).await
             } else {
-                return ("当前聊天还没有你的 DSH 任务，请先指定工作区发起任务。".into(), None, vec![]);
+                return ("当前聊天还没有你的 DSH 任务，请先指定工作区发起任务。".into(), Vec::new(), vec![]);
             }
         } else {
             let Some((id, first)) = recent_target else {
                 return (
                     "当前聊天还没有你的 DSH 任务。直接告诉我你想让 DSH 做什么即可开始。".into(),
-                    None,
+                    Vec::new(),
                     Vec::new(),
                 );
             };
@@ -892,7 +892,7 @@ async fn answer(
                         .as_ref()
                         .is_some_and(|sid| archived.contains(sid))
             }) else {
-                return ("上次任务已归档或不存在。".into(), None, Vec::new());
+                return ("上次任务已归档或不存在。".into(), Vec::new(), Vec::new());
             };
             if let Some(page) = result_query.filter(|_| !task.active() && !task.needs_review) {
                 if let Some(reply) = state
@@ -900,7 +900,7 @@ async fn answer(
                     .get("chaobot")
                     .and_then(|messages| task_replies(messages, &id, first).next_back())
                 {
-                    return (result_page(reply, page), None, Vec::new());
+                    return (result_page(reply, page), Vec::new(), Vec::new());
                 }
             }
             let status = match task.status {
@@ -921,7 +921,7 @@ async fn answer(
                     "{} · {id} · {status}\n{}",
                     task.project_name, task.last_output_preview
                 ),
-                None,
+                Vec::new(),
                 Vec::new(),
             );
         }
@@ -952,15 +952,15 @@ async fn answer(
                 "{}\n请在 ChaoBot 桌面端查看审批卡片，企业微信回复不会放行。",
                 outcome.reply
             ),
-            None,
-            Vec::new(),
+            outcome.dispatched_task_ids,
+            outcome.outbound_files,
         );
     }
     let mut reply = outcome.reply;
-    if outcome.dispatched_task_id.is_some() && followup.is_none() {
+    if !outcome.dispatched_task_ids.is_empty() && followup.is_none() {
         reply.push_str("\n发「进度」查状态，「结果」取回回复，「继续：问题」接着聊。");
     }
-    (reply, outcome.dispatched_task_id, outcome.outbound_files)
+    (reply, outcome.dispatched_task_ids, outcome.outbound_files)
 }
 
 async fn status(st: &BackendState, latency: Option<u64>) {
@@ -992,15 +992,15 @@ pub(super) async fn listen(
                 send(&mut ws, json!({"cmd":"ping","headers":{"req_id":Uuid::new_v4().to_string()}})).await?;
             }
             Some(result) = conversation.jobs.join_next(), if !conversation.jobs.is_empty() => {
-                if let Ok((reply, dispatch, files)) = result {
-                    if let Some((task, delivery)) = dispatch {
-                        conversation.deliveries.insert(task, delivery);
+                if let Ok((reply, dispatches, files)) = result {
+                    for (task_id, delivery) in dispatches {
+                        conversation.deliveries.insert(task_id, delivery);
+                    }
+                    for req in files {
+                        conversation.enqueue_file(&st, req).await;
                     }
                     send(&mut ws, reply).await?;
-                    if !files.is_empty() {
-                        for req in files {
-                            conversation.enqueue_file(&st, req).await;
-                        }
+                    if !conversation.file_uploads.is_empty() {
                         conversation.flush_file_uploads(&st, &mut ws).await?;
                     }
                 }
@@ -1057,16 +1057,19 @@ pub(super) async fn listen(
                     let mut context = lock.lock().await;
                     let first = state.state.read().await.messages.get("chaobot").map_or(0, Vec::len);
                     let route = Route { inbox: context.inbox.clone(), message: msg.id.clone() };
-                    let ((reply, task, files), _) = tokio::join!(
+                    let ((reply, tasks, files), _) = tokio::join!(
                         ORIGIN.scope(route.clone(), answer(state, &msg, &mut context)),
                         timeout(Duration::from_secs(3), ack)
                     );
-                    let delivery = task.map(|id| {
-                        context.recent = Some((id.clone(), first));
-                        let mut delivery = Delivery::new(&msg, id, first);
-                        delivery.route = Some(route);
-                        (msg.id.clone(), delivery)
-                    });
+                    let deliveries = tasks
+                        .into_iter()
+                        .map(|id| {
+                            context.recent = Some((id.clone(), first));
+                            let mut delivery = Delivery::new(&msg, id.clone(), first);
+                            delivery.route = Some(route.clone());
+                            (id, delivery)
+                        })
+                        .collect();
                     let upload_reqs = files
                         .into_iter()
                         .map(|path| FileUploadRequest {
@@ -1075,7 +1078,7 @@ pub(super) async fn listen(
                             path,
                         })
                         .collect();
-                    (response(&msg.req, &stream, &reply, true), delivery, upload_reqs)
+                    (response(&msg.req, &stream, &reply, true), deliveries, upload_reqs)
                 });
                 send(&mut ws, opening).await?;
             }

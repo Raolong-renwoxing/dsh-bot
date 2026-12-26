@@ -36,3 +36,15 @@ test("reconciling attempts remain reachable while the DSH list is incomplete", (
     assert.equal(items[0].task.dshReceipt.reconciling, true);
   }
 });
+
+test("needsReview tasks sort ahead of active sessions in the workspace list", () => {
+  const running = {
+    ...interrupted, id: "t-2", nativeSessionId: "s2", status: "running",
+    needsReview: false, updatedAt: "2026-01-02T00:00:00Z",
+  };
+  const live = [
+    { id: "s1", title: "needs review", cwd: "D:/demo", active: false },
+    { id: "s2", title: "running", cwd: "D:/demo", active: true },
+  ];
+  assert.deepEqual(sessions([running, interrupted], live).map((s) => s.id), ["t-1", "t-2"]);
+});

@@ -174,9 +174,18 @@ export function ChatCanvas() {
 
   const approvalsByTask = useMemo(() => {
     const map = new Map<string, (typeof approvals)[string]>();
+    const stamp = (apr: (typeof approvals)[string]) => {
+      const parsed = Date.parse(apr.decidedAt ?? apr.createdAt);
+      return Number.isNaN(parsed) ? 0 : parsed;
+    };
     for (const apr of Object.values(approvals)) {
       const existing = map.get(apr.taskId);
-      if (!existing || (apr.status === "pending" && existing.status !== "pending")) {
+      if (
+        !existing ||
+        (apr.status === "pending" && existing.status !== "pending") ||
+        ((apr.status === "pending") === (existing.status === "pending") &&
+          stamp(apr) > stamp(existing))
+      ) {
         map.set(apr.taskId, apr);
       }
     }
@@ -315,6 +324,11 @@ export function ChatCanvas() {
     : trackingDsh && activeTask?.status === "running"
       ? "自动核对中"
       : activeTask && TASK_STATUS_META[activeTask.status].label;
+  const taskTone = activeTask?.needsReview
+    ? "amber"
+    : activeTask
+      ? TASK_STATUS_META[activeTask.status].tone
+      : undefined;
   const nonDefaultDshPermission =
     activeDshSession?.permissionPreset &&
     !["auto", "default", ""].includes(activeDshSession.permissionPreset.toLowerCase())
@@ -357,15 +371,15 @@ export function ChatCanvas() {
                       <span
                         className={cn(
                           "rounded-full px-2 py-0.5 text-[length:var(--fs-2xs)] font-medium",
-                          TASK_STATUS_META[activeTask.status].tone === "amber" &&
+                          taskTone === "amber" &&
                             "bg-[var(--amber-bg)] text-[var(--amber)]",
-                          TASK_STATUS_META[activeTask.status].tone === "emerald" &&
+                          taskTone === "emerald" &&
                             "bg-[var(--emerald-bg)] text-[var(--emerald)]",
-                          TASK_STATUS_META[activeTask.status].tone === "coral" &&
+                          taskTone === "coral" &&
                             "bg-[var(--coral-bg)] text-[var(--coral)]",
-                          TASK_STATUS_META[activeTask.status].tone === "accent" &&
+                          taskTone === "accent" &&
                             "bg-[var(--accent-bg)] text-[var(--accent)]",
-                          TASK_STATUS_META[activeTask.status].tone === "muted" &&
+                          taskTone === "muted" &&
                             "bg-[var(--surface-high)] text-[var(--on-surface-variant)]"
                         )}
                       >
@@ -478,6 +492,7 @@ export function ChatCanvas() {
                       )}
                       <button
                         type="button"
+                        disabled={!activeTask.archived && (activeTask.needsReview || Boolean(activeTaskPendingApproval))}
                         onClick={() => {
                           morePopoverRef.current?.hidePopover?.();
                           void controlTask(
@@ -485,7 +500,7 @@ export function ChatCanvas() {
                             activeTask.archived ? "unarchive" : "archive"
                           );
                         }}
-                        className="flex min-h-8 w-full items-center gap-2 rounded-[var(--r-xs)] px-2.5 py-2 text-left text-[var(--on-surface)] hover:bg-[var(--surface-high)]"
+                        className="flex min-h-8 w-full items-center gap-2 rounded-[var(--r-xs)] px-2.5 py-2 text-left text-[var(--on-surface)] hover:bg-[var(--surface-high)] disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         {activeTask.archived ? (
                           <>
@@ -557,15 +572,15 @@ export function ChatCanvas() {
                 <span
                   className={cn(
                     "rounded-full px-2.5 py-1 font-mono text-[length:var(--fs-2xs)] font-medium",
-                    TASK_STATUS_META[activeTask.status].tone === "amber" &&
+                    taskTone === "amber" &&
                       "bg-[var(--amber-bg)] text-[var(--amber)]",
-                    TASK_STATUS_META[activeTask.status].tone === "emerald" &&
+                    taskTone === "emerald" &&
                       "bg-[var(--emerald-bg)] text-[var(--emerald)]",
-                    TASK_STATUS_META[activeTask.status].tone === "coral" &&
+                    taskTone === "coral" &&
                       "bg-[var(--coral-bg)] text-[var(--coral)]",
-                    TASK_STATUS_META[activeTask.status].tone === "accent" &&
+                    taskTone === "accent" &&
                       "bg-[var(--accent-bg)] text-[var(--accent)]",
-                    TASK_STATUS_META[activeTask.status].tone === "muted" &&
+                    taskTone === "muted" &&
                       "bg-[var(--surface-high)] text-[var(--on-surface-variant)]"
                   )}
                 >
@@ -831,6 +846,7 @@ export function ChatCanvas() {
               {activeTask && activeTaskApproval && !activeTaskInlineApprovalAlreadyRendered && (
                 <div>
                   <ApprovalCard
+                    key={activeTaskApproval.id}
                     approval={activeTaskApproval}
                     connectionMode={connectionMode}
                     onDecide={decideApproval}

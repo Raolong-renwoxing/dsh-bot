@@ -239,11 +239,8 @@ pub(super) async fn loopback_cors_middleware(
         .and_then(|o| HeaderValue::from_str(o).ok());
 
     // WebSocket clients do not rely on CORS response headers. Check the origin
-    // before sending conversation snapshots or accepting browser decisions.
-    if req.headers().contains_key(header::ORIGIN)
-        && allowed_origin.is_none()
-        && req.uri().path() != "/bridge"
-    {
+    // before sending conversation snapshots, bridging, or accepting browser decisions.
+    if req.headers().contains_key(header::ORIGIN) && allowed_origin.is_none() {
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -592,7 +589,7 @@ async fn get_daemon_logs(State(st): State<Arc<BackendState>>) -> impl IntoRespon
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SendMessageBody {
+pub(super) struct SendMessageBody {
     dsh_options: Option<DshOptions>,
     content: String,
     worker: Option<WorkerKind>,
@@ -613,20 +610,25 @@ pub(super) struct MasterMessageInput {
 #[derive(Debug, Clone)]
 pub(super) struct MasterMessageOutcome {
     pub reply: String,
-    #[allow(dead_code)]
     pub intercepted: bool,
-    #[allow(dead_code)]
-    pub dispatched_task_id: Option<String>,
+    pub dispatched_task_ids: Vec<String>,
+    pub task: Option<WorkerTask>,
     pub workspace_choices: Vec<DshWorkspaceInfo>,
     pub outbound_files: Vec<std::path::PathBuf>,
 }
 
 impl MasterMessageOutcome {
+    #[cfg(test)]
+    pub(super) fn dispatched_task_id(&self) -> Option<&str> {
+        self.dispatched_task_ids.last().map(String::as_str)
+    }
+
     fn text(reply: String) -> Self {
         Self {
             reply,
             intercepted: false,
-            dispatched_task_id: None,
+            dispatched_task_ids: Vec::new(),
+            task: None,
             workspace_choices: Vec::new(),
             outbound_files: Vec::new(),
         }
@@ -703,15 +705,50 @@ async fn run_master_message(
                 | MasterIntent::DshStatus
         )
     );
-    if !is_readonly_det {
-        if let Some(msg) = maybe_intercept_high_risk(&st, &cfg, "chaobot", &content, input.repo_root.as_deref(), None).await {
-            return MasterMessageOutcome {
-                reply: msg,
-                intercepted: true,
-                dispatched_task_id: None,
-                workspace_choices: Vec::new(),
-                outbound_files: Vec::new(),
-            };
+    if !is_readonly_det && cfg.safety.require_high_risk_approval {
+        if let RiskAssessment::HighRisk { category, .. } = assess_input(&content) {
+            if cfg.safety.high_risk_actions.contains(&category) {
+                let target_repo = match input.repo_root.as_deref() {
+                    Some(explicit) if !explicit.trim().is_empty() => explicit.trim().to_string(),
+                    _ => {
+                        let cached = st.dsh_bridge.workspaces_snapshot().await;
+                        let workspaces = if cached.is_empty() {
+                            effective_workspaces(&st).await.0
+                        } else {
+                            cached
+                        };
+                        match resolve_repo_root(
+                            &workspaces,
+                            None,
+                            None,
+                            &content,
+                            &cfg.tools.default_repo_root,
+                        ) {
+                            Ok(path) => path,
+                            Err(reason) => return clarify_dispatch(&st, reason).await,
+                        }
+                    }
+                };
+                if let Some(msg) = maybe_intercept_high_risk(
+                    &st,
+                    &cfg,
+                    "chaobot",
+                    &content,
+                    Some(&target_repo),
+                    None,
+                )
+                .await
+                {
+                    return MasterMessageOutcome {
+                        reply: msg,
+                        intercepted: true,
+                        dispatched_task_ids: Vec::new(),
+                        task: None,
+                        workspace_choices: Vec::new(),
+                        outbound_files: Vec::new(),
+                    };
+                }
+            }
         }
     }
 
@@ -794,7 +831,8 @@ async fn run_master_message(
                 MasterMessageOutcome {
                     reply,
                     intercepted: false,
-                    dispatched_task_id: None,
+                    dispatched_task_ids: Vec::new(),
+                    task: None,
                     workspace_choices: Vec::new(),
                     outbound_files: vec![resolved],
                 }
@@ -972,7 +1010,8 @@ async fn run_master_message(
                     worker.display_name(), task.project_name, task.id
                 ),
                 intercepted: false,
-                dispatched_task_id: Some(task.id),
+                dispatched_task_ids: vec![task.id.clone()],
+                task: Some(task),
                 workspace_choices: Vec::new(),
                 outbound_files: Vec::new(),
             }
@@ -1021,7 +1060,8 @@ async fn run_master_message(
                     MasterMessageOutcome {
                         reply: reply.content,
                         intercepted: reply.intercepted,
-                        dispatched_task_id: reply.dispatched_task_id,
+                        dispatched_task_ids: reply.dispatched_task_ids,
+                        task: None,
                         workspace_choices: Vec::new(),
                         outbound_files: reply.outbound_files,
                     }
@@ -1057,7 +1097,7 @@ async fn run_master_message(
     }
 }
 
-async fn post_session_message(
+pub(super) async fn post_session_message(
     State(st): State<Arc<BackendState>>,
     Path(session_id): Path<String>,
     Json(body): Json<SendMessageBody>,
@@ -1087,8 +1127,12 @@ async fn post_session_message(
     }
 
     let result = continue_dsh_task(&st, &session_id, content, "desktop", body.dsh_options).await;
-    Json(json!({"ok":result.dispatched_task_id.is_some() || result.intercepted,
-        "intercepted":result.intercepted, "message":result.reply}))
+    Json(json!({
+        "ok": !result.dispatched_task_ids.is_empty() || result.intercepted,
+        "intercepted": result.intercepted,
+        "message": result.reply,
+        "task": result.task,
+    }))
 }
 
 pub(super) async fn continue_dsh_task(
@@ -1098,6 +1142,13 @@ pub(super) async fn continue_dsh_task(
     source: &'static str,
     options: Option<DshOptions>,
 ) -> MasterMessageOutcome {
+    let reject = |reason: String| async move {
+        if source == "desktop" {
+            MasterMessageOutcome::text(reason)
+        } else {
+            clarify_dispatch(st, reason).await
+        }
+    };
     let archived = st.dsh_bridge.archived_session_ids().await;
     let task = st
         .state
@@ -1116,27 +1167,20 @@ pub(super) async fn continue_dsh_task(
         })
         .cloned();
     let Some(mut task) = task else {
-        return clarify_dispatch(st, "会话已归档或不存在，请重新派单。".into()).await;
+        return reject("会话已归档或不存在，请重新派单。".into()).await;
     };
     if let Err(err) = task.check_start() {
-        return clarify_dispatch(st, err).await;
+        return reject(err).await;
     }
     if task.status == TaskStatus::Paused && !task.attempt_id.starts_with("apr-") {
-        return clarify_dispatch(
-            st,
-            format!(
-                "任务 {} 尚未结束，未重复派单。{}",
-                task.id, task.last_output_preview
-            ),
-        )
+        return reject(format!(
+            "任务 {} 尚未结束，未重复派单。{}",
+            task.id, task.last_output_preview
+        ))
         .await;
     }
     if source == "wecom" && (task.native_session_id.is_none() || !st.dsh_bridge.is_connected()) {
-        return clarify_dispatch(
-            st,
-            "未能连接原会话。请检查 DSH 桌面端和桥接，未新建任务。".into(),
-        )
-        .await;
+        return reject("未能连接原会话。请检查 DSH 桌面端和桥接，未新建任务。".into()).await;
     }
     let now = Utc::now().to_rfc3339();
     let user = ChatMessage {
@@ -1161,12 +1205,13 @@ pub(super) async fn continue_dsh_task(
         return MasterMessageOutcome {
             reply,
             intercepted: true,
-            dispatched_task_id: None,
+            dispatched_task_ids: Vec::new(),
+            task: None,
             workspace_choices: vec![],
             outbound_files: vec![],
         };
     }
-    let deliver_files = crate::backend::routing::wants_wecom_file_delivery(&content);
+    let deliver_files = source == "wecom" && crate::backend::routing::wants_wecom_file_delivery(&content);
     let polished = polish_dsh_prompt(&content, Some(&task.title), deliver_files);
     let previous = task.attempt_id.clone();
     task.begin_attempt();
@@ -1189,17 +1234,18 @@ pub(super) async fn continue_dsh_task(
         })
         .await
     {
-        return clarify_dispatch(st, err).await;
+        return reject(err).await;
     }
     let reply = format!(
         "已续接 {} 的 DSH 会话（{}）。完成后会在这里回复。",
         task.project_name, task.id
     );
-    start_worker(st.clone(), task, polished, options);
+    start_worker(st.clone(), task.clone(), polished, options);
     MasterMessageOutcome {
         reply,
         intercepted: false,
-        dispatched_task_id: Some(session_id.to_owned()),
+        dispatched_task_ids: vec![session_id.to_owned()],
+        task: Some(task),
         workspace_choices: vec![],
         outbound_files: vec![],
     }
@@ -2127,7 +2173,8 @@ pub(super) async fn execute_supervisor_tool(
             let cfg = st.config.read().await.clone();
             let ws_hint = opt_str("workspace");
             let session_hint = opt_str("session");
-            let deliver_files = args["deliver_files_to_wecom"].as_bool().unwrap_or(false);
+            let deliver_files =
+                source == "wecom" && args["deliver_files_to_wecom"].as_bool().unwrap_or(false);
             let raw_opts = crate::backend::routing::RouterDshOptions {
                 model: opt_str("model"),
                 reasoning_effort: opt_str("reasoning_effort"),
@@ -2226,6 +2273,9 @@ pub(super) async fn execute_supervisor_tool(
             }
         }
         "wecom_send_file" => {
+            if source != "wecom" {
+                return ToolExecOutcome::error("仅在企业微信对话中支持回传文件。".into());
+            }
             let Some(fp) = opt_str("file_path") else {
                 return ToolExecOutcome::error("缺少 file_path 参数。".into());
             };
@@ -3172,6 +3222,13 @@ pub(super) async fn post_control_task(
                 .position(|t| t.id == task_id && t.worker == WorkerKind::Dsh)
                 .ok_or("未找到任务")?;
             let task = &state.tasks[index];
+            if matches!(
+                action,
+                "acknowledge" | "cancel" | "retry" | "resume" | "pause"
+            ) && body.attempt_id.is_none()
+            {
+                return Err("缺少当前轮次标识，请刷新后核对。".into());
+            }
             if body
                 .attempt_id
                 .as_ref()
@@ -3233,7 +3290,7 @@ pub(super) async fn post_control_task(
                     task.last_output_preview =
                         "已停止本机跟踪，远端执行结果请在原会话核对。".into();
                 }
-                "archive" => task.archived = true,
+                "archive" if !task.needs_review => task.archived = true,
                 "unarchive" => task.archived = false,
                 "cleanup_worktree" if !task.needs_review && task.worktree_path.is_some() => {}
                 "resume" | "retry" => {

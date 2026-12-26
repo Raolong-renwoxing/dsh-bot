@@ -1,5 +1,6 @@
 //! ChaoBot-specific execution boundaries. The session index is a projection, never a
 //! source of authority for replaying an external operation.
+use super::dsh_bridge::same_path;
 use super::models::{
     ActivityEvent, ApprovalExecution, ChatMessage, ExecutionStep, PersistedState, TaskStatus,
     WorkerKind, WorkerTask, WsServerEvent,
@@ -58,6 +59,9 @@ impl WorkerTask {
         self.dsh_receipt = None;
         self.attempt_id = Uuid::new_v4().to_string();
         self.status = TaskStatus::Running;
+        self.diff_summary = None;
+        self.diff_patch = None;
+        self.terminal_tail = None;
         self.output_files.clear();
         self.error_message = None;
         self.updated_at = Utc::now().to_rfc3339();
@@ -96,6 +100,7 @@ impl PersistedState {
     pub(super) fn check_session(&self, session: Option<&str>, except: &str) -> Result<(), String> {
         if let Some(task) = self.tasks.iter().find(|t| {
             t.id != except
+                && t.worker == WorkerKind::Dsh
                 && session.is_some()
                 && t.native_session_id.as_deref() == session
                 && (t.active() || t.needs_review)
@@ -147,7 +152,7 @@ impl PersistedState {
                     a.task_id == task.id
                         && a.status == "pending"
                         && (task.attempt_id.is_empty() || a.id == task.attempt_id)
-                        && a.target_path == task.working_dir
+                        && same_path(&a.target_path, &task.working_dir)
                 })
             {
                 continue;

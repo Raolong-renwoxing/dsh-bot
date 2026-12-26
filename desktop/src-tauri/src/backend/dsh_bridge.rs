@@ -236,6 +236,7 @@ pub struct DshDesktopBridge {
     active_turns: Mutex<HashSet<String>>,
     workspaces_cache: Arc<RwLock<WorkspaceCache>>,
     last_error: Arc<RwLock<Option<String>>>,
+    watchdog_ms: AtomicU64,
 }
 
 impl DshDesktopBridge {
@@ -251,7 +252,13 @@ impl DshDesktopBridge {
             active_turns: Mutex::new(HashSet::new()),
             workspaces_cache: Arc::new(RwLock::new(WorkspaceCache::default())),
             last_error: Arc::new(RwLock::new(None)),
+            watchdog_ms: AtomicU64::new(15_000),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_watchdog_ms(&self, ms: u64) {
+        self.watchdog_ms.store(ms.max(10), Ordering::Relaxed);
     }
 
     pub fn is_connected(&self) -> bool {
@@ -458,15 +465,23 @@ impl DshDesktopBridge {
                                             if let Ok(ev) = serde_json::from_value::<RemoteEventFrame>(value) {
                                                 match ev {
                                                     RemoteEventFrame::Ready { client_id: cid, host } => {
-                                                        *cid_arc.write().await = cid.clone();
-                                                        *home_arc.write().await = host.home.clone();
+                                                        if !cid.trim().is_empty() {
+                                                            *cid_arc.write().await = cid.clone();
+                                                        }
+                                                        let home = if host.home.trim().is_empty() {
+                                                            home_arc.read().await.clone()
+                                                        } else {
+                                                            *home_arc.write().await = host.home.clone();
+                                                            host.home
+                                                        };
+                                                        let client_id = cid_arc.read().await.clone();
                                                         ready.store(true, Ordering::Release);
                                                         let _ = me.events_tx.send(DshBridgeEvent::Connected {
-                                                            client_id: cid.clone(),
-                                                            host_home: host.home.clone(),
+                                                            client_id: client_id.clone(),
+                                                            host_home: home.clone(),
                                                         });
                                                         if let Some(tx) = hello_arc.lock().unwrap().take() {
-                                                            let _ = tx.send((cid, host.home));
+                                                            let _ = tx.send((client_id, home));
                                                         }
                                                     }
                                                     RemoteEventFrame::Emit { .. } => {}
@@ -507,6 +522,7 @@ impl DshDesktopBridge {
                                     }
                                     "stream-end" => {
                                         if let Some(sid) = frame["streamId"].as_str() {
+                                            me.follow_streams.lock().unwrap().retain(|_, v| v != sid);
                                             let _ = me.events_tx.send(DshBridgeEvent::StreamEnded {
                                                 stream_id: sid.to_string(),
                                                 error: None,
@@ -515,6 +531,7 @@ impl DshDesktopBridge {
                                     }
                                     "stream-error" => {
                                         if let Some(sid) = frame["streamId"].as_str() {
+                                            me.follow_streams.lock().unwrap().retain(|_, v| v != sid);
                                             let err_msg = frame["error"]
                                                 .as_str()
                                                 .map(str::to_string)
@@ -620,7 +637,8 @@ impl DshDesktopBridge {
                 );
             };
             if let Some(connection) = connection {
-                if b.id != connection.id || *b.host_home.read().await != connection.home {
+                let current_home = b.host_home.read().await.clone();
+                if b.id != connection.id || !same_path(&current_home, &connection.home) {
                     return Err("DSH 连接已更换，本轮请求失效。".into());
                 }
             }
@@ -1252,8 +1270,8 @@ pub(super) async fn run_dsh_desktop_turn(
     if let Some(options) = options {
         bridge.apply_options(&session_id, options).await?;
     }
-    let follow_stream_id = bridge.ensure_follow_session(&session_id).await?;
     let mut rx = bridge.subscribe();
+    let follow_stream_id = bridge.ensure_follow_session(&session_id).await?;
 
     let mut tail = vec![format!(
         "[{}] 已连接 DSH 桌面端会话 {}",
@@ -1295,7 +1313,9 @@ pub(super) async fn run_dsh_desktop_turn(
         let mut seen = HashSet::new();
         let mut last_final_text = String::new();
         let mut last_final_thinking: Option<String> = None;
-        let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+        let mut watchdog = tokio::time::interval(Duration::from_millis(
+            bridge.watchdog_ms.load(Ordering::Relaxed),
+        ));
         watchdog.tick().await;
 
         loop {
@@ -1633,10 +1653,27 @@ fn bundled_plugin() -> String {
 
 pub(super) fn same_path(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
-        s.trim()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
+        let mut cleaned = s.trim().replace('\\', "/");
+        if let Some(rest) = cleaned.strip_prefix("//?/UNC/").or_else(|| cleaned.strip_prefix("//?/unc/")) {
+            cleaned = format!("//{rest}");
+        } else if let Some(rest) = cleaned.strip_prefix("//?/") {
+            cleaned = rest.to_string();
+        }
+        let unc = cleaned.starts_with("//");
+        let mut out = String::with_capacity(cleaned.len());
+        let mut prev_slash = false;
+        for ch in cleaned.chars() {
+            if ch == '/' {
+                if !prev_slash || (unc && out.len() == 1) {
+                    out.push(ch);
+                }
+                prev_slash = true;
+            } else {
+                out.push(ch);
+                prev_slash = false;
+            }
+        }
+        out.trim_end_matches('/').to_ascii_lowercase()
     };
     let na = norm(a);
     let nb = norm(b);
@@ -1954,12 +1991,7 @@ fn session_id(value: &Value) -> Option<&str> {
 }
 
 pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
-    let arr = val["sessions"]
-        .as_array()
-        .or_else(|| val["items"].as_array())
-        .or_else(|| val.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let arr = activity::session_rows(val).unwrap_or_default();
 
     let running_parents = activity::running_parents(arr);
     let mut catalog = HashMap::new();
@@ -1967,17 +1999,9 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
         let Some(parent_id) = session_id(parent) else {
             continue;
         };
-        let subagent_catalog = &parent["projections"]["values"]["subagentCatalog"];
-        if let Some(items) = subagent_catalog
-            .as_array()
-            .or_else(|| subagent_catalog["head"]["values"].as_array())
-        {
+        if let Some(items) = activity::subagent_catalog_items(parent) {
             for child in items {
-                if let Some(id) = child["childId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| session_id(child))
-                {
+                if let Some(id) = activity::catalog_child_id(child) {
                     catalog.insert(id, (parent_id, child["label"].as_str()));
                 }
             }
@@ -2047,12 +2071,7 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
                     .map(str::to_string),
                 plan_mode: values["plan"]["active"].as_bool(),
                 plan_pending: values["plan"]["pending"].as_bool().unwrap_or(false),
-                cwd: values["workingDirectory"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| s["cwd"].as_str())
-                    .or_else(|| s["projectPath"].as_str())
-                    .map(str::to_string),
+                cwd: activity::session_cwd(s).map(str::to_string),
                 updated_at,
                 active,
             })

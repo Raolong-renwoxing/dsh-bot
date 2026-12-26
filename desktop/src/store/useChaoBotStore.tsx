@@ -709,7 +709,9 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           if (res?.task?.id) {
             setTasks((prev) => {
               const exists = prev.some((t) => t.id === res.task!.id);
-              return exists ? prev : [res.task!, ...prev];
+              return exists
+                ? prev.map((t) => (t.id === res.task!.id ? res.task! : t))
+                : [res.task!, ...prev];
             });
             return {
               outcome: "started",
@@ -840,6 +842,21 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           });
           return;
         }
+        const decidedAt = new Date().toISOString();
+        setApprovals((prev) => {
+          const current = prev[approvalId];
+          if (!current || current.status !== "pending") return prev;
+          return {
+            ...prev,
+            [approvalId]: {
+              ...current,
+              status: decision,
+              decidedAt,
+              note: note?.trim() || undefined,
+              execution: decision === "approved" ? "running" : undefined,
+            },
+          };
+        });
         pushToast({
           tone: decision === "approved" ? "success" : "info",
           title: decision === "approved" ? "已同意执行并记入本机审计日志" : "已拒绝拦截该高风险操作",
@@ -886,9 +903,18 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         try {
           const attempt = tasks.find((t) => t.id === taskId)?.attemptId;
           const updated = await apiClient.controlTask(taskId, action, attempt);
-          setTasks((prev) => prev.map((t) =>
-            t.id === taskId && t.updatedAt <= updated.updatedAt ? updated : t
-          ));
+          const nextTime = Date.parse(updated.updatedAt);
+          setTasks((prev) =>
+            prev.map((t) => {
+              if (t.id !== taskId) return t;
+              const prevTime = Date.parse(t.updatedAt);
+              const isNewerOrEqual =
+                Number.isNaN(prevTime) || Number.isNaN(nextTime)
+                  ? t.updatedAt <= updated.updatedAt
+                  : prevTime <= nextTime;
+              return isNewerOrEqual ? updated : t;
+            })
+          );
           if (action === "archive" && activeSessionId === taskId) setActiveSessionId("chaobot");
           pushToast({ tone: "info", title: `已执行任务操作 (${taskId})` });
           return;

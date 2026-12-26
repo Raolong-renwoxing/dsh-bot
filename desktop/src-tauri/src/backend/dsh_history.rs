@@ -96,6 +96,7 @@ fn validate(
     let mut end_seq = 0;
     let mut tools = HashMap::new();
     let mut results = 0;
+    let mut tool_errors = 0;
     let mut tail = Vec::new();
     let mut children = HashSet::new();
     let mut pending_children = HashSet::new();
@@ -131,7 +132,7 @@ fn validate(
                 }
                 let source = &data["source"];
                 match source["kind"].as_str() {
-                    Some("runtime-context") if source.get("rpcId").is_none() => continue,
+                    Some("runtime-context") if source["rpcId"].is_null() => continue,
                     Some("user")
                         if !admitted
                             && prior.is_none()
@@ -149,11 +150,11 @@ fn validate(
                     Some("session-auto-resume")
                         if !admitted
                             && prior == Some(End::Interrupted)
-                            && source.get("rpcId").is_none() => {}
+                            && source["rpcId"].is_null() => {}
                     Some("subagent-settled" | "agent-message")
                         if request_seq.is_some()
                             && (admitted || prior == Some(End::Completed))
-                            && source.get("rpcId").is_none() =>
+                            && source["rpcId"].is_null() =>
                     {
                         let child = source["senderSessionId"]
                             .as_str()
@@ -173,7 +174,7 @@ fn validate(
                 }
                 admitted = true;
             }
-            "subagent/catalog" if admitted && end.is_none() => {
+            "subagent/catalog" if end.is_none() => {
                 let id = data["childId"].as_str().ok_or("DSH 子任务缺少标识")?;
                 children.insert(id);
                 if data["mode"] == "continuable" {
@@ -198,7 +199,7 @@ fn validate(
                         return Err("DSH 工具请求重复");
                     }
                 }
-                reply = if data.get("interrupted").is_some() || !tools.is_empty() {
+                reply = if data["interrupted"].as_bool() == Some(true) || !tools.is_empty() {
                     None
                 } else {
                     Some(e)
@@ -236,14 +237,20 @@ fn validate(
                 if data["error"]["code"] == "TOOL_OUTCOME_UNKNOWN" {
                     return Err("DSH 工具已启动但结果未知");
                 }
+                let Some(is_error) = message["isError"].as_bool() else {
+                    return Err("DSH 工具执行报错或回执不一致");
+                };
                 if data["step"] != step
                     || message["source"]["callId"] != id
                     || e["surfaceOp"] != "append"
                     || e["sourceEventSeqs"] != json!([seq])
-                    || message["isError"] != false
-                    || data.get("error").is_some()
+                    || !data["error"].is_null()
                 {
                     return Err("DSH 工具执行报错或回执不一致");
+                }
+                if is_error {
+                    tool_errors += 1;
+                    tail.push(format!("DSH 第 {turn} 轮 · 工具调用 {id} 返回错误后继续"));
                 }
                 results += 1;
             }
@@ -281,8 +288,13 @@ fn validate(
         end_seq,
         tool_results: results,
     };
+    let error_note = if tool_errors > 0 {
+        format!("（含已恢复报错 {tool_errors} 条）")
+    } else {
+        String::new()
+    };
     tail.push(format!(
-        "DSH 已核对轮次 {first}–{turn}，工具回执 {results} 条，结束序号 {end_seq}"
+        "DSH 已核对轮次 {first}–{turn}，工具回执 {results} 条{error_note}，结束序号 {end_seq}"
     ));
     let outcome = DshTurnOutcome {
         session_id: receipt.session_id.clone(),

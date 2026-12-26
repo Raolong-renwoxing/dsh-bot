@@ -215,6 +215,7 @@ export function FloatingComposer() {
         }
       } else if (result.outcome === "accepted") {
         clearSessionDraftIfVersion(targetSessionId, submittedVersion);
+        setOptions({});
         setSettingsOpen(false);
         setSessionSendState(targetSessionId, {
           kind: "received",
@@ -342,7 +343,11 @@ export function FloatingComposer() {
             value={text}
             onChange={(e) => {
               setText(e.target.value);
-              if (sendState.kind === "received" || sendState.kind === "started") {
+              if (
+                sendState.kind === "received" ||
+                sendState.kind === "started" ||
+                sendState.kind === "blocked"
+              ) {
                 setSessionSendState(activeSessionId, { kind: "idle" });
               }
             }}

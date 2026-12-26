@@ -51,7 +51,11 @@ impl BackendState {
             }
         }
 
-        let mut writer = std::fs::File::create(data_dir.join("state.lock"))
+        let mut writer = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(data_dir.join("state.lock"))
             .and_then(|file| {
                 file.try_lock()?;
                 Ok(Arc::new(file))
@@ -89,14 +93,25 @@ impl BackendState {
 
         // Idempotently backfill persisted chat messages into the ZeroClaw SQLite FTS5 session store.
         if writer.is_ok() {
-            for m in persisted.messages.values().flatten() {
-                if let Err(e) = index_message(&session_store, m) {
-                    persisted
-                        .daemon_logs
-                        .push(format!("WARN chaobot::session — {e}"));
-                    break;
+            let mut session_ids: Vec<&String> = persisted.messages.keys().collect();
+            session_ids.sort();
+            let mut backfill_warnings = Vec::new();
+            for sid in session_ids {
+                if let Some(messages) = persisted.messages.get(sid) {
+                    let mut ordered: Vec<(usize, &ChatMessage)> =
+                        messages.iter().enumerate().collect();
+                    ordered.sort_by(|(ia, a), (ib, b)| {
+                        a.created_at.cmp(&b.created_at).then(ia.cmp(ib))
+                    });
+                    for (_, m) in ordered {
+                        if let Err(e) = index_message(&session_store, m) {
+                            backfill_warnings.push(format!("WARN chaobot::session — {e}"));
+                            break;
+                        }
+                    }
                 }
             }
+            persisted.daemon_logs.extend(backfill_warnings);
         }
 
         let dsh_bridge = DshDesktopBridge::new();

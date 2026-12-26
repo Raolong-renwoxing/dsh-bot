@@ -156,7 +156,7 @@ async fn verify_pages(ws: &mut Socket, st: &BackendState, events: &[Value]) {
 async fn dispatch(st: &Arc<BackendState>, ws: &mut Socket) -> (Value, Value) {
     let response =
         server::continue_dsh_task(st, "t-1", "next instruction".into(), "desktop", None).await;
-    assert!(response.dispatched_task_id.is_some());
+    assert!(response.dispatched_task_id().is_some());
     let follow = receive(ws).await;
     assert_eq!(follow["endpoint"], "session/follow");
     let prompt = receive(ws).await;
@@ -587,4 +587,83 @@ async fn replacing_bridge_between_pages_discards_old_read() {
     let mut current = connect(&st, HOME).await;
     verify_pages(&mut current, &st, &history("chaobot-original", "old work")).await;
     assert_done(&st, &mut current).await;
+}
+
+#[tokio::test]
+async fn cursor_advance_during_pagination_resamples_instead_of_marking_review() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let events = history("chaobot-original", "old work");
+    let stale_cursor = events.len() - 2;
+    rpc(&mut ws, "session/state", sample(stale_cursor)).await;
+    rpc(&mut ws, "session/list", sessions(&st)).await;
+    let mut advanced = page(&events, 6, events.len() - 1);
+    advanced["cursor"] = json!(events.len() - 1);
+    rpc(&mut ws, "session/events", advanced).await;
+    rpc(&mut ws, "session/state", sample(events.len() - 1)).await;
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn watchdog_probes_idle_session_without_waiting_for_turn_timeout() {
+    let st = seed("completed").await;
+    st.config.write().await.safety.turn_timeout_secs = 60;
+    st.dsh_bridge.set_watchdog_ms(40);
+    let mut ws = connect(&st, HOME).await;
+    let (_, prompt) = dispatch(&st, &mut ws).await;
+    respond(&mut ws, &prompt, json!({"accepted":true})).await;
+    let events = history(
+        prompt["args"]["request"]["requestId"].as_str().unwrap(),
+        &disk(&st).tasks[0].last_prompt,
+    );
+    let idle = sample(events.len() - 1);
+    let probe = rpc(&mut ws, "session/state", idle).await;
+    assert_eq!(probe["sessionId"], SID);
+    let _task = wait(&st, |t| t.reconciling()).await;
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn nullable_json_fields_and_recovered_tool_error_still_verify() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let mut events = history("chaobot-original", "old work");
+    events[2]["data"]["source"]["rpcId"] = Value::Null;
+    events[5]["data"]["message"]["isError"] = json!(true);
+    events[5]["data"]["error"] = Value::Null;
+    events[8]["data"]["error"] = Value::Null;
+    events[9]["data"]["interrupted"] = json!(false);
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn ready_empty_home_and_windows_path_casing_do_not_break_reconciliation() {
+    let st = restarted().await;
+    let windows_home = "d:\\TEST-HOST\\";
+    let mut ws = connect(&st, windows_home).await;
+    ws.send(frame(json!({
+        "type": "stream-item",
+        "streamId": "$events",
+        "value": {"type": "ready", "clientId": "fixture", "host": {"home": ""}}
+    })))
+    .await
+    .unwrap();
+    let events = history("chaobot-original", "old work");
+    let n = events.len();
+    let idle = sample(n - 1);
+    rpc(&mut ws, "session/state", idle.clone()).await;
+    let verbatim_cwd = format!(r"\\?\{}", st.data_dir.display());
+    rpc(
+        &mut ws,
+        "session/list",
+        json!({"sessions":[{"sessionId":SID,"projections":{"values":{"workingDirectory":verbatim_cwd}},"running":false}]}),
+    )
+    .await;
+    rpc(&mut ws, "session/events", page(&events, 6, n)).await;
+    rpc(&mut ws, "session/events", page(&events, 0, 6)).await;
+    rpc(&mut ws, "session/state", idle).await;
+    assert_done(&st, &mut ws).await;
 }

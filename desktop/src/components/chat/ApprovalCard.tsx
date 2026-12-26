@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Check, FolderGit2, ShieldAlert, Terminal, X } from "lucide-react";
 import { cn, formatClockTime, getWorkerMeta } from "@/lib/utils";
 import type { ApprovalRequest } from "@/types/chaobot";
@@ -18,16 +18,19 @@ export function ApprovalCard({
 }: ApprovalCardProps) {
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState<"approved" | "rejected" | null>(null);
+  const inFlightRef = useRef(false);
 
   const workerMeta = getWorkerMeta(approval.worker);
   const isPending = approval.status === "pending";
 
   const handleAction = async (decision: "approved" | "rejected") => {
-    if (!isPending || submitting) return;
+    if (!isPending || submitting || inFlightRef.current) return;
+    inFlightRef.current = true;
     setSubmitting(decision);
     try {
       await onDecide(approval.id, decision, note);
     } finally {
+      inFlightRef.current = false;
       setSubmitting(null);
     }
   };

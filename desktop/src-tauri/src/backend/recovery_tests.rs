@@ -258,7 +258,7 @@ async fn repeated_restart_preserves_completed_work_and_only_live_local_approvals
     assert!(
         server::continue_dsh_task(&st, "running", "继续".into(), "wecom", None)
             .await
-            .dispatched_task_id
+            .dispatched_task_id()
             .is_none()
     );
     assert!(control(&st, "running", "acknowledge", Some(""))
@@ -300,13 +300,123 @@ async fn corrupt_snapshot_and_second_writer_cannot_overwrite_user_state() {
 #[tokio::test]
 async fn wecom_replayed_callback_after_restart_cannot_start_another_turn() {
     let st = fixture().await;
-    let key = ("bot".into(), "msg-1".into());
-    assert!(wecom::claim_message(&st, key.clone()).await.unwrap());
-    let st = reopen(st).await;
-    assert!(!wecom::claim_message(&st, key).await.unwrap());
-    assert!(wecom::claim_message(&st, ("other".into(), "msg-1".into()))
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let mock_model = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                if body["temperature"].as_f64() == Some(0.0) {
+                    return Json(json!({
+                        "choices": [{"message": {"content": r#"{"intent":"chat","confidence":0.99}"#}}]
+                    }));
+                }
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(json!({"choices": [{"message": {"content": format!("reply-{n}")}}]}))
+            }
+        }),
+    );
+    let model_addr = serve(mock_model).await;
+    let configure = |st: Arc<BackendState>| {
+        let model_addr = model_addr.clone();
+        async move {
+            let mut cfg = st.config.write().await;
+            cfg.model.base_url = format!("http://{model_addr}");
+            cfg.model.api_key = "test".into();
+            cfg.wecom.bot_id = "testbot".into();
+            cfg.wecom.allowed_user_id = "alice".into();
+        }
+    };
+    configure(st.clone()).await;
+
+    let callback = |req_id: &str, msg_id: &str, text: &str| {
+        frame(json!({
+            "cmd": "aibot_msg_callback",
+            "headers": {"req_id": req_id},
+            "body": {
+                "msgid": msg_id,
+                "chattype": "single",
+                "chatid": "alice",
+                "from": {"userid": "alice"},
+                "msgtype": "text",
+                "text": {"content": text}
+            }
+        }))
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let state = st.clone();
+    let first_handle = tokio::spawn(async move {
+        let ws = wecom::connect(&url, "testbot", "fake").await.unwrap();
+        let cfg = state.config.read().await.wecom.clone();
+        wecom::listen(state, ws, &cfg, &mut Default::default()).await
+    });
+    let mut socket = accept_async(listener.accept().await.unwrap().0)
         .await
-        .unwrap());
+        .unwrap();
+    let auth = receive(&mut socket).await;
+    socket
+        .send(frame(json!({"headers": auth["headers"], "errcode": 0})))
+        .await
+        .unwrap();
+    socket
+        .send(callback("req-1", "msg-1", "你好"))
+        .await
+        .unwrap();
+    let opening = receive(&mut socket).await;
+    socket
+        .send(frame(json!({"headers": opening["headers"], "errcode": 0})))
+        .await
+        .unwrap();
+    let final_frame = receive(&mut socket).await;
+    assert_eq!(final_frame["body"]["stream"]["finish"], true);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    drop(socket);
+    let _ = first_handle.await;
+
+    let st = reopen(st).await;
+    configure(st.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let state = st.clone();
+    let second_handle = tokio::spawn(async move {
+        let ws = wecom::connect(&url, "testbot", "fake").await.unwrap();
+        let cfg = state.config.read().await.wecom.clone();
+        wecom::listen(state, ws, &cfg, &mut Default::default()).await
+    });
+    let mut socket = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    let auth = receive(&mut socket).await;
+    socket
+        .send(frame(json!({"headers": auth["headers"], "errcode": 0})))
+        .await
+        .unwrap();
+    socket
+        .send(callback("req-replay", "msg-1", "你好"))
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_millis(180), socket.next())
+        .await
+        .is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    socket
+        .send(callback("req-2", "msg-2", "下一句"))
+        .await
+        .unwrap();
+    let opening = receive(&mut socket).await;
+    socket
+        .send(frame(json!({"headers": opening["headers"], "errcode": 0})))
+        .await
+        .unwrap();
+    let final_frame = receive(&mut socket).await;
+    assert_eq!(final_frame["body"]["stream"]["finish"], true);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    drop(socket);
+    let _ = second_handle.await;
 }
 
 fn call(id: &str, name: &str, args: Value) -> Value {
@@ -456,7 +566,7 @@ async fn restart_and_review_continue_only_the_new_instruction_in_the_original_se
         .unwrap()
         .unwrap();
     let blocked = server::continue_dsh_task(&st, "t-1", "old work".into(), "desktop", None).await;
-    assert!(blocked.dispatched_task_id.is_none());
+    assert!(blocked.dispatched_task_id().is_none());
     assert!(control(&st, "t-1", "acknowledge", Some("old"))
         .await
         .status()
@@ -470,8 +580,8 @@ async fn restart_and_review_continue_only_the_new_instruction_in_the_original_se
         server::continue_dsh_task(&st, "t-1", "only next step".into(), "desktop", None)
     );
     assert_ne!(
-        a.dispatched_task_id.is_some(),
-        b.dispatched_task_id.is_some()
+        a.dispatched_task_id().is_some(),
+        b.dispatched_task_id().is_some()
     );
     let follow = receive(&mut ws).await;
     assert_eq!(follow["endpoint"], "session/follow");
@@ -581,10 +691,18 @@ async fn lost_tool_result_is_not_mistaken_for_a_completed_action() {
 
 #[tokio::test]
 async fn browser_origin_checked_before_reading_state_or_making_a_decision() {
+    let st = fixture().await;
     let addr = serve(
         Router::new()
-            .route("/", post(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(server::loopback_cors_middleware)),
+            .route("/api/bootstrap", get(|| async { "ok" }))
+            .route(
+                "/api/approvals/{id}/decision",
+                post(server::post_approval_decision),
+            )
+            .route("/ws/events", get(server::ws_events))
+            .route("/bridge", get(server::ws_dsh_bridge))
+            .layer(axum::middleware::from_fn(server::loopback_cors_middleware))
+            .with_state(st),
     )
     .await;
     let client = reqwest::Client::new();
@@ -598,14 +716,37 @@ async fn browser_origin_checked_before_reading_state_or_making_a_decision() {
         ("null", 403),
     ] {
         let status = client
-            .post(format!("http://{addr}/"))
+            .get(format!("http://{addr}/api/bootstrap"))
             .header("origin", origin)
             .send()
             .await
             .unwrap()
             .status();
-        assert_eq!(status.as_u16(), expected, "{origin}");
+        assert_eq!(status.as_u16(), expected, "bootstrap {origin}");
     }
+    for path in ["/api/approvals/apr-1/decision", "/ws/events", "/bridge"] {
+        let req = if path.starts_with("/api/") {
+            client
+                .post(format!("http://{addr}{path}"))
+                .json(&json!({"decision":"approved"}))
+        } else {
+            client.get(format!("http://{addr}{path}"))
+        };
+        let status = req
+            .header("origin", "http://evil.example.invalid")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status.as_u16(), 403, "{path} must reject browser origin");
+    }
+    let bridge_without_origin = client
+        .get(format!("http://{addr}/bridge"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_ne!(bridge_without_origin.as_u16(), 403);
 }
 
 #[tokio::test]
@@ -640,4 +781,212 @@ async fn failed_configuration_stops_dependent_mutations_in_same_batch() {
         .unwrap();
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, "error");
+}
+
+#[tokio::test]
+async fn archiving_needs_review_task_is_rejected_and_cancel_requires_attempt_id() {
+    let st = fixture().await;
+    st.commit(|s, _| {
+        let mut review = legacy_task("t-review", "failed", &st.data_dir);
+        review.needs_review = true;
+        review.attempt_id = "att-review".into();
+        let mut active = legacy_task("t-live", "running", &st.data_dir);
+        active.attempt_id = "att-live".into();
+        s.tasks.push(review);
+        s.tasks.push(active);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        control(&st, "t-review", "archive", Some("att-review"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(!disk(&st).tasks[0].archived);
+    assert_eq!(
+        control(&st, "t-live", "cancel", None).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(control(&st, "t-live", "cancel", Some("att-live"))
+        .await
+        .status()
+        .is_success());
+}
+
+#[tokio::test]
+async fn master_high_risk_approval_resolves_named_workspace_instead_of_default_repo() {
+    let st = fixture().await;
+    let default_dir = st.data_dir.join("default-repo");
+    let wangzi_dir = st.data_dir.join("wangzi");
+    std::fs::create_dir_all(&default_dir).unwrap();
+    std::fs::create_dir_all(&wangzi_dir).unwrap();
+    st.config.write().await.tools.default_repo_root = default_dir.display().to_string();
+
+    let addr = serve(
+        Router::new()
+            .route("/bridge", get(server::ws_dsh_bridge))
+            .with_state(st.clone()),
+    )
+    .await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}/bridge")).await.unwrap();
+    ws.send(frame(json!({"type":"hello","clientId":"fixture","hostHome":"D:/host"})))
+        .await
+        .unwrap();
+    ws.send(frame(json!({
+        "type": "stream-item",
+        "streamId": "$workspaces",
+        "value": {
+            "type": "baseline",
+            "value": {
+                "items": [{
+                    "id": "ws-wangzi",
+                    "name": "wangzi",
+                    "path": wangzi_dir.display().to_string()
+                }]
+            }
+        }
+    })))
+    .await
+    .unwrap();
+    wait_for_workspace(&st, 1).await;
+
+    let result = server::handle_master_message(
+        st.clone(),
+        input("在 wangzi 工作区执行 git push origin main"),
+    )
+    .await;
+    assert!(result.intercepted, "{}", result.reply);
+    let apr = disk(&st).approvals.into_values().next().unwrap();
+    assert_eq!(apr.target_path, wangzi_dir.display().to_string());
+}
+
+#[tokio::test]
+async fn desktop_wecom_send_file_is_rejected_and_wecom_intercepted_turn_keeps_prior_dispatch() {
+    let st = fixture().await;
+    let workspace_dir = std::env::temp_dir().join(format!("chaobot-ws-{}", Uuid::new_v4()));
+    let note_file = workspace_dir.join("report.txt");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::write(&note_file, "ok").unwrap();
+    st.config.write().await.tools.default_repo_root = workspace_dir.display().to_string();
+
+    let desktop_res = server::execute_supervisor_tool(
+        &st,
+        "desktop",
+        "wecom_send_file",
+        &json!({"file_path": note_file.display().to_string()}),
+    )
+    .await;
+    assert_eq!(desktop_res.status, "error", "{}", desktop_res.text);
+    assert!(desktop_res.outbound_file.is_none());
+
+    let addr = serve(
+        Router::new()
+            .route("/bridge", get(server::ws_dsh_bridge))
+            .with_state(st.clone()),
+    )
+    .await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}/bridge")).await.unwrap();
+    ws.send(frame(json!({"type":"hello","clientId":"fixture","hostHome":"D:/host"})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while st.dsh_bridge.connection().await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    model(
+        &st,
+        vec![vec![
+            call(
+                "dispatch-safe",
+                "dsh_dispatch_or_resume",
+                json!({"prompt": "检查测试"}),
+            ),
+            call(
+                "send-file",
+                "wecom_send_file",
+                json!({"file_path": note_file.display().to_string()}),
+            ),
+            call(
+                "blocked-push",
+                "dsh_dispatch_or_resume",
+                json!({"prompt": "git push origin main"}),
+            ),
+        ]],
+    )
+    .await;
+    let outcome = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "执行检查并回传报告，然后推送".into(),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
+    assert!(outcome.intercepted, "{}", outcome.reply);
+    assert_eq!(outcome.dispatched_task_ids.len(), 1);
+    assert_eq!(outcome.outbound_files, vec![note_file.clone()]);
+    let _ = std::fs::remove_dir_all(&workspace_dir);
+}
+
+#[tokio::test]
+async fn post_session_message_returns_started_task_and_keeps_desktop_errors_off_master() {
+    let st = fixture().await;
+    st.commit(|s, _| {
+        s.tasks.push(legacy_task("t-ok", "completed", &st.data_dir));
+        let mut review = legacy_task("t-review", "failed", &st.data_dir);
+        review.needs_review = true;
+        s.tasks.push(review);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let addr = serve(
+        Router::new()
+            .route(
+                "/api/sessions/{id}/messages",
+                post(server::post_session_message),
+            )
+            .with_state(st.clone()),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let master_before = disk(&st).messages.get("chaobot").map_or(0, Vec::len);
+    let rejected: Value = client
+        .post(format!("http://{addr}/api/sessions/t-review/messages"))
+        .json(&json!({"content": "继续"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(
+        disk(&st).messages.get("chaobot").map_or(0, Vec::len),
+        master_before
+    );
+
+    let started: Value = client
+        .post(format!("http://{addr}/api/sessions/t-ok/messages"))
+        .json(&json!({"content": "跑剩余测试"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["task"]["id"], "t-ok");
+    assert_eq!(started["task"]["status"], "running");
 }

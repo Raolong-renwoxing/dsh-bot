@@ -193,19 +193,17 @@ impl Reader<'_> {
         }
         let sid = &self.receipt.session_id;
         let sessions = self.read("session/list", json!({"_request":{}})).await?;
-        let rows = sessions["items"]
-            .as_array()
-            .ok_or("DSH 会话列表格式不兼容")?;
-        let Some(root) = rows
-            .iter()
-            .find(|row| row["sessionId"].as_str() == Some(sid))
-        else {
+        let rows = activity::session_rows(&sessions).ok_or("DSH 会话列表格式不兼容")?;
+        let Some(root) = rows.iter().find(|row| {
+            row["sessionId"]
+                .as_str()
+                .or_else(|| row["id"].as_str())
+                == Some(sid.as_str())
+        }) else {
             return Ok(Incomplete("DSH 会话列表缺少原会话"));
         };
-        if root["origin"] == "subagent"
-            || !root["cwd"]
-                .as_str()
-                .is_some_and(|p| same_path(p, &task.working_dir))
+        if activity::is_subagent_row(root)
+            || !activity::session_cwd(root).is_some_and(|p| same_path(p, &task.working_dir))
         {
             return Ok(Review("DSH 会话工作区或归属不匹配"));
         }
@@ -281,12 +279,13 @@ async fn reconcile(owner: Weak<BackendState>, id: String, attempt: String) {
         let bridge = st.dsh_bridge.clone();
         drop(st);
         let connection = bridge.connection().await;
+        let disconnected = connection.is_none();
         let observation = match connection.as_ref() {
             None => Ok(Observation::Waiting(
                 TaskStatus::Running,
                 "等待连接 DSH，自动核对原请求。未重发指令。",
             )),
-            Some(key) if key.home != receipt.host_home => {
+            Some(key) if !same_path(&key.home, &receipt.host_home) => {
                 Ok(Observation::Review("DSH 主目录已更换"))
             }
             Some(key) => {
@@ -300,7 +299,7 @@ async fn reconcile(owner: Weak<BackendState>, id: String, attempt: String) {
                 if !bridge
                     .connection()
                     .await
-                    .is_some_and(|c| c.id == key.id && c.home == key.home)
+                    .is_some_and(|c| c.id == key.id && same_path(&c.home, &key.home))
                 {
                     continue;
                 }
@@ -320,14 +319,20 @@ async fn reconcile(owner: Weak<BackendState>, id: String, attempt: String) {
                 observation
             }
         } else {
-            resume_since = None;
+            if !disconnected {
+                resume_since = None;
+            }
             observation
         };
         interrupted = match &observation {
             Ok(Observation::Interrupted(cursor)) => Some(*cursor),
+            _ if disconnected => interrupted,
             _ => None,
         };
-        if observation.is_ok() {
+        if let Err(err) = &observation {
+            st.push_log(format!("WARN chaobot::dsh — {id} 读取回执失败：{err}"))
+                .await;
+        } else {
             failures = 0;
         }
         if !matches!(observation, Ok(Observation::Incomplete(_))) {
@@ -362,7 +367,7 @@ async fn reconcile(owner: Weak<BackendState>, id: String, attempt: String) {
                     Ok(Observation::Review(reason) | Observation::Incomplete(reason)) => {
                         Err(reason.into())
                     }
-                    Err(_) => Err("无法读取 DSH 回执，请检查连接及 DSH 协议版本".into()),
+                    Err(err) => Err(format!("无法读取 DSH 回执（{err}），请检查连接及 DSH 协议版本")),
                     _ => unreachable!(),
                 };
                 let elapsed = Utc::now()
