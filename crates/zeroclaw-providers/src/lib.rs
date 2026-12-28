@@ -14,6 +14,8 @@ use zeroclaw_api::{
 };
 use zeroclaw_tool_call_parser::extract_tool_calls;
 
+mod stream;
+
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     pub provider: String,
@@ -389,9 +391,8 @@ pub fn parse_anthropic_response(body: &Value) -> ChatResponse {
     }
 }
 
-#[async_trait]
-impl ModelProvider for HttpModelProvider {
-    async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse> {
+impl HttpModelProvider {
+    async fn send_chat(&self, request: &ChatRequest, stream: bool) -> Result<reqwest::Response> {
         let key = self.cfg.api_key.trim();
         if key.is_empty() {
             return Err(anyhow!(
@@ -401,7 +402,7 @@ impl ModelProvider for HttpModelProvider {
         let model = self.cfg.model_name.trim();
         let endpoint = self.endpoint();
 
-        if self.is_anthropic() {
+        let (http, mut payload) = if self.is_anthropic() {
             let (system, messages) = encode_anthropic_messages(&request.messages);
             let mut payload = json!({
                 "model": model,
@@ -417,26 +418,11 @@ impl ModelProvider for HttpModelProvider {
             if !request.tools.is_empty() {
                 payload["tools"] = json!(encode_anthropic_tools(&request.tools));
             }
-            let resp = self
-                .client
+            let http = self.client
                 .post(&endpoint)
                 .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| anyhow!("transient: 连接大模型超时或网络不可达 ({e})"))?;
-            let status = resp.status();
-            if !status.is_success() {
-                let code = status.as_u16();
-                let prefix = if code == 429 || code >= 500 { "transient" } else { "fatal" };
-                return Err(anyhow!("{prefix}: 大模型接口返回状态码 {code}"));
-            }
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|_| anyhow!("大模型响应格式异常，请稍后重试。"))?;
-            Ok(parse_anthropic_response(&body))
+                .header("anthropic-version", "2023-06-01");
+            (http, payload)
         } else {
             let mut payload = json!({
                 "model": model,
@@ -452,26 +438,41 @@ impl ModelProvider for HttpModelProvider {
                 payload["tools"] = json!(encode_openai_tools(&request.tools));
                 payload["tool_choice"] = json!("auto");
             }
-            let resp = self
-                .client
-                .post(&endpoint)
-                .bearer_auth(key)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| anyhow!("transient: 连接大模型超时或网络不可达 ({e})"))?;
-            let status = resp.status();
-            if !status.is_success() {
-                let code = status.as_u16();
-                let prefix = if code == 429 || code >= 500 { "transient" } else { "fatal" };
-                return Err(anyhow!("{prefix}: 大模型接口返回状态码 {code}"));
-            }
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|_| anyhow!("大模型响应格式异常，请稍后重试。"))?;
+            (self.client.post(&endpoint).bearer_auth(key), payload)
+        };
+        if stream {
+            payload["stream"] = json!(true);
+        }
+        let resp = http
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| anyhow!("transient: 连接大模型超时或网络不可达 ({e})"))?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let prefix = if code == 429 || code >= 500 { "transient" } else { "fatal" };
+            return Err(anyhow!("{prefix}: 大模型接口返回状态码 {code}"));
+        }
+        Ok(resp)
+    }
+
+    async fn read_json(&self, resp: reqwest::Response) -> Result<ChatResponse> {
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|_| anyhow!("大模型响应格式异常，请稍后重试。"))?;
+        if self.is_anthropic() {
+            Ok(parse_anthropic_response(&body))
+        } else {
             Ok(parse_openai_response(&body))
         }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for HttpModelProvider {
+    async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse> {
+        self.read_json(self.send_chat(request, false).await?).await
     }
 }
 

@@ -1,4 +1,4 @@
-import { isValidElement, useState, type ReactNode } from "react";
+import { memo, isValidElement, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -50,7 +50,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export function MessageProse({ content, streaming }: MessageProseProps) {
+export const MessageProse = memo(function MessageProse({ content, streaming }: MessageProseProps) {
   if (!content && streaming) {
     return (
       <span className="inline-flex items-center gap-1.5 text-[var(--on-surface-variant)]">
@@ -183,7 +183,7 @@ export function MessageProse({ content, streaming }: MessageProseProps) {
       )}
     </div>
   );
-}
+});
 
 function extractText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);

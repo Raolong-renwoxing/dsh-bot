@@ -34,10 +34,6 @@ pub struct BackendState {
 }
 
 impl BackendState {
-    pub async fn init() -> Arc<Self> {
-        Self::init_at(resolve_data_dir()).await
-    }
-
     pub(super) async fn init_at(data_dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&data_dir);
 
@@ -51,16 +47,26 @@ impl BackendState {
             }
         }
 
+        let lock_path = data_dir.join("state.lock");
         let mut writer = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
-            .open(data_dir.join("state.lock"))
-            .and_then(|file| {
-                file.try_lock()?;
-                Ok(Arc::new(file))
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "无法打开任务状态锁 {}，请检查其他实例或目录权限：{e}",
+                    lock_path.display()
+                )
             })
-            .map_err(|e| format!("无法独占任务状态，请检查其他实例或目录权限：{e}"));
+            .and_then(|file| {
+                file.try_lock().map(|_| Arc::new(file)).map_err(|e| {
+                    format!(
+                        "无法独占任务状态锁 {}，请检查其他实例或目录权限：{e}",
+                        lock_path.display()
+                    )
+                })
+            });
         let path = data_dir.join("state.json");
         let mut persisted = match std::fs::read(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_initial_state(&cfg),
@@ -98,7 +104,7 @@ impl BackendState {
             let mut backfill_warnings = Vec::new();
             for sid in session_ids {
                 if let Some(messages) = persisted.messages.get(sid) {
-                    let mut ordered: Vec<(usize, &ChatMessage)> =
+                    let mut ordered: Vec<_> =
                         messages.iter().enumerate().collect();
                     ordered.sort_by(|(ia, a), (ib, b)| {
                         a.created_at.cmp(&b.created_at).then(ia.cmp(ib))
@@ -191,6 +197,10 @@ impl BackendState {
             }
         }
         app
+    }
+
+    pub(super) fn writable(&self) -> bool {
+        self.writer.is_ok()
     }
 
     pub async fn refresh_dsh_status_and_broadcast(&self) {
@@ -417,28 +427,20 @@ impl BackendState {
         }
     }
 
-    pub async fn bootstrap_snapshot(&self) -> BootstrapResponse {
+    pub(super) async fn bootstrap_snapshot(&self, query: &super::history::HistoryQuery) -> BootstrapResponse {
         let health = self.build_health().await;
         let config = self.config.read().await.to_masked();
         let tool_scans = self.tool_scans.read().await.clone();
         let dsh_bridge = self.build_dsh_bridge_status().await;
-        let st = self.state.read().await.clone();
+        let st = self.state.read().await;
 
         BootstrapResponse {
             health,
             config,
             tool_scans,
             dsh_bridge,
-            tasks: st
-                .tasks
-                .into_iter()
-                .filter(|task| task.worker == WorkerKind::Dsh)
-                .collect(),
-            messages: st.messages,
-            approvals: st.approvals,
-            routines: st.routines,
-            activities: st.activities,
-            daemon_logs: st.daemon_logs,
+            execution: super::history::ExecutionSnapshot::capture(&st, query.recent(), query.selected()),
+            daemon_logs: st.daemon_logs.clone(),
         }
     }
 }
@@ -469,7 +471,7 @@ fn write_snapshot(path: &std::path::Path, state: &PersistedState) -> std::io::Re
     std::fs::rename(tmp, path)
 }
 
-pub(super) fn resolve_data_dir() -> PathBuf {
+pub(crate) fn resolve_data_dir() -> PathBuf {
     if let Some(proj) = directories::ProjectDirs::from("dev", "chaobot", "ChaoBot") {
         return proj.data_local_dir().to_path_buf();
     }

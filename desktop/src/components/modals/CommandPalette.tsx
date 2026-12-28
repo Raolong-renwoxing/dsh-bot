@@ -6,6 +6,7 @@ import {
   MessageSquare,
   Moon,
   Plus,
+  Power,
   RotateCw,
   Search,
   Settings,
@@ -183,6 +184,23 @@ export function CommandPalette() {
         },
       },
     ];
+
+    if (window.__TAURI_INTERNALS__ && navigator.userAgent.includes("Windows")) {
+      list.push({
+        id: "quit-background",
+        group: "应用",
+        title: "退出 ChaoBot 和后台",
+        subtitle: "停止本机服务并清除未发送的草稿",
+        keywords: "quit exit stop 退出 后台",
+        icon: <Power className="h-4 w-4 text-[var(--coral)]" />,
+        run: () => {
+          if (!window.confirm("退出将中断后台任务并清除未发送的草稿。确定退出？")) return;
+          void window.__TAURI_INTERNALS__!.invoke("quit_background").catch(() =>
+            window.alert("未能退出后台，请检查本机服务。")
+          );
+        },
+      });
+    }
 
     if (connectionMode === "demo") {
       list.push(

@@ -1,0 +1,2 @@
+# Unified diffs mark empty context lines with a single space.
+desktop/native/gpui-0.3.0.patch text eol=lf whitespace=-blank-at-eol

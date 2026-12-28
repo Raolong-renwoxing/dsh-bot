@@ -1,6 +1,7 @@
 use crate::backend::dsh_bridge::{read_dsh_bridge_file_config, DshBridgeStatus};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Active engineering worker type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -432,7 +433,7 @@ pub struct WorkerTask {
     pub last_prompt: String,
     pub last_output_preview: String,
     pub diff_summary: Option<String>,
-    pub diff_patch: Option<String>,
+    pub diff_patch: Option<Arc<str>>,
     pub terminal_tail: Option<Vec<String>>,
     pub error_message: Option<String>,
     #[serde(default)]
@@ -483,7 +484,7 @@ pub struct PersistedState {
     pub wecom_receipts: std::collections::VecDeque<(String, String)>,
     pub task_counter: u64,
     pub tasks: Vec<WorkerTask>,
-    pub messages: HashMap<String, Vec<ChatMessage>>,
+    pub messages: HashMap<String, Vec<Arc<ChatMessage>>>,
     pub approvals: HashMap<String, ApprovalRequest>,
     pub routines: Vec<RoutineItem>,
     pub activities: Vec<ActivityEvent>,
@@ -497,11 +498,8 @@ pub struct BootstrapResponse {
     pub config: MaskedConfig,
     pub tool_scans: Vec<ToolScanItem>,
     pub dsh_bridge: DshBridgeStatus,
-    pub tasks: Vec<WorkerTask>,
-    pub messages: HashMap<String, Vec<ChatMessage>>,
-    pub approvals: HashMap<String, ApprovalRequest>,
-    pub routines: Vec<RoutineItem>,
-    pub activities: Vec<ActivityEvent>,
+    #[serde(flatten)]
+    pub(super) execution: super::history::ExecutionSnapshot,
     pub daemon_logs: Vec<String>,
 }
 
@@ -511,7 +509,8 @@ pub enum WsServerEvent {
     HealthUpdate { health: HealthSnapshot },
     DshBridgeUpdate { dsh_bridge: DshBridgeStatus },
     TaskUpdated { task: WorkerTask },
-    MessageAdded { message: ChatMessage },
+    MessageAdded { message: Arc<ChatMessage> },
+    MessageDelta { session_id: &'static str, turn_id: String, delta: String, done: bool },
     ApprovalRequested { approval: ApprovalRequest },
     ApprovalResolved { approval: ApprovalRequest },
     ActivityAdded { activity: ActivityEvent },

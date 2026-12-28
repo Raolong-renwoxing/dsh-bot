@@ -708,7 +708,7 @@ impl ConversationState {
 }
 
 // A task can have many turns. Never deliver a prior answer or the dispatch card.
-fn task_replies<'a>(messages: &'a [ChatMessage], task: &'a str, first: usize)
+fn task_replies<'a>(messages: &'a [Arc<ChatMessage>], task: &'a str, first: usize)
     -> impl DoubleEndedIterator<Item = &'a str>
 {
     messages.get(first..).unwrap_or_default().iter()

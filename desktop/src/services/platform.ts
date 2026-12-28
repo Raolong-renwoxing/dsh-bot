@@ -11,6 +11,8 @@ declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternals;
     __CHAOBOT_OPEN_SESSION__?: (sessionId: string) => void;
+    __CHAOBOT_SAVE_WINDOW__?: () => void;
+    __CHAOBOT_PENDING_SESSION__?: string;
   }
 }
 
@@ -39,6 +41,8 @@ export async function sendNativeNotification(payload: {
   onClick?: () => void;
 }): Promise<void> {
   if (isTauriDesktop()) {
+    // The Windows resident process subscribes directly to committed events.
+    if (navigator.userAgent.includes("Windows")) return;
     try {
       await window.__TAURI_INTERNALS__!.invoke("notify_user", {
         title: payload.title,
@@ -64,7 +68,7 @@ export async function sendNativeNotification(payload: {
 }
 
 export async function syncTrayBadge(pendingApprovals: number, runningTasks: number): Promise<void> {
-  if (!isTauriDesktop()) return;
+  if (!isTauriDesktop() || navigator.userAgent.includes("Windows")) return;
   try {
     await window.__TAURI_INTERNALS__!.invoke("update_tray_summary", {
       pendingApprovals,
@@ -89,5 +93,44 @@ export function registerNativeSessionDeepLink(handler: (sessionId: string) => vo
     if (window.__CHAOBOT_OPEN_SESSION__ === handler) {
       delete window.__CHAOBOT_OPEN_SESSION__;
     }
+  };
+}
+
+export interface WindowSnapshot {
+  sessionId: string;
+  drafts: Record<string, { text: string; version: number }>;
+}
+
+// Only the Windows resident process keeps this snapshot. No web storage or
+// browser-facing HTTP endpoint carries the contents of unfinished drafts.
+export function registerWindowLifecycle(
+  snapshot: () => WindowSnapshot,
+  restore: (value: WindowSnapshot | null, target: string | undefined, trayUnavailable: boolean) => void,
+  failed: () => void,
+): () => void {
+  const native = window.__TAURI_INTERNALS__;
+  if (!native || !navigator.userAgent.includes("Windows")) return () => {};
+  let active = true;
+  let closing = false;
+  window.__CHAOBOT_SAVE_WINDOW__ = () => {
+    if (closing) return;
+    closing = true;
+    const { sessionId, drafts } = snapshot();
+    const nonempty = Object.fromEntries(Object.entries(drafts).filter(([, draft]) => draft.text.length));
+    void native.invoke("save_window", { snapshot: { sessionId, drafts: nonempty } }).catch(() => {
+      closing = false;
+      failed();
+    });
+  };
+  void native.invoke<{ restore: WindowSnapshot | null; target?: string; trayUnavailable: boolean }>("restore_window")
+    .then(result => {
+      if (!active) return;
+      restore(result.restore, window.__CHAOBOT_PENDING_SESSION__ || result.target, result.trayUnavailable);
+      delete window.__CHAOBOT_PENDING_SESSION__;
+    })
+    .catch(() => { if (active) failed(); });
+  return () => {
+    active = false;
+    delete window.__CHAOBOT_SAVE_WINDOW__;
   };
 }

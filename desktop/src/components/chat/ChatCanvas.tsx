@@ -22,6 +22,7 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
+import { useChatHistory, useTaskDiff } from "./useChatHistory";
 import { ApprovalCard } from "@/components/chat/ApprovalCard";
 import { ErrorCard } from "@/components/chat/ErrorCard";
 import { MessageProse } from "@/components/chat/MessageProse";
@@ -107,6 +108,9 @@ export function ChatCanvas() {
     tasks,
     workspaceWorkers,
     messagesBySession,
+    historyCursors,
+    historyPending,
+    pendingApprovals,
     approvals,
     decideApproval,
     controlTask,
@@ -147,10 +151,11 @@ export function ChatCanvas() {
 
   const isMasterView = activeSessionId === "chaobot";
 
-  const messages = useMemo(
-    () => messagesBySession[activeSessionId] ?? [],
-    [activeSessionId, messagesBySession]
+  const { messages, hasEarlier, status, loadEarlier } = useChatHistory(
+    activeSessionId, historyCursors[activeSessionId], messagesBySession[activeSessionId],
+    scrollContainerRef, pinnedToBottomRef
   );
+  const diff = useTaskDiff(workerSubView === "diff" ? activeTask : undefined);
 
   const taskMap = useMemo(() => {
     const map = new Map<string, WorkerTask>();
@@ -201,7 +206,7 @@ export function ChatCanvas() {
   const history =
     transcriptState.data?.sessionId === activeDshSessionId ? transcriptState.data?.messages : undefined;
   const priorHistory = useMemo(() => {
-    if (!activeTask || !history) return [];
+    if (hasEarlier || !activeTask || !history) return [];
     const prompts = messages.filter((m) => m.role === "user").map((m) => m.content.trim());
     if (!prompts.length) return history;
     const nativePrompts = history.flatMap((m, i) =>
@@ -215,7 +220,7 @@ export function ChatCanvas() {
           nativePrompts.slice(i).every((entry, index) => entry.content === prompts[index])
       )?.i ?? -1;
     return start < 0 ? history : history.slice(0, start);
-  }, [history, messages, activeTask]);
+  }, [history, messages, activeTask, hasEarlier]);
 
   useEffect(() => {
     setWorkerSubView("transcript");
@@ -225,7 +230,7 @@ export function ChatCanvas() {
   }, [activeSessionId]);
 
   useEffect(() => {
-    if (!activeDshSessionId) {
+    if (!activeDshSessionId || hasEarlier || historyPending) {
       setTranscriptState({ loading: false, error: "" });
       return;
     }
@@ -255,7 +260,7 @@ export function ChatCanvas() {
     return () => {
       cancelled = true;
     };
-  }, [activeDshSessionId, fetchDshTranscript, transcriptReloadKey]);
+  }, [activeDshSessionId, fetchDshTranscript, transcriptReloadKey, hasEarlier, historyPending]);
 
   const lastMessage = messages[messages.length - 1];
 
@@ -301,7 +306,7 @@ export function ChatCanvas() {
     }
   };
 
-  if (loading) {
+  if (loading || historyPending) {
     return <ChatSkeleton />;
   }
 
@@ -588,9 +593,13 @@ export function ChatCanvas() {
                 </span>
               </div>
 
-              {activeTask.diffPatch ? (
+              {diff.loading ? (
+                <p role="status">正在读取变更…</p>
+              ) : diff.failed ? (
+                <button type="button" onClick={diff.retry}>未能读取当前版本的变更，点击重试</button>
+              ) : diff.text ? (
                 <pre className="overflow-x-auto rounded-[var(--r-md)] border border-[var(--hairline)] bg-[var(--surface-code)] p-3.5 font-mono text-[length:var(--fs-xs)] leading-[1.65] whitespace-pre-wrap break-words">
-                  {activeTask.diffPatch.split("\n").map((line, i) => (
+                  {diff.text.split("\n").map((line, i) => (
                     <div
                       key={i}
                       className={cn(
@@ -864,7 +873,7 @@ export function ChatCanvas() {
                       </p>
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                      {activeTask.diffPatch && (
+                      {(activeTask.diffPatch || activeTask.diffDeferred) && (
                         <button
                           type="button"
                           onClick={() => setWorkerSubView("diff")}
@@ -913,6 +922,23 @@ export function ChatCanvas() {
                 </div>
               )}
 
+              {hasEarlier && (
+                <button
+                  type="button"
+                  disabled={status === "loading"}
+                  className="mx-auto block py-2 text-sm text-[var(--accent)]"
+                  onClick={status === "stale" ? reconnectDaemon : loadEarlier}
+                >
+                  {status === "loading" ? "正在加载…" : status === "retry" ? "加载失败，点击重试"
+                    : status === "stale" ? "历史已变化，点击刷新会话" : "加载更早的消息"}
+                </button>
+              )}
+              {hasEarlier && isMasterView && pendingApprovals
+                .filter((approval) => !messages.some((message) => message.approvalId === approval.id))
+                .map((approval) => (
+                  <ApprovalCard key={approval.id} approval={approval} connectionMode={connectionMode}
+                    onDecide={decideApproval} onJumpSession={selectSession} />
+                ))}
               {priorHistory.length > 0 && <HistoryMessages messages={priorHistory} />}
 
               {messages.map((msg, msgIndex) => {

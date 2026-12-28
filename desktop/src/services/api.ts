@@ -2,6 +2,8 @@ import type { DshOptions } from "@/types/chaobot";
 import { isLoopbackUrl, isTauriDesktop } from "@/services/platform";
 import type {
   BootstrapResponse,
+  HistoryCursor,
+  HistoryPage,
   ConfigUpdatePayload,
   ConnectivityTestResult,
   DshBridgeStatus,
@@ -114,8 +116,21 @@ export class ZeroClawApiClient {
     return this.request<HealthSnapshot>("/api/health", undefined, 3000);
   }
 
-  async fetchBootstrap(): Promise<BootstrapResponse> {
-    return this.request<BootstrapResponse>("/api/bootstrap", undefined, 6000);
+  fetchEarlier(id: string, cursor: HistoryCursor) {
+    const query = new URLSearchParams({ offset: String(cursor.offset), beforeId: cursor.beforeId });
+    return this.request<HistoryPage>(`/api/sessions/${encodeURIComponent(id)}/messages?${query}`);
+  }
+
+  fetchDiff(id: string) {
+    return this.request<Pick<WorkerTask, "id" | "updatedAt" | "attemptId" | "diffPatch">>(
+      `/api/tasks/${encodeURIComponent(id)}/diff`
+    );
+  }
+
+  async fetchBootstrap(sessionId = "chaobot"): Promise<BootstrapResponse> {
+    return this.request<BootstrapResponse>(
+      `/api/bootstrap?history=recent&sessionId=${encodeURIComponent(sessionId)}`, undefined, 6000
+    );
   }
 
   async fetchConfig(): Promise<MaskedConfig> {
@@ -274,50 +289,62 @@ export class ZeroClawApiClient {
     });
   }
 
-  connectEvents(onEvent: (event: WsServerEvent) => void, onStatusChange?: (connected: boolean) => void): () => void {
-    const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws/events";
-    if (!isLoopbackUrl(wsUrl)) {
-      onStatusChange?.(false);
-      return () => {};
-    }
-
+  connectEvents(onEvent: (event: WsServerEvent) => void, sessionId: string) {
+    const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws/events?history=recent";
+    if (!isLoopbackUrl(wsUrl)) throw new Error("仅支持本机连接");
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
+    let retryMs = 250;
+
+    const retry = () => {
+      if (closed) return;
+      retryTimer = window.setTimeout(open, retryMs);
+      retryMs = Math.min(8000, retryMs * 2);
+    };
 
     const open = () => {
       if (closed) return;
       try {
-        ws = new WebSocket(wsUrl);
-        ws.onopen = () => onStatusChange?.(true);
+        const requested = sessionId;
+        ws = new WebSocket(wsUrl + "&sessionId=" + encodeURIComponent(requested));
+        ws.onopen = () => {
+          if (!closed && sessionId !== requested) selectSession(sessionId);
+        };
         ws.onmessage = (evt) => {
+          if (closed) return;
           try {
             const parsed = JSON.parse(String(evt.data)) as WsServerEvent;
+            if (parsed.type === "execution_snapshot") retryMs = 250;
             onEvent(parsed);
           } catch {
             // Ignore malformed frame
           }
         };
-        ws.onclose = () => {
-          onStatusChange?.(false);
-          if (!closed) {
-            retryTimer = window.setTimeout(open, 8000);
-          }
-        };
+        ws.onclose = retry;
         ws.onerror = () => {
           ws?.close();
         };
       } catch {
-        onStatusChange?.(false);
+        retry();
       }
     };
 
-    open();
+    function selectSession(id: string) {
+      sessionId = id;
+      if (ws?.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "select_session", sessionId }));
+      }
+    }
 
-    return () => {
-      closed = true;
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
-      ws?.close();
+    open();
+    return {
+      selectSession,
+      close() {
+        closed = true;
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        ws?.close();
+      },
     };
   }
 }

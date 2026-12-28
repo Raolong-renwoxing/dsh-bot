@@ -160,8 +160,8 @@ export function TopFloatingPill({ onOpenMobileDrawer }: TopFloatingPillProps) {
             </button>
             <button
               type="button"
-              title="隐藏到托盘"
-              aria-label="隐藏到托盘"
+              title="关闭窗口，后台继续运行"
+              aria-label="关闭窗口，后台继续运行"
               onClick={() => void getCurrentWindow().close()}
               className="flex min-h-8 min-w-8 items-center justify-center rounded-[var(--r-sm)] p-1.5 hover:bg-red-600 hover:text-white"
             >

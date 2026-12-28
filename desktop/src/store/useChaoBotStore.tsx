@@ -15,6 +15,7 @@ import {
   getWorkspaceBasename,
   type WorkspaceWorker,
 } from "@/lib/workspaceWorkers";
+import { appendLive, resumeHistory, sessionHistory, type MessageHistory } from "@/lib/messageHistory";
 import { ApiError, apiClient } from "@/services/api";
 import {
   createInitialMockSnapshot,
@@ -26,6 +27,7 @@ import {
 } from "@/services/mockBackend";
 import {
   registerNativeSessionDeepLink,
+  registerWindowLifecycle,
   sendNativeNotification,
   syncTrayBadge,
 } from "@/services/platform";
@@ -33,6 +35,7 @@ import type {
   ActivityEvent,
   ApprovalRequest,
   ChatMessage,
+  HistoryCursor,
   ConfigUpdatePayload,
   ConnectivityTestResult,
   DshBridgeStatus,
@@ -69,6 +72,8 @@ interface ChaoBotContextValue {
   dshSessions: DshSessionSummary[];
   workspaceWorkers: WorkspaceWorker[];
   tasks: WorkerTask[];
+  historyPending: boolean;
+  historyCursors: Record<string, HistoryCursor>;
   messagesBySession: Record<string, ChatMessage[]>;
   approvals: Record<string, ApprovalRequest>;
   routines: RoutineItem[];
@@ -166,9 +171,20 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   const [archivedIds, setArchivedIds] = useState<string[]>([]);
   const [dshSessions, setDshSessions] = useState<DshSessionSummary[]>(initial.dshSessions);
   const [tasks, setTasks] = useState<WorkerTask[]>(initial.tasks);
-  const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>(
-    initial.messages
-  );
+  const [subscription, setSubscription] = useState(0);
+  const [history, setHistory] = useState<MessageHistory>({ messages: initial.messages });
+  const { historyCursors = {}, messages: messagesBySession } = history;
+  const historyPending = connectionMode === "live" && !!history.historySessionId &&
+    history.historySessionId !== activeSessionId;
+  const setMessagesBySession = useCallback((edit: (messages: MessageHistory["messages"]) => MessageHistory["messages"]) => {
+    setHistory(prev => ({ ...prev, messages: edit(prev.messages) }));
+  }, []);
+  const stream = useRef<ReturnType<typeof apiClient.connectEvents> | null>(null);
+  const selectedSession = useRef(activeSessionId);
+  useEffect(() => {
+    selectedSession.current = activeSessionId;
+    stream.current?.selectSession(activeSessionId);
+  }, [activeSessionId]);
   const [approvals, setApprovals] = useState<Record<string, ApprovalRequest>>(initial.approvals);
   const [routines, setRoutines] = useState<RoutineItem[]>(initial.routines);
   const [activities, setActivities] = useState<ActivityEvent[]>(initial.activities);
@@ -247,6 +263,25 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  const windowState = useRef({ sessionId: activeSessionId, drafts: draftsBySession });
+  windowState.current = { sessionId: activeSessionId, drafts: draftsBySession };
+  useEffect(() => registerWindowLifecycle(
+    () => windowState.current,
+    (previous, target, trayUnavailable) => {
+      if (trayUnavailable) {
+        pushToast({
+          tone: "info",
+          title: "托盘暂不可用，关窗后后台仍会运行",
+          description: "重新启动 ChaoBot 可打开窗口。按 Ctrl+K 搜索“退出”可停止后台。",
+        });
+      }
+      if (previous?.drafts) setDraftsBySession(current => ({ ...previous.drafts, ...current }));
+      const session = target || previous?.sessionId;
+      if (session) selectSession(session);
+    },
+    () => pushToast({ tone: "warning", title: "无法同步窗口草稿，请先复制未发送的内容。" }),
+  ), [pushToast, selectSession]);
+
   const openSettings = useCallback((tab: SettingsTab = "model", asWizard = false) => {
     setSettingsTab(tab);
     setWizardMode(asWizard);
@@ -262,7 +297,7 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
     async (silent = true, retries = 1) => {
       for (let attempt = 0; attempt < retries; attempt++) {
         try {
-          const boot = await apiClient.fetchBootstrap();
+          const boot = await apiClient.fetchBootstrap(selectedSession.current);
           if (!boot?.health?.daemonOnline || !Array.isArray(boot.health.services)) {
             throw new Error("daemon_offline");
           }
@@ -273,12 +308,15 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
           if (boot.dshBridge) {
             setDshBridge(boot.dshBridge);
           }
-          setTasks(boot.tasks);
-          setMessagesBySession(boot.messages);
+          setTasks(snapshotTasks(boot));
+          setHistory({ messages: boot.messages, historyCursors: boot.historyCursors,
+            historySessionId: boot.historySessionId });
           setApprovals(boot.approvals);
           setRoutines(boot.routines);
           setActivities(boot.activities);
           setDaemonLogs(boot.daemonLogs);
+          // Re-subscribe after HTTP refresh so a concurrent event cannot be lost.
+          setSubscription((value) => value + 1);
           setConnectionMode("live");
 
           if (!boot.config.isConfigured) {
@@ -396,13 +434,15 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
   // Live WebSocket subscription when connected to embedded Rust backend
   useEffect(() => {
     if (connectionMode !== "live") return;
-    return apiClient.connectEvents((evt) => {
+    const connection = apiClient.connectEvents((evt) => {
       if (evt.type === "execution_snapshot") {
-        setTasks(evt.tasks);
-        setMessagesBySession(evt.messages);
+        setTasks(snapshotTasks(evt));
+        setHistory(prev => resumeHistory(prev, evt));
         setApprovals(evt.approvals);
         setActivities(evt.activities);
         setRoutines(evt.routines);
+      } else if (evt.type === "history_window") {
+        setHistory(sessionHistory(evt.sessionId, evt.page));
       } else if (evt.type === "health_update") {
         setHealth({ ...evt.health, mode: "live" });
       } else if (evt.type === "dsh_bridge_update") {
@@ -411,13 +451,14 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
         if (typeof bridge?.connected !== "boolean" || !Array.isArray(bridge.workspaces)) return;
         setDshBridge(bridge);
       } else if (evt.type === "message_added") {
-        appendMessage(evt.message.sessionId, evt.message);
+        setHistory(prev => appendLive(prev, evt.message));
       } else if (evt.type === "task_updated") {
+        const task = evt.diffDeferred ? { ...evt.task, diffDeferred: true } : evt.task;
         setTasks((prev) => {
-          const exists = prev.some((t) => t.id === evt.task.id);
+          const exists = prev.some((t) => t.id === task.id);
           return exists
-            ? prev.map((t) => (t.id === evt.task.id ? evt.task : t))
-            : [evt.task, ...prev];
+            ? prev.map((t) => (t.id === task.id ? task : t))
+            : [task, ...prev];
         });
         if (evt.task.status === "completed") {
           pushToast({
@@ -466,8 +507,13 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
             : [evt.routine, ...prev];
         });
       }
-    });
-  }, [appendMessage, connectionMode, pushToast, selectSession]);
+    }, selectedSession.current);
+    stream.current = connection;
+    return () => {
+      stream.current = null;
+      connection.close();
+    };
+  }, [connectionMode, pushToast, selectSession, subscription]);
 
   const workspaceWorkers = useMemo(
     () =>
@@ -1204,6 +1250,8 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       dshSessions,
       workspaceWorkers,
       tasks,
+      historyPending,
+      historyCursors,
       messagesBySession,
       approvals,
       routines,
@@ -1267,6 +1315,8 @@ export function ChaoBotProvider({ children }: { children: ReactNode }) {
       fetchDshTranscript,
       health,
       loading,
+      historyPending,
+      historyCursors,
       messagesBySession,
       openSettings,
       pendingApprovals,
@@ -1306,4 +1356,10 @@ export function useChaoBot() {
   const ctx = useContext(ChaoBotContext);
   if (!ctx) throw new Error("useChaoBot must be used inside ChaoBotProvider");
   return ctx;
+}
+
+function snapshotTasks({ tasks, deferredDiffIds }: { tasks: WorkerTask[]; deferredDiffIds?: string[] }) {
+  if (!deferredDiffIds?.length) return tasks;
+  const deferred = new Set(deferredDiffIds);
+  return tasks.map((task) => deferred.has(task.id) ? { ...task, diffDeferred: true } : task);
 }

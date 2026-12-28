@@ -1,6 +1,6 @@
 # ChaoBot — 本地随叫随到的 AI 工程主管
 
-> 当前 ChaoBot 桌面分支支持桌面和企微入口，内嵌精简 ZeroClaw，任务交由 DSH Desktop 执行。本机命令在 ChaoBot 审批，DSH 权限请求在 DSH 审批。请参考[执行内核与恢复验收](docs/AGENT_EXECUTION.md)。下文为早期版本说明。
+> 当前 ChaoBot 桌面分支支持桌面和企微入口，内嵌精简 ZeroClaw，任务交由 DSH Desktop 执行。本机命令在 ChaoBot 审批，DSH 权限请求在 DSH 审批。请参考[执行内核与恢复验收](docs/AGENT_EXECUTION.md)、[后续规划](docs/AGENT_ROADMAP.md)和[性能基线与验收](docs/AGENT_PERFORMANCE.md)。下文为早期版本说明。
 
 基于开源项目 **ZeroClaw（Rust）** 深度裁剪并轻量二开，运行在你的本地 Windows 开发机上，以**企业微信私聊**为唯一对话入口，统一调度本机的 **Claude Code**、**Codex** 和 **DSH（DeepSeek Harness）**。
 

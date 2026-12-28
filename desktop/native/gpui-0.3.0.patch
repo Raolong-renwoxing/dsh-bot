@@ -1,0 +1,256 @@
+diff --git a/src/directx_atlas.rs b/src/directx_atlas.rs
+index 0bb1efb..1742bd8 100644
+--- a/src/directx_atlas.rs
++++ b/src/directx_atlas.rs
+@@ -16,9 +16,10 @@ use gpui::{
+     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+ };
+ 
++// ChaoBot: allocate smaller glyph pages on demand. Larger tiles stay dedicated.
+ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+-    width: DevicePixels(1024),
+-    height: DevicePixels(1024),
++    width: DevicePixels(512),
++    height: DevicePixels(512),
+ };
+ 
+ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
+diff --git a/src/directx_devices.rs b/src/directx_devices.rs
+index b198e88..d4219e1 100644
+--- a/src/directx_devices.rs
++++ b/src/directx_devices.rs
+@@ -112,6 +112,24 @@ fn get_adapter(
+     ID3D11DeviceContext,
+     D3D_FEATURE_LEVEL,
+ )> {
++    // ChaoBot: WARP avoids the discrete driver's per-process cost for a small
++    // chat window. Preserve the stock adapter path on request or on failure.
++    if std::env::var_os("CHAOBOT_RENDERER").as_deref() != Some(std::ffi::OsStr::new("gpu")) {
++        if let Ok(adapter) = unsafe { dxgi_factory.EnumWarpAdapter::<IDXGIAdapter1>() } {
++            let mut context = None;
++            let mut level = D3D_FEATURE_LEVEL::default();
++            if let Ok(device) = get_device(
++                &adapter,
++                Some(&mut context),
++                Some(&mut level),
++                debug_layer_available,
++                true,
++            ) {
++                return Ok((adapter, device, context.unwrap(), level));
++            }
++        }
++    }
++
+     for adapter_index in 0.. {
+         let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
+         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+@@ -129,6 +147,7 @@ fn get_adapter(
+             Some(&mut context),
+             Some(&mut feature_level),
+             debug_layer_available,
++            false,
+         )
+         .log_err()
+         {
+@@ -145,6 +164,7 @@ fn get_device(
+     context: Option<*mut Option<ID3D11DeviceContext>>,
+     feature_level: Option<*mut D3D_FEATURE_LEVEL>,
+     debug_layer_available: bool,
++    warp: bool,
+ ) -> Result<ID3D11Device> {
+     let mut device: Option<ID3D11Device> = None;
+     let device_flags = if debug_layer_available {
+@@ -152,6 +172,12 @@ fn get_device(
+     } else {
+         D3D11_CREATE_DEVICE_BGRA_SUPPORT
+     };
++    // ChaoBot: avoid a pool of software rasterizer workers on every frame.
++    let device_flags = if warp {
++        device_flags | windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
++    } else {
++        device_flags
++    };
+     unsafe {
+         D3D11CreateDevice(
+             adapter,
+diff --git a/src/directx_renderer.rs b/src/directx_renderer.rs
+index 56c05c8..17002d0 100644
+--- a/src/directx_renderer.rs
++++ b/src/directx_renderer.rs
+@@ -110,7 +110,7 @@ struct DirectXResources {
+     swap_chain: IDXGISwapChain1,
+     render_target: Option<ID3D11Texture2D>,
+     render_target_view: Option<ID3D11RenderTargetView>,
+-    depth_stencil_texture: ID3D11Texture2D,
++    depth_stencil_texture: Option<ID3D11Texture2D>,
+     depth_stencil_view: Option<ID3D11DepthStencilView>,
+ 
+     // Cached viewport
+@@ -277,15 +277,9 @@ impl D3D11Renderer {
+                     .context("missing render target view")?,
+                 clear_color,
+             );
+-            device_context.ClearDepthStencilView(
+-                resources
+-                    .depth_stencil_view
+-                    .as_ref()
+-                    .context("missing depth stencil view")?,
+-                D3D11_CLEAR_DEPTH.0,
+-                0.0,
+-                0,
+-            );
++            if let Some(view) = resources.depth_stencil_view.as_ref() {
++                device_context.ClearDepthStencilView(view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
++            }
+             device_context.OMSetRenderTargets(
+                 Some(slice::from_ref(&resources.render_target_view)),
+                 resources.depth_stencil_view.as_ref(),
+@@ -420,6 +414,8 @@ impl D3D11Renderer {
+         scene: &Scene,
+         background_appearance: WindowBackgroundAppearance,
+     ) -> Result<()> {
++        // ChaoBot: WARP draws the ordered scene directly, without a depth prepass.
++        let use_depth = self.resources.as_ref().is_some_and(|r| r.depth_stencil_view.is_some());
+         let depth_scale = quad_depth_scale(scene.quads.len());
+         self.pre_draw(
+             &match background_appearance {
+@@ -436,14 +432,14 @@ impl D3D11Renderer {
+             .and_then(|devices| devices.annotation.clone())
+             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+ 
+-        if !scene.quads.is_empty() {
++        if use_depth && !scene.quads.is_empty() {
+             let _annotation = annotation.as_ref().map(|annotation| {
+                 Annotation::new(
+                     annotation,
+                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                 )
+             });
+-            self.draw_opaque_quads(scene.quads.len())?;
++            self.draw_opaque_quads(0, scene.quads.len())?;
+         }
+ 
+         let mut quad_cursor: u32 = 0;
+@@ -455,9 +451,9 @@ impl D3D11Renderer {
+ 
+             // Quad shaders assign each quad its own depth.
+             // In every other batch type, the depth is fixed to the position of the quad cursor.
+-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
++            if use_depth && matches!(&batch, PrimitiveBatch::Quads(_)) {
+                 self.set_viewport_depth_range(0.0, 1.0)?;
+-            } else {
++            } else if use_depth {
+                 let depth = quad_depth(quad_cursor, depth_scale);
+                 self.set_viewport_depth_range(depth, depth)?;
+             }
+@@ -466,7 +462,12 @@ impl D3D11Renderer {
+                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                 PrimitiveBatch::Quads(range) => {
+                     quad_cursor += range.len() as u32;
+-                    self.draw_quads(range.start, range.len())
++                    if use_depth {
++                        self.draw_quads(range.start, range.len())
++                    } else {
++                        let start = range.start;
++                        self.draw_ordered_quads(&scene.quads[range], start)
++                    }
+                 }
+                 PrimitiveBatch::Paths(range) => {
+                     let tiles_start = path_tile_cursor;
+@@ -604,7 +605,26 @@ impl D3D11Renderer {
+         Ok(())
+     }
+ 
+-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
++    // On WARP the prepass and its full-size depth target cost more than
++    // drawing in order. Match is_opaque_rectangle in the pinned HLSL. The
++    // opaque shader walks backwards, so submit one rectangle at a time.
++    fn draw_ordered_quads(&mut self, quads: &[Quad], start: usize) -> Result<()> {
++        let mut pending = start;
++        for (index, quad) in quads.iter().enumerate() {
++            if quad.background.as_solid().is_some_and(|color| color.a >= 1.0)
++                && quad.corner_radii == Default::default()
++                && quad.border_widths == Default::default()
++            {
++                let current = start + index;
++                self.draw_quads(pending, current - pending)?;
++                self.draw_opaque_quads(current, 1)?;
++                pending = current + 1;
++            }
++        }
++        self.draw_quads(pending, start + quads.len() - pending)
++    }
++
++    fn draw_opaque_quads(&self, start: usize, quad_count: usize) -> Result<()> {
+         let devices = self.devices.as_ref().context("devices missing")?;
+         self.pipelines.opaque_quad_pipeline.draw(
+             &devices.device_context,
+@@ -613,6 +633,7 @@ impl D3D11Renderer {
+                 .batch_params_buffer
+                 .as_ref()
+                 .context("batch params buffer missing")?,
++            start as u32,
+             quad_count as u32,
+         )
+     }
+@@ -1343,22 +1364,23 @@ impl OpaqueQuadPipeline {
+         })
+     }
+ 
+-    /// Draws every quad, last first. The vertex shader drops all but opaque
++    /// Draws a range of quads, last first. The vertex shader drops all but opaque
+     /// rectangles.
+     fn draw(
+         &self,
+         device_context: &ID3D11DeviceContext,
+         quad_pipeline: &PipelineState<Quad>,
+         batch_params_buffer: &ID3D11Buffer,
++        start: u32,
+         quad_count: u32,
+     ) -> Result<()> {
+         if quad_count == 0 {
+             return Ok(());
+         }
+-        quad_pipeline.ensure_range(0, quad_count)?;
++        quad_pipeline.ensure_range(start, quad_count)?;
+         // Drawing front to back lets the depth test skip pixels that a later
+         // quad already covers.
+-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
++        update_batch_start(device_context, batch_params_buffer, start + quad_count - 1)?;
+         set_pipeline_state(
+             device_context,
+             slice::from_ref(&quad_pipeline.instances.view),
+@@ -1453,14 +1475,20 @@ fn create_resources(
+ ) -> Result<(
+     ID3D11Texture2D,
+     Option<ID3D11RenderTargetView>,
+-    ID3D11Texture2D,
++    Option<ID3D11Texture2D>,
+     Option<ID3D11DepthStencilView>,
+     D3D11_VIEWPORT,
+ )> {
+     let (render_target, render_target_view) =
+         create_render_target_and_its_view(swap_chain, &devices.device)?;
+-    let (depth_stencil_texture, depth_stencil_view) =
+-        create_depth_stencil_texture_and_view(&devices.device, width, height)?;
++    let software = unsafe { devices.adapter.GetDesc1() }
++        .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
++    let (depth_stencil_texture, depth_stencil_view) = if software {
++        (None, None)
++    } else {
++        let (texture, view) = create_depth_stencil_texture_and_view(&devices.device, width, height)?;
++        (Some(texture), view)
++    };
+     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+     Ok((
+         render_target,
+@@ -1765,7 +1793,8 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
+     Ok(())
+ }
+ 
+-const BUFFER_COUNT: usize = 3;
++// ChaoBot: double-buffer both swap chains.
++const BUFFER_COUNT: usize = 2;
+ 
+ pub(crate) mod shader_resources {
+     use anyhow::Result;

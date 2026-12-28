@@ -1,0 +1,13 @@
+#include <windows.h>
+#pragma code_page(65001)
+
+QUICK DIALOGEX 0, 0, 320, 144
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "ChaoBot 快捷输入"
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "发给 ChaoBot 主管家", -1, 12, 10, 296, 14
+    EDITTEXT 101, 12, 27, 296, 74, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL
+    LTEXT "Ctrl + Enter 发送，Enter 换行", 102, 12, 111, 226, 28, SS_NOPREFIX
+    PUSHBUTTON "发送(&S)", 103, 244, 110, 64, 22
+END

@@ -1,11 +1,12 @@
 use super::approval::maybe_intercept_high_risk;
+use super::history::{Cursor, ExecutionSnapshot, HistoryQuery, Page};
 use crate::backend::dsh_bridge::{
     run_dsh_desktop_turn, sync_dsh_bridge_file_config, DshSessionSummary, DshWorkspaceInfo,
 };
 use crate::backend::llm::{chat_with_supervisor, maybe_compact_master_session, probe_model};
 use crate::backend::models::{
-    DshOptions, ActivityEvent, ApprovalExecution, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
-    ExecutionStep, InlineErrorCardData, RoutineItem, StoredConfig, StoredModelConfig,
+    ActivityEvent, ApprovalExecution, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
+    DshOptions, ExecutionStep, InlineErrorCardData, RoutineItem, StoredConfig, StoredModelConfig,
     StoredWeComConfig, TaskStatus, ToolsConfig, WorkerKind, WorkerTask, WsServerEvent,
 };
 use crate::backend::risk::{assess_input, RiskAssessment};
@@ -14,8 +15,7 @@ use crate::backend::routing::{
 };
 use crate::backend::state::BackendState;
 use crate::backend::tools::{
-    cleanup_worktree, collect_git_diff, prepare_workspace,
-    scan_dsh_desktop_tool,
+    cleanup_worktree, collect_git_diff, prepare_workspace, scan_dsh_desktop_tool,
 };
 use crate::backend::wecom::{probe_wecom, run as run_wecom};
 use axum::{
@@ -39,11 +39,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub async fn start_loopback_server(state: Arc<BackendState>) {
+pub(crate) async fn start_loopback_server(
+    listener: tokio::net::TcpListener,
+    state: Arc<BackendState>,
+) -> std::io::Result<()> {
     // Spawn dedicated DSH Desktop reverse-bridge listener (default 127.0.0.1:3091/bridge)
     // matching `packages/dsh-desktop-bridge` from the `taimei` branch so existing plugins auto-connect.
     let bridge_port = state.config.read().await.tools.dsh_bridge_port;
-    if bridge_port > 0 && bridge_port != 8787 {
+    if state.writable() && bridge_port > 0 && bridge_port != 8787 {
         let bridge_state = Arc::clone(&state);
         tokio::spawn(async move {
             start_dsh_bridge_listener(bridge_state, bridge_port).await;
@@ -53,6 +56,7 @@ pub async fn start_loopback_server(state: Arc<BackendState>) {
     let app = Router::new()
         .route("/api/health", get(get_health))
         .route("/api/bootstrap", get(get_bootstrap))
+        .route("/api/tasks/{id}/diff", get(get_diff))
         .route("/api/config", get(get_config))
         .route("/api/config", put(put_config))
         .route("/api/test/model", post(post_test_model))
@@ -70,7 +74,9 @@ pub async fn start_loopback_server(state: Arc<BackendState>) {
         .route("/api/daemon/logs", get(get_daemon_logs))
         .route(
             "/api/sessions/{id}/messages",
-            post(post_session_message).layer(middleware::from_fn(finish_submission)),
+            post(post_session_message)
+                .layer(middleware::from_fn(finish_submission))
+                .get(get_messages),
         )
         .route(
             "/api/tasks",
@@ -95,24 +101,10 @@ pub async fn start_loopback_server(state: Arc<BackendState>) {
         .layer(middleware::from_fn(loopback_cors_middleware))
         .with_state(state.clone());
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8787));
-    match tokio::net::TcpListener::bind(addr).await {
-        Ok(listener) => {
-            tokio::spawn(run_wecom(state.clone()));
-            if let Err(err) = axum::serve(listener, app).await {
-                state
-                    .push_log(format!("ERROR chaobot::server — 本地服务退出：{err}"))
-                    .await;
-            }
-        }
-        Err(err) => {
-            state
-                .push_log(format!(
-                    "WARN chaobot::server — 127.0.0.1:8787 已被占用，将复用已有本机守护进程 ({err})"
-                ))
-                .await;
-        }
+    if state.writable() {
+        tokio::spawn(run_wecom(state));
     }
+    axum::serve(listener, app).await
 }
 
 async fn start_dsh_bridge_listener(state: Arc<BackendState>, port: u16) {
@@ -274,8 +266,57 @@ async fn get_health(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
     Json(st.build_health().await)
 }
 
-async fn get_bootstrap(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
-    Json(st.bootstrap_snapshot().await)
+async fn get_bootstrap(
+    State(st): State<Arc<BackendState>>,
+    Query(query): Query<HistoryQuery>,
+) -> impl IntoResponse {
+    Json(st.bootstrap_snapshot(&query).await)
+}
+
+async fn get_messages(
+    State(st): State<Arc<BackendState>>,
+    Path(id): Path<String>,
+    Query(cursor): Query<Cursor>,
+) -> Response {
+    let page = {
+        let state = st.state.read().await;
+        let Some(messages) = state.messages.get(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        Page::before(messages, cursor)
+    };
+    match page {
+        Some(page) => Json(page).into_response(),
+        None => conflict("消息列表已变化，请刷新会话。"),
+    }
+}
+
+async fn get_diff(State(st): State<Arc<BackendState>>, Path(id): Path<String>) -> Response {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Diff {
+        id: String,
+        updated_at: String,
+        attempt_id: String,
+        diff_patch: Option<Arc<str>>,
+    }
+    let diff = {
+        let state = st.state.read().await;
+        let Some(task) = state
+            .tasks
+            .iter()
+            .find(|t| t.worker == WorkerKind::Dsh && t.id == id)
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        Diff {
+            id,
+            updated_at: task.updated_at.clone(),
+            attempt_id: task.attempt_id.clone(),
+            diff_patch: task.diff_patch.clone(),
+        }
+    };
+    Json(diff).into_response()
 }
 
 async fn get_config(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
@@ -591,6 +632,8 @@ async fn get_daemon_logs(State(st): State<Arc<BackendState>>) -> impl IntoRespon
 #[serde(rename_all = "camelCase")]
 pub(super) struct SendMessageBody {
     dsh_options: Option<DshOptions>,
+    #[serde(default)]
+    stream: bool,
     content: String,
     worker: Option<WorkerKind>,
     repo_root: Option<String>,
@@ -645,7 +688,7 @@ pub(super) async fn handle_master_message(
     input: MasterMessageInput,
 ) -> MasterMessageOutcome {
     match accept_master_message(&st, &input).await {
-        Ok(id) => run_master_message(st, input, id).await,
+        Ok(id) => run_master_message(st, input, id, false).await,
         Err(err) => MasterMessageOutcome::text(err),
     }
 }
@@ -679,6 +722,7 @@ async fn run_master_message(
     st: Arc<BackendState>,
     input: MasterMessageInput,
     user_msg_id: String,
+    stream: bool,
 ) -> MasterMessageOutcome {
     let content = input.content.trim().to_string();
     if input.worker == Some(WorkerKind::Codex) || super::routing::unsupported_target(&content) {
@@ -1017,17 +1061,16 @@ async fn run_master_message(
             }
         }
         MasterIntent::Chat => {
-            let history = {
-                let guard = st.state.read().await;
-                guard.messages.get("chaobot").cloned().unwrap_or_default()
-            };
             let live_context = build_live_supervisor_context(&st).await;
 
             match chat_with_supervisor(
                 &cfg,
-                Some((&st, input.source)),
-                &history,
-                Some(&user_msg_id),
+                Some(super::llm::SupervisorTurn {
+                    state: &st,
+                    source: input.source,
+                    id: &user_msg_id,
+                    stream,
+                }),
                 &content,
                 &live_context,
             )
@@ -1122,7 +1165,7 @@ pub(super) async fn post_session_message(
             Ok(id) => id,
             Err(err) => return Json(json!({"ok":false, "message":err})),
         };
-        tokio::spawn(run_master_message(st, input, id));
+        tokio::spawn(run_master_message(st, input, id, body.stream));
         return Json(json!({ "ok": true }));
     }
 
@@ -1553,7 +1596,7 @@ async fn build_router_context(
         let mut rlines = Vec::new();
         let mut mentions = false;
         if let Some(history) = guard.messages.get("chaobot") {
-            let recent: Vec<&ChatMessage> = history
+            let recent: Vec<_> = history
                 .iter()
                 .rev()
                 .filter(|m| m.id != current_user_msg_id && (m.role == "user" || m.role == "assistant"))
@@ -1807,7 +1850,7 @@ pub(super) async fn build_workspace_context_reply(
     let synthesis_context = format!(
         "以下是刚从本机 DSH 桌面端实时读取的工作区与会话正文，请严格基于这些内容，用简洁清晰的中文回答用户问题（结论先行，不编造不存在的细节，必要时标注会话标题和 ID）：\n\n{raw_markdown}"
     );
-    match chat_with_supervisor(&cfg, None, &[], None, question, &synthesis_context).await {
+    match chat_with_supervisor(&cfg, None, question, &synthesis_context).await {
         Ok(reply) if !reply.content.trim().is_empty() => reply.content,
         _ => raw_markdown,
     }
@@ -3073,7 +3116,7 @@ pub(super) async fn finish_worker(
             task.unread = true;
             task.updated_at = Utc::now().to_rfc3339();
             task.diff_summary = diff_summary.clone();
-            task.diff_patch = diff_patch;
+            task.diff_patch = diff_patch.map(Into::into);
             task.terminal_tail = Some(out.terminal_tail);
             task.output_files = detected_files
                 .iter()
@@ -3547,30 +3590,44 @@ async fn post_run_routine(
 pub(super) async fn ws_events(
     ws: WebSocketUpgrade,
     State(st): State<Arc<BackendState>>,
+    Query(query): Query<HistoryQuery>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_client(socket, st))
+    ws.on_upgrade(move |socket| handle_ws_client(socket, st, query))
 }
 
-async fn handle_ws_client(socket: WebSocket, st: Arc<BackendState>) {
+async fn send_frame(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    payload: String,
+) -> bool {
+    // A stalled TCP write must not retain a large frame indefinitely.
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sender.send(Message::Text(payload.into()))
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+async fn handle_ws_client(socket: WebSocket, st: Arc<BackendState>, query: HistoryQuery) {
+    let recent = query.recent();
+    let mut selected = query.selected().map(str::to_owned);
+    let mut covered_events = 0usize;
     let (mut sender, mut receiver) = socket.split();
-    // Subscribe under the same lock as commit. A reconnect cannot miss a change
-    // between the snapshot and the first incremental update.
-    let (initial, mut rx) = {
+    // Subscribe under the commit lock, then encode the captured state after releasing it.
+    let (snapshot, mut rx) = {
         let state = st.state.read().await;
-        let rx = st.events_tx.subscribe();
-        let snapshot = json!({
-            "type":"execution_snapshot",
-            "tasks": state.tasks.iter().filter(|t| t.worker == WorkerKind::Dsh).collect::<Vec<_>>(),
-            "approvals": state.approvals, "messages": state.messages,
-            "activities": state.activities, "routines": state.routines,
-        });
-        (snapshot, rx)
+        (
+            ExecutionSnapshot::capture(&state, recent, selected.as_deref()),
+            st.events_tx.subscribe(),
+        )
     };
-    if sender
-        .send(Message::Text(initial.to_string().into()))
-        .await
-        .is_err()
-    {
+    let Ok(initial) = snapshot.encode() else {
+        return;
+    };
+    drop(snapshot);
+    if !send_frame(&mut sender, initial).await {
         return;
     }
 
@@ -3579,13 +3636,17 @@ async fn handle_ws_client(socket: WebSocket, st: Arc<BackendState>) {
         health: st.build_health().await,
     };
     if let Ok(payload) = serde_json::to_string(&initial_health) {
-        let _ = sender.send(Message::Text(payload.into())).await;
+        if !send_frame(&mut sender, payload).await {
+            return;
+        }
     }
     let initial_bridge = WsServerEvent::DshBridgeUpdate {
         dsh_bridge: st.build_dsh_bridge_status().await,
     };
     if let Ok(payload) = serde_json::to_string(&initial_bridge) {
-        let _ = sender.send(Message::Text(payload.into())).await;
+        if !send_frame(&mut sender, payload).await {
+            return;
+        }
     }
 
     loop {
@@ -3593,16 +3654,46 @@ async fn handle_ws_client(socket: WebSocket, st: Arc<BackendState>) {
             // On lag, close the socket so the client resubscribes with a fresh snapshot.
             result = rx.recv() => {
                 let Ok(evt) = result else { break };
-                if let Ok(payload) = serde_json::to_string(&evt) {
-                    if sender.send(Message::Text(payload.into())).await.is_err() { break; }
+                let covered = covered_events > 0;
+                covered_events = covered_events.saturating_sub(1);
+                if let (Some(id), WsServerEvent::MessageAdded { message }) = (&selected, &evt) {
+                    if covered || message.session_id != *id { continue; }
+                }
+                if let WsServerEvent::MessageDelta { session_id, .. } = &evt {
+                    if covered || query.stream != Some(1) || selected.as_deref() != Some(*session_id) {
+                        continue;
+                    }
+                }
+                if let Ok(payload) = super::history::encode_event(evt, recent) {
+                    if !send_frame(&mut sender, payload).await { break; }
                 }
             }
             msg = receiver.next() => {
-                if !matches!(msg, Some(Ok(ref msg)) if !matches!(msg, Message::Close(_))) { break; }
+                let Some(Ok(msg)) = msg else { break };
+                if matches!(msg, Message::Close(_)) { break; }
+                let Message::Text(text) = msg else { continue };
+                if selected.is_none() { continue; }
+                let Ok(super::history::ClientEvent::SelectSession { session_id }) =
+                    serde_json::from_str(&text) else { continue };
+                if session_id.is_empty() || selected.as_ref() == Some(&session_id) { continue; }
+                let page = {
+                    let state = st.state.read().await;
+                    // Commits publish under this lock. Pending message events are already
+                    // in the tail. Still deliver global task and approval events in order.
+                    covered_events = rx.len();
+                    Page::tail(state.messages.get(&session_id).map(Vec::as_slice).unwrap_or_default())
+                };
+                let Ok(payload) = super::history::encode_page(&session_id, page) else { break };
+                selected = Some(session_id);
+                if !send_frame(&mut sender, payload).await { break; }
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
 
 #[allow(dead_code)]
 fn _touch(_v: Value) {}

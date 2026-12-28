@@ -2,13 +2,14 @@
 //! (`zeroclaw-providers`, `zeroclaw-memory`, `zeroclaw-session`, `zeroclaw-api`)
 //! with full native tool calling for DSH control, WeCom file delivery, long-term memory, and session search.
 
-use crate::backend::models::{ChatMessage, ConnectivityTestResult, ExecutionStep, StoredConfig};
+use crate::backend::models::{ConnectivityTestResult, ExecutionStep, StoredConfig, WsServerEvent};
 use crate::backend::server::execute_supervisor_tool;
 use crate::backend::state::BackendState;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use zeroclaw_api::{ChatMessage as CoreMessage, ChatRequest, ModelProvider, ToolSpec};
+use std::time::{Duration, Instant};
+use zeroclaw_api::{ChatMessage as CoreMessage, ChatRequest, ChatResponse, ModelProvider, ToolSpec};
 use zeroclaw_providers::{HttpModelProvider, ProviderConfig, ReliableProvider};
 use zeroclaw_session::{build_context_window, maybe_compact_session, CompactionOutcome, SessionStore};
 
@@ -42,15 +43,19 @@ pub struct LlmReply {
 }
 
 pub fn build_provider(cfg: &StoredConfig, timeout_secs: u64) -> Result<Arc<dyn ModelProvider>, String> {
-    let http = HttpModelProvider::new(ProviderConfig {
+    Ok(Arc::new(ReliableProvider::new(http_provider(cfg, timeout_secs)?, 1)))
+}
+
+fn http_provider(cfg: &StoredConfig, timeout_secs: u64) -> Result<Arc<HttpModelProvider>, String> {
+    HttpModelProvider::new(ProviderConfig {
         provider: cfg.model.provider.clone(),
         base_url: cfg.model.base_url.clone(),
         model_name: cfg.model.model_name.clone(),
         api_key: cfg.model.api_key.clone(),
         timeout_secs,
     })
-    .map_err(|e| e.to_string())?;
-    Ok(Arc::new(ReliableProvider::new(Arc::new(http), 1)))
+    .map(Arc::new)
+    .map_err(|e| e.to_string())
 }
 
 pub async fn probe_model(
@@ -207,59 +212,96 @@ pub fn supervisor_tools_spec() -> Vec<ToolSpec> {
     ]
 }
 
-/// Supervisor conversation backed by ZeroClaw's `HttpModelProvider` + `SessionStore`
-/// (with rolling compaction + whole-turn trimming) + `SqliteMemory` recall + full 10-tool loop.
-pub async fn chat_with_supervisor(
+#[derive(Clone, Copy)]
+pub(super) struct SupervisorTurn<'a> {
+    pub state: &'a Arc<BackendState>,
+    pub source: &'static str,
+    pub id: &'a str,
+    pub stream: bool,
+}
+
+impl SupervisorTurn<'_> {
+    async fn stream_round(
+        self,
+        http: &HttpModelProvider,
+        request: &ChatRequest,
+    ) -> Result<ChatResponse, String> {
+        let publish = |delta, done| {
+            let _ = self.state.events_tx.send(WsServerEvent::MessageDelta {
+                session_id: "chaobot",
+                turn_id: self.id.to_owned(),
+                delta,
+                done,
+            });
+        };
+        // Deliver the first glyph immediately. Bound temporary output and
+        // coalesce subsequent chunks to avoid flooding the shared WS queue.
+        let mut budget: usize = 64 * 1024;
+        let mut pending = String::new();
+        let mut last: Option<Instant> = None;
+        let result = http
+            .chat_stream(request, |text| {
+                let end = text.floor_char_boundary(budget.min(text.len()));
+                budget = budget.saturating_sub(text.len());
+                if end == 0 {
+                    return;
+                }
+                pending.push_str(&text[..end]);
+                if last.is_none_or(|time| time.elapsed() >= Duration::from_millis(32)) {
+                    publish(std::mem::take(&mut pending), false);
+                    last = Some(Instant::now());
+                }
+            })
+            .await;
+        if last.is_some() {
+            if result.is_ok() && !pending.is_empty() {
+                publish(pending, false);
+            }
+            publish(String::new(), true);
+        }
+        result.map_err(|err| err.to_string())
+    }
+}
+
+pub(super) async fn chat_with_supervisor(
     cfg: &StoredConfig,
-    tool_ctx: Option<(&Arc<BackendState>, &'static str)>,
-    history: &[ChatMessage],
-    current_user_msg_id: Option<&str>,
+    turn: Option<SupervisorTurn<'_>>,
     user_input: &str,
     live_context: &str,
 ) -> Result<LlmReply, String> {
     if cfg.model.api_key.trim().is_empty() {
         return Err("尚未配置主控大模型 API Key，请先在「设置 → 大模型」填入并检测通过。".into());
     }
-    let provider = build_provider(cfg, 60)?;
-
-    let memory_block = if let Some((st, _)) = tool_ctx {
-        st.memory
-            .recall_for_prompt(user_input, 700, Some("chaobot"))
-            .await
-    } else {
-        String::new()
-    };
+    let http = http_provider(cfg, 60)?;
+    let provider = ReliableProvider::new(http.clone(), 1);
 
     let mut sys_prompt =
         format!("{SUPERVISOR_SYSTEM_PROMPT}\n\n当前本机实时状态：\n{live_context}");
-    if !memory_block.is_empty() {
-        sys_prompt.push_str(&format!(
-            "\n\n相关长期记忆（ZeroClaw SqliteMemory）：\n{memory_block}"
-        ));
+    if let Some(turn) = turn {
+        let memory_block = turn
+            .state
+            .memory
+            .recall_for_prompt(user_input, 700, Some("chaobot"))
+            .await;
+        if !memory_block.is_empty() {
+            sys_prompt.push_str("\n\n相关长期记忆（ZeroClaw SqliteMemory）：\n");
+            sys_prompt.push_str(&memory_block);
+        }
     }
 
-    let mut messages = vec![CoreMessage::system(sys_prompt)];
-    if let Some((st, _)) = tool_ctx {
-        messages.extend(build_context_window(
-            &st.session_store,
+    let mut req = ChatRequest::new(vec![CoreMessage::system(sys_prompt)]);
+    if let Some(turn) = turn {
+        req.messages.extend(build_context_window(
+            &turn.state.session_store,
             "chaobot",
-            current_user_msg_id,
+            Some(turn.id),
             user_input,
             6000,
         ));
-    } else {
-        messages.extend(build_conversation_messages_legacy(
-            history,
-            current_user_msg_id,
-            user_input,
-        ));
+        req.tools = supervisor_tools_spec();
+    } else if !user_input.trim().is_empty() {
+        req.messages.push(CoreMessage::user(user_input.trim()));
     }
-
-    let tools = if tool_ctx.is_some() {
-        supervisor_tools_spec()
-    } else {
-        Vec::new()
-    };
 
     let mut thinking_parts = Vec::new();
     let mut dispatched_task_ids: Vec<String> = Vec::new();
@@ -274,10 +316,12 @@ pub async fn chat_with_supervisor(
         "已达到本轮工具调用上限，尚未确认任务完成。请核对执行步骤后继续。".to_owned();
 
     'rounds: for _step in 0..5 {
-        let mut req = ChatRequest::new(messages.clone());
-        req.tools = tools.clone();
-        let response = provider.chat(&req).await.map_err(|e| {
-            let msg = e.to_string();
+        let response = if let Some(turn) = turn.filter(|t| t.stream) {
+            turn.stream_round(&http, &req).await
+        } else {
+            provider.chat(&req).await.map_err(|err| err.to_string())
+        };
+        let response = response.map_err(|msg| {
             if msg.contains("状态码 401") || msg.contains("状态码 403") {
                 "大模型鉴权失败或配额不足，请打开设置检查 API Key。".to_string()
             } else {
@@ -290,8 +334,9 @@ pub async fn chat_with_supervisor(
             Ok(resp) => resp,
             Err(err) if steps.is_empty() => return Err(err),
             Err(err) => {
-                if let Some((st, _)) = tool_ctx {
-                    st.push_log(format!("WARN chaobot::llm — 工具后模型调用失败：{err}"))
+                if let Some(turn) = turn {
+                    turn.state
+                        .push_log(format!("WARN chaobot::llm — 工具后模型调用失败：{err}"))
                         .await;
                 }
                 let detail: String = err.chars().take(120).collect();
@@ -304,7 +349,7 @@ pub async fn chat_with_supervisor(
                 thinking_parts.push(th);
             }
         }
-        if resp.tool_calls.is_empty() || tool_ctx.is_none() {
+        let Some(turn) = turn.filter(|_| !resp.tool_calls.is_empty()) else {
             let content = if resp.content.trim().is_empty() {
                 "已收到。".to_string()
             } else {
@@ -318,14 +363,14 @@ pub async fn chat_with_supervisor(
                 dispatched_task_ids,
                 outbound_files,
             });
-        }
+        };
 
-        messages.push(CoreMessage::assistant_with_calls(
+        req.messages.push(CoreMessage::assistant_with_calls(
             resp.content,
             resp.tool_calls.clone(),
         ));
-        let (st, source) = tool_ctx.unwrap();
-        let turn_id = current_user_msg_id.ok_or("缺少主控消息 ID，未执行工具。")?;
+        let st = turn.state;
+        let turn_id = turn.id;
         for tc in &resp.tool_calls {
             let mutation = matches!(
                 tc.name.as_str(),
@@ -365,7 +410,7 @@ pub async fn chat_with_supervisor(
             .await?;
 
             let started = std::time::Instant::now();
-            let result = execute_supervisor_tool(st, source, &tc.name, &tc.arguments).await;
+            let result = execute_supervisor_tool(st, turn.source, &tc.name, &tc.arguments).await;
             step.summary = result.summary;
             step.status = result.status.into();
             step.duration_ms = started.elapsed().as_millis() as u64;
@@ -393,7 +438,8 @@ pub async fn chat_with_supervisor(
                 fallback = format!("{} 后续工具已停止，请核对后再继续。", result.text);
                 break 'rounds;
             }
-            messages.push(CoreMessage::tool_result(tc.id.clone(), result.text));
+            req.messages
+                .push(CoreMessage::tool_result(tc.id.clone(), result.text));
         }
     }
 
@@ -446,84 +492,108 @@ pub async fn call_router_json(
         .map_err(|e| format!("router_error: {e}"))
 }
 
-fn build_conversation_messages_legacy(
-    history: &[ChatMessage],
-    current_user_msg_id: Option<&str>,
-    user_input: &str,
-) -> Vec<CoreMessage> {
-    let mut recent = Vec::new();
-    let tail_start = history.len().saturating_sub(12);
-    for msg in &history[tail_start..] {
-        if current_user_msg_id.is_some_and(|cid| msg.id == cid) {
-            continue;
-        }
-        if msg.role != "user" && msg.role != "assistant" {
-            continue;
-        }
-        let cleaned = if msg.role == "assistant" {
-            split_thinking_and_content(&msg.content, None).0
-        } else {
-            msg.content.trim().to_string()
-        };
-        if cleaned.is_empty() {
-            continue;
-        }
-        if let Some(last) = recent.last() {
-            let last: &CoreMessage = last;
-            if last.role == msg.role && last.content == cleaned {
-                continue;
-            }
-        }
-        recent.push(CoreMessage {
-            role: msg.role.clone(),
-            content: cleaned,
-            tool_call_id: None,
-            tool_calls: Vec::new(),
-        });
-    }
-    let trimmed_input = user_input.trim();
-    if !trimmed_input.is_empty()
-        && !recent
-            .last()
-            .is_some_and(|m| m.role == "user" && m.content == trimmed_input)
-    {
-        recent.push(CoreMessage::user(trimmed_input));
-    }
-    recent
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::models::ChatMessage;
+    use axum::{response::IntoResponse, routing::post, Json, Router};
+    use serde_json::Value;
 
-    fn mk_msg(id: &str, role: &str, content: &str) -> ChatMessage {
-        ChatMessage {
-            id: id.into(),
-            session_id: "chaobot".into(),
-            role: role.into(),
-            source: None,
-            content: content.into(),
-            thinking: None,
-            created_at: "2026-12-25T00:00:00Z".into(),
-            streaming: None,
-            steps: None,
-            dispatch_task_id: None,
-            approval_id: None,
-            error_card: None,
-        }
-    }
+    #[tokio::test]
+    async fn only_supervisor_turns_send_indexed_history_and_tools() {
+        let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                let interrupted = body["model"] == "interrupted";
+                send.send(body).unwrap();
+                if interrupted {
+                    return (
+                        [("content-type", "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"未完成\"}}]}\n\n",
+                    ).into_response();
+                }
+                Json(json!({"choices": [{"message": {"content": "ok"}}]})).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    #[test]
-    fn does_not_duplicate_current_user_message() {
-        let history = vec![
-            mk_msg("u-1", "user", "失败了吗？"),
-            mk_msg("a-1", "assistant", "<think>内部思考</think>是的，失败了。"),
-            mk_msg("u-2", "user", "不用了"),
-        ];
-        let msgs = build_conversation_messages_legacy(&history, Some("u-2"), "不用了");
-        assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[1].content, "是的，失败了。");
-        assert_eq!(msgs[2].content, "不用了");
+        let dir = std::env::temp_dir().join(format!("chaobot-context-{}", uuid::Uuid::new_v4()));
+        let st = BackendState::init_at(dir.clone()).await;
+        let mut cfg = st.config.read().await.clone();
+        cfg.model.base_url = format!("http://{addr}");
+        cfg.model.api_key = "test".into();
+        let append = |id, text| {
+            st.session_store
+                .append(id, "chaobot", "user", text, None, "2026-12-25T00:00:00Z")
+                .unwrap();
+        };
+        append("u1", "失败了吗？");
+        st.save_message(ChatMessage::assistant(
+            "chaobot",
+            "<think>内部思考</think>是的。".into(),
+        ))
+        .await
+        .unwrap();
+        append("u2", "  不用了  ");
+
+        let turn = SupervisorTurn {
+            state: &st,
+            source: "desktop",
+            id: "u2",
+            stream: false,
+        };
+        chat_with_supervisor(&cfg, Some(turn), "不用了", "主控状态")
+            .await
+            .unwrap();
+        let chat = requests.try_recv().unwrap();
+        assert!(chat.get("stream").is_none());
+        assert!(!chat["tools"].as_array().unwrap().is_empty());
+        let messages = chat["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(
+            &messages[1..],
+            &[
+                json!({"role":"user","content":"失败了吗？"}),
+                json!({"role":"assistant","content":"是的。"}),
+                json!({"role":"user","content":"不用了"}),
+            ]
+        );
+
+        chat_with_supervisor(&cfg, None, "  总结  ", "独立会话正文")
+            .await
+            .unwrap();
+        let summary = requests.try_recv().unwrap();
+        assert!(summary.get("tools").is_none());
+        let messages = summary["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("独立会话正文"));
+        assert_eq!(messages[1], json!({"role":"user","content":"总结"}));
+
+        let turn = SupervisorTurn { stream: true, ..turn };
+        let mut events = st.events_tx.subscribe();
+        let fallback = chat_with_supervisor(&cfg, Some(turn), "你好", "").await.unwrap();
+        assert_eq!(fallback.content, "ok");
+        assert_eq!(requests.try_recv().unwrap()["stream"], true);
+        assert!(events.try_recv().is_err());
+
+        cfg.model.model_name = "interrupted".into();
+        let error = chat_with_supervisor(&cfg, Some(turn), "你好", "").await.unwrap_err();
+        assert!(error.contains("中断"));
+        assert_eq!(requests.try_recv().unwrap()["stream"], true);
+        assert!(requests.try_recv().is_err());
+        assert!(matches!(events.try_recv().unwrap(), WsServerEvent::MessageDelta { done: false, .. }));
+        assert!(matches!(events.try_recv().unwrap(), WsServerEvent::MessageDelta { done: true, .. }));
+        assert!(events.try_recv().is_err());
+        server.abort();
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

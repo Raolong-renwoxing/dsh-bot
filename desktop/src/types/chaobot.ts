@@ -270,6 +270,7 @@ export interface WorkerTask {
   lastOutputPreview: string;
   diffSummary?: string;
   diffPatch?: string;
+  diffDeferred?: boolean;
   terminalTail?: string[];
   outputFiles?: string[];
   errorMessage?: string;
@@ -303,7 +304,20 @@ export interface ActivityEvent {
   timestamp: string;
 }
 
+export interface HistoryCursor {
+  offset: number;
+  beforeId: string;
+}
+
+export interface HistoryPage {
+  messages: ChatMessage[];
+  cursor: HistoryCursor | null;
+}
+
 export interface BootstrapResponse {
+  historySessionId?: string;
+  historyCursors?: Record<string, HistoryCursor>;
+  deferredDiffIds?: string[];
   health: HealthSnapshot;
   config: MaskedConfig;
   toolScans: ToolScanItem[];
@@ -317,12 +331,13 @@ export interface BootstrapResponse {
 }
 
 export type WsServerEvent =
-  | ({ type: "execution_snapshot" } & Pick<BootstrapResponse, "tasks" | "messages" | "approvals" | "activities" | "routines">)
+  | { type: "history_window"; sessionId: string; page: HistoryPage }
+  | ({ type: "execution_snapshot" } & Pick<BootstrapResponse, "tasks" | "historySessionId" | "historyCursors" | "deferredDiffIds" | "messages" | "approvals" | "activities" | "routines">)
   | { type: "health_update"; health: HealthSnapshot }
   | { type: "dsh_bridge_update"; dshBridge: DshBridgeStatus }
   | { type: "message_chunk"; sessionId: string; messageId: string; delta: string; done?: boolean }
   | { type: "message_added"; message: ChatMessage }
-  | { type: "task_updated"; task: WorkerTask }
+  | { type: "task_updated"; diffDeferred?: boolean; task: WorkerTask }
   | { type: "approval_requested"; approval: ApprovalRequest }
   | { type: "approval_resolved"; approval: ApprovalRequest }
   | { type: "activity_added"; activity: ActivityEvent }

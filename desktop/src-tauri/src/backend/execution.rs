@@ -80,6 +80,7 @@ impl WorkerTask {
 
 impl PersistedState {
     pub(super) fn record_message(&mut self, message: ChatMessage, events: &mut Vec<WsServerEvent>) {
+        let message = std::sync::Arc::new(message);
         self.messages
             .entry(message.session_id.clone())
             .or_default()
@@ -202,7 +203,7 @@ impl PersistedState {
             self.messages
                 .entry(msg.session_id.clone())
                 .or_default()
-                .push(msg);
+                .push(msg.into());
         }
         true
     }
