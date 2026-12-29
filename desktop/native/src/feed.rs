@@ -159,6 +159,12 @@ pub enum Event {
     Key(u32),
     Edited,
     Reconnect(usize),
+    // A second launch (tray/notification wake-up) asked for this session.
+    OpenSession(String),
+    // Resident window snapshot arrived (drafts + last session to restore).
+    Restore(crate::snapshot::Restored),
+    // Snapshot save finished (or timed out); the window may close now.
+    CloseAfterSave,
 }
 
 // Shutting the socket wakes a blocked read on session change without an idle timer.

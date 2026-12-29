@@ -5,7 +5,7 @@ members = [
     "crates/zeroclaw-providers",
     "crates/zeroclaw-memory",
     "crates/zeroclaw-session",
-    "desktop/src-tauri",
+    "desktop/resident",
 ]
 resolver = "2"
 

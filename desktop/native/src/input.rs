@@ -30,6 +30,7 @@ struct EditState {
     hwnd:HWND,
     single:bool,
     ime:Cell<bool>,
+    ime_end:Cell<Option<std::time::Instant>>,
     ink:Cell<u32>,
     paper:Cell<u32>,
     hint:std::cell::RefCell<Vec<u16>>,
@@ -77,7 +78,8 @@ unsafe extern "system" fn edit_proc(
             return result;
         }
         if message==WM_IME_STARTCOMPOSITION {s.ime.set(true);}
-        if matches!(message,WM_IME_ENDCOMPOSITION|WM_KILLFOCUS) {s.ime.set(false);}
+        if message==WM_IME_ENDCOMPOSITION {s.ime.set(false);s.ime_end.set(Some(std::time::Instant::now()));}
+        if message==WM_KILLFOCUS {s.ime.set(false);}
         if message==WM_PAINT && GetWindowTextLengthW(hwnd)==0 && !s.ime.get(){
             let result=DefSubclassProc(hwnd,message,w,l);
             let hint=s.hint.borrow();
@@ -96,8 +98,12 @@ unsafe extern "system" fn edit_proc(
         }
         let ctrl=GetKeyState(VK_CONTROL as i32)<0;
         let enter=GetKeyState(VK_SHIFT as i32)>=0||s.single;
-        if message==WM_CHAR && (w==10 || w==11 || w==27 || (w==13 && enter)) && !s.ime.get() && !editor::composing(hwnd){return 0;}
-        if message == WM_KEYDOWN && !s.ime.get() && !editor::composing(hwnd) {
+        // Swallow the Enter that confirms an IME candidate: composing now,
+        // or within 50ms after composition ended (mirrors the React client).
+        let ime_blocked=s.ime.get() || editor::composing(hwnd)
+            || s.ime_end.get().is_some_and(|at|at.elapsed()<std::time::Duration::from_millis(50));
+        if message==WM_CHAR && (w==10 || w==11 || w==27 || (w==13 && enter)) && !ime_blocked{return 0;}
+        if message == WM_KEYDOWN && !ime_blocked {
             let key=w as u32;
             if (key==13 && enter) || key==27 || (ctrl && key==75) || (s.single && matches!(key,38|40)){
                 if l & (1 << 30)==0 || matches!(key,38|40){
@@ -148,7 +154,7 @@ impl Input {
             assert!(!hwnd.is_null(), "无法创建原生编辑框");
             assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA), 0);
             // The boxed sender stays at the same address until the subclass is removed.
-            let state=Box::new(EditState{hwnd,tx,single,ime:Cell::default(),ink:Cell::default(),paper:Cell::default(),brush:Cell::new(null_mut()),layout:Cell::new((false,1)),hint:Default::default()});
+            let state=Box::new(EditState{hwnd,tx,single,ime:Cell::default(),ime_end:Cell::default(),ink:Cell::default(),paper:Cell::default(),brush:Cell::new(null_mut()),layout:Cell::new((false,1)),hint:Default::default()});
             let ptr=(&*state as *const EditState) as usize;
             assert_ne!(SetWindowSubclass(parent,Some(parent_proc),hwnd as usize,ptr),0);
             assert_ne!(
@@ -173,7 +179,13 @@ impl Input {
     pub fn visible(&self,show:bool){
         unsafe { if (IsWindowVisible(self.hwnd)!=0)!=show {ShowWindow(self.hwnd, if show{SW_SHOWNOACTIVATE}else{SW_HIDE});} }
     }
-    pub fn password(&self,secret:bool){unsafe{ SendMessageW(self.hwnd,EM_SETPASSWORDCHAR,if secret{0x25cf}else{0},0); }}
+    pub fn password(&self, secret: bool) {
+        unsafe {
+            SendMessageW(self.hwnd, EM_SETPASSWORDCHAR, if secret { 0x25cf } else { 0 }, 0);
+            // A layered EDIT can retain its previous pixels until the next keystroke.
+            InvalidateRect(self.hwnd, null_mut(), 1);
+        }
+    }
     pub fn layout(&self)->(bool,i32){self.state.layout.get()}
     pub fn place(&self, bounds: Bounds<Pixels>, scale: f32, ink:u32,paper:u32,hint:&str) {
         let s=&self.state;

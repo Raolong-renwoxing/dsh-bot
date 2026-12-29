@@ -1,31 +1,27 @@
+# Build and local tooling
+target/
+release/
 node_modules/
 dist/
-target/
-src-tauri/target/
-src-tauri/gen/
-.DS_Store
-*.log
-*.tgz
-*.tsbuildinfo
+.agents/
 .vscode/
 .idea/
-acl-recovery/
+.DS_Store
+*.log
 .env
 .env.*
 *.local
 
-# Local runtime state: contains channel secrets, translator API key,
-# chat bindings and audit logs. Never commit these.
+# Local profiles, credentials and task state
+.chaobot/
+.chaobot-worktrees/
 app-config.json
 bots.json
 chat-bindings.json
 audit.jsonl
 config.json
 state.json
-
-# ChaoBot local supervisor state & isolated task worktrees
-.chaobot/
-.chaobot-worktrees/
+state.lock
+sessions.db*
+brain.db*
 chaobot-supervisor.toml
-
-release/

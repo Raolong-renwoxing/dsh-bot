@@ -1,49 +1,34 @@
-# ChaoBot Desktop & Web GUI
+# 原生桌面构建与验证
 
-面向本地 ZeroClaw（Rust）工程主管后端的深色毛玻璃桌面端前端，融合 Grok Bot 的拟人化 Personal Bot 美学与 Alma 的会话流交互体验。
+在仓库根目录按[构建与启动](../README.md)准备 Windows GNU 工具链。根工作区构建后台，GPUI 和快捷输入各自使用独立的 Cargo.lock。构建脚本从 GPUI 0.3.0 读取 HLSL，在 target 下生成着色器和渲染器源代码副本，应用 [D3D11 补丁](native/gpui-0.3.0.patch)。仓库外的 Cargo 缓存保持原样。
 
-## 技术栈
-
-- **桌面端外壳**：Tauri 2（原生 WebView、系统托盘最小化、原生系统通知、仅允许 `127.0.0.1` / `localhost` 回环通信）
-- **前端工程**：React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + Lucide Icons
-- **同源纯 Web 兼容**：直接执行 `npm run build:web` 即可打包为纯静态 `dist/` 交由 ZeroClaw 网关托管访问，零 Tauri 强依赖。
-
-## 核心界面与功能
-
-- **会话导航**　展开 DeepSeek Harness，再展开工作区选择会话。侧栏和快捷搜索隐藏归档项。使用 `Ctrl+K` 或 `⌘K` 搜索会话。
-- **手动派单**　点击侧栏「派单」，选择工作区即可交给 DSH。已有会话直接续聊。
-- **主对话画布与内嵌卡片**：
-  - 紧凑单行 **Worker 任务派单卡**（含等宽工作区路径、状态呼吸灯与 `>` 一键钻入会话）
-  - Worker 钻入视图支持 `对话流 | 变更 Diff | 终端` 三态切换与 Alma 风格折叠执行步骤
-  - **琥珀色半透明高风险审批卡**（大按钮 `拒绝` / `同意执行`，点击原地平滑过渡为确认态）
-  - **柔和珊瑚红大白话报错卡**（一键跳转设置对应修复标签）
-- **居中毛玻璃设置浮层 & 4 步开箱向导**：`大模型 | 企业微信 | 本机工具 | 安全审批`，含失焦校验、密钥圆点掩码、一键连通检测与延迟毫秒数、CLI 扫描及原子探活失败回滚。
-
-## 企业微信与 DSH 对话
-
-- **企业微信**　先配置大模型，再在设置中启用企业微信，填写智能机器人的 Bot ID 和 Secret ID 并保存。看到「企微在线」后，在企业微信里向机器人发文字消息。桌面端需要保持运行，可以收起到托盘。若无法上线，请检查凭据，并确认没有其他客户端同时连接同一个机器人。
-- **访问范围**　白名单为空或 `*` 时，能联系机器人的成员均可派发本机任务。建议启用前在企业微信设置中指定可信成员的 UserID。群内派单的结果会回到原群，避免在群里请求敏感信息。
-- **手机派单**　发送「派单：在 demo 工作区补充登录测试」。如果目标不明确，5 分钟内回复工作区编号即可，也可回复「取消」。机器人回传派单回执、需要处理的阻塞和最终回复。
-- **查进度和续聊**　发送「进度」查询自己在本聊天最近派发的任务。「结果」取回该轮回复，长文可用「结果 2」翻页。「继续：列出测试结果」沿用原会话。发送「帮助」查看用法。群聊和私聊的最近任务分开记录。
-- **回传条件**　推送依赖企业微信主动发送权限。没有收到推送时，发送「结果」可主动查询。待发消息与最近任务记录在内存中，断线重连时保留，退出应用或重新加载机器人配置后清空。
-- **DSH 会话**　在「设置 → DSH 桌面端」复制插件目录，在 DSH Desktop 添加并启用插件。侧栏会话按页加载历史，分开显示用户和助手。输入框的「DSH 选项」可设置模型、推理强度、权限和智能体团队，发送时生效。未指定的配置沿用 DSH 会话设置。推理强度取决于所选模型。
-- **查看历史**　向主管家发送「查看 DSH 对话 会话ID」可将记录带入主对话。内容保存在本机，后续追问可能作为上下文发送给配置的模型。
-
-## 开发与构建
-
-```bash
-cd desktop
-npm install
-
-# 1. 启动前端开发服务（http://127.0.0.1:1420）
-npm run dev
-
-# 2. 构建纯静态 Web 产物（dist/，供 ZeroClaw 网关托管）
-npm run build:web
-
-# 3. 启动 / 打包 Tauri 2 原生桌面应用（需本机安装 Tauri CLI）
-npx @tauri-apps/cli dev
-npx @tauri-apps/cli build
+```powershell
+.\scripts\build-native.ps1 -Test
+cargo test --locked --workspace --lib
+cargo test --locked --release --manifest-path desktop/quick/Cargo.toml
+cargo build --locked -p chaobot-desktop --no-default-features --features headless --bin chaobot-core
 ```
 
-> 当本机 `127.0.0.1:8787` 尚未启动 ZeroClaw 后端时，界面会自动进入离线交互预览模式（可体验派单、流式输出、高风险审批、工具扫描与 4 步向导），启动后端后点击右上角状态胶囊即可一键重连。
+`-Test` 让 GPUI 单元测试使用与便携包相同的渲染器。依赖已缓存时可加 `-Offline`。只重建 GPUI 可加 `-ChatOnly`，此时输出在 `target/c2/release`，便携包保持原样。
+
+## 隔离测试
+
+以下脚本需要 Node.js 22.4 或更新版本。请退出正在运行的 ChaoBot，确保 8787 端口空闲。测试使用本机临时目录和模拟数据，会打开真实窗口。若系统临时目录不可写，可把当前 PowerShell 会话的 TEMP 和 TMP 指向仓库内可写的 target 子目录。
+
+```powershell
+node scripts/verify-core.mjs
+node scripts/smoke-default-gpui.mjs
+node scripts/smoke-draft-restore.mjs
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gpui-scrollbars.ps1 -ResizeCycles 3
+$env:CHAOBOT_ROUNDS = '1'
+$env:CHAOBOT_CHECK_REUSE = '1'
+node scripts/verify-core.mjs target/native-bundle/ChaoBot.exe native
+```
+
+检查项包括历史分页与重连、重复唤起、草稿恢复、托盘回调、窗口缩放、滚动条、命令面板和密钥显隐。其他交互测试位于 `scripts/verify-gpui-*.mjs`，部分脚本会使用剪贴板或写入大体积测试数据。调试截图和测量输出应保存在 target 下。
+
+## 真实环境验收
+
+- 在装有微软拼音的桌面验证候选位置、选词和回车发送。在不同缩放比例的显示器之间移动窗口并调整大小。
+- 验证托盘图标、右键菜单、系统通知点击和会话跳转。受限桌面可能拒绝注册托盘图标。自动化调用托盘回调只能验证程序内部路径。
+- 使用专用测试账号检查真实模型、企业微信收发、DSH 桥接与审批。隔离脚本仅使用模拟服务。任务变更或发送结果不明时先核对原会话。

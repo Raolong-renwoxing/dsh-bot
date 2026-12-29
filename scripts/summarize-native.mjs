@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const files = process.argv.slice(2);
-if (!files.length) files.push("docs/NATIVE_MEASUREMENTS.jsonl", "docs/NATIVE_TAURI_CONTROL.jsonl");
+assert.ok(files.length, "Usage: node scripts/summarize-native.mjs <log> [...]");
 const rows = files.flatMap(path => readFileSync(path, "utf8").split(/\r?\n/)
   .filter(s => s.startsWith('{"round"')).map(s => JSON.parse(s)));
 const stats = [];
@@ -24,10 +24,6 @@ for (const kind of new Set(rows.map(label))) {
   group.forEach((row, index) => assert.equal(row.round, index + 1, kind + " missing or duplicate round"));
   record(kind, "private MiB", group.map(row => row.privateMiB ?? row.privateBytes / 1048576));
   record(kind, "working set MiB", group.map(row => row.workingSetMiB ?? row.workingSet / 1048576));
-  if (group[0].kind === "tauri") {
-    assert.ok(group.every(row => row.webviews > 0 && row.leftover === 0));
-    continue;
-  }
   record(kind, "ready ms", group.map(row => row.readyMs));
   record(kind, "reopen ms", group.slice(1).map(row => row.readyMs));
   record(kind, "first WM_CHAR us", group.map(row => row.editMicros[0]));

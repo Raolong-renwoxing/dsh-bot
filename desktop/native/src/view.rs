@@ -1,3 +1,4 @@
+use crate::scrollbar::Scrollable;
 use crate::{Chat, Page, Command, Overlay, SendState, api::field, bench};
 use gpui::{*,prelude::*};
 use serde_json::Value;
@@ -33,6 +34,19 @@ impl Theme {
     pub fn accent_bg(self)->u32{if self.dark(){0x202d25}else{0xe0ece4}}
     pub fn bubble_border(self)->u32{if self.dark(){0x3d5949}else{0xb5d2c0}}
     pub fn amber_solid(self)->u32{if self.dark(){0xd4a34c}else{0xc28220}}
+    /// Match the two depth layers and top highlight in styles/tokens.css.
+    pub fn modal_shadow(self) -> Vec<BoxShadow> {
+        let (rim, far, near, y, blur, near_blur) = if self.dark() {
+            (0xebe8dc12, 0x080a08c7, 0x080a0880, 28., 72., 24.)
+        } else {
+            (0xffffffa6, 0x232a2238, 0x232a221a, 24., 60., 20.)
+        };
+        vec![
+            BoxShadow::new(px(0.), px(1.), rgba(rim).into()).inset(),
+            BoxShadow::new(px(0.), px(y), rgba(far).into()).blur_radius(px(blur)).spread_radius(px(-12.)),
+            BoxShadow::new(px(0.), px(8.), rgba(near).into()).blur_radius(px(near_blur)).spread_radius(px(-6.)),
+        ]
+    }
     fn path()->PathBuf{
         let mut args=std::env::args_os().skip(1);
         let dir=if args.next().as_deref()==Some(std::ffi::OsStr::new("--data-dir")){
@@ -134,55 +148,23 @@ impl RenderOnce for CopyReply{
             })
     }
 }
-fn thumb_geometry(viewport: f32, max: f32, offset: f32) -> Option<(f32, f32, f32)> {
-    let track = viewport - 12.;
-    if track <= 28. || max <= 0. { return None; }
-    let thumb = (track * viewport / (viewport + max)).max(28.);
-    let travel = track - thumb;
-    if travel <= 0. { return None; }
-    Some((thumb, travel, travel * (offset / max).clamp(0., 1.)))
-}
-
-#[cfg(test)]
-#[core::prelude::v1::test]
-fn scrollbar_stays_in_track_even_when_composer_grows() {
-    for height in [0., 12., 27., 40.] {
-        assert!(thumb_geometry(height, 100., 0.).is_none());
+/// GPUI 0.3's Windows `zoom()` only ever calls SW_MAXIMIZE (no restore), so
+/// the titlebar square button toggles via IsZoomed + ShowWindowAsync itself.
+fn toggle_zoom(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsZoomed, ShowWindowAsync, SW_MAXIMIZE, SW_RESTORE};
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                let cmd = if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE };
+                let _ = ShowWindowAsync(hwnd, cmd);
+            }
+        }
     }
-    assert!(thumb_geometry(100., 0., 0.).is_none());
-    assert_eq!(thumb_geometry(100., 100., 50.), Some((44., 44., 22.)));
-    assert_eq!(thumb_geometry(100., 900., 950.), Some((28., 60., 60.)));
 }
 
-fn scrollbar(list:ListState,t:Theme,cx:&mut Context<Chat>)->AnyElement{
-    let bounds = list.viewport_bounds();
-    let max = f32::from(list.max_offset_for_scrollbar().y);
-    let offset = -f32::from(list.scroll_px_offset_for_scrollbar().y);
-    let Some((thumb,travel,top)) = thumb_geometry(bounds.size.height.into(), max, offset)
-        else { return div().into_any_element() };
-    let track_top = f32::from(bounds.top()) + 6.;
-    col().id("transcript-scrollbar").absolute().top(px(6.)).bottom(px(6.)).right(-px(12.)).w(px(12.))
-        .on_mouse_down(MouseButton::Left,cx.listener(move|chat,ev:&MouseDownEvent,_,cx|{
-            let y = f32::from(ev.position.y) - track_top;
-            chat.list.scrollbar_drag_started();
-            chat.thumb_grab = Some(if (top..=top+thumb).contains(&y) {
-                y - top
-            } else {
-                let ratio = ((y - thumb/2.) / travel).clamp(0., 1.);
-                chat.list.set_offset_from_scrollbar(point(px(0.), px(-max * ratio)));
-                thumb/2.
-            });
-            cx.notify();
-        }))
-        .child(div().id("transcript-thumb").absolute().top(px(top)).right(px(1.)).w(px(4.)).h(px(thumb)).rounded_full().bg(rgb(t.line))
-            .hover(move|style|style.w(px(6.)).bg(rgb(t.dim)))).into_any_element()
-}
 impl Chat{
-    fn stop_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.thumb_grab.take().is_none() { return; }
-        self.list.scrollbar_drag_ended();
-        cx.notify();
-    }
     pub fn command(&self,id:impl Into<ElementId>,name:&'static str,text:impl Into<SharedString>,cmd:Command,cx:&mut Context<Self>)->Stateful<Div>{
         let t=self.theme;
         button(id,t).when(!name.is_empty(),|b|b.child(icon(name,14.,t.muted))).child(text.into()).on_click(cx.listener(move|this,_,w,cx|this.execute(cmd.clone(),false,w,cx)))
@@ -247,13 +229,14 @@ impl Chat{
         let configured=self.config["isConfigured"]!=false;
         let issue=self.health["services"].as_array().and_then(|services|services.iter().find(|v|matches!(field(v,"state"),"warning"|"error")&&(v["id"]!="wecom"||self.config["wecom"]["enabled"]==true)));
         col().w(px(width)).h_full().flex_shrink_0().bg(rgb(t.side)).border_r_1().border_color(rgb(t.line))
-            .child(div().h(px(40.)).px(px(18.)).pt(px(14.)).window_control_area(WindowControlArea::Drag).child(label("CHAOBOT",11.5,t.dim).font_weight(FontWeight::MEDIUM)))
+            .child(div().h(px(40.)).px(px(18.)).pt(px(14.)).window_control_area(WindowControlArea::Drag).child(row().w_full().justify_between().items_center().child(label("CHAOBOT",11.5,t.dim).font_weight(FontWeight::MEDIUM))
+                .when(self.drawer,|r|r.child(button("drawer-close",t).size(px(24.)).px_0().occlude().child(icon("x",14.,t.muted)).on_click(cx.listener(|this,_,_,cx|{this.drawer=false;cx.notify();}))))))
             .child(row().id("master").mx_3().p(px(10.)).gap(px(10.)).rounded(px(12.)).cursor_pointer()
                 .when(selected,|b|b.bg(rgb(t.active))).when(!selected,|b|b.hover(move|b|b.bg(rgb(t.hover))))
                 .child(avatar(false,36.,t).relative().child(div().absolute().bottom_0().right_0().child(pulse_dot(if count>0{"master-attention"}else{"master-online"},if count>0{t.amber}else{t.green}))))
                 .child(col().min_w_0().flex_1().gap(px(2.)).child(row().justify_between().gap_2().child(label("ChaoBot 主管家",13.4,t.ink).font_weight(FontWeight::MEDIUM).truncate()).when(count>0,|r|r.child(row().px(px(6.)).rounded_full().bg(rgb(t.amber_bg())).child(label(count.to_string(),11.5,t.amber))))).child(label("自然语言交代任务与追问",12.1,t.muted).truncate()))
                 .on_click(cx.listener(|this,_,_,cx|this.navigate("chaobot","",cx))))
-            .child(div().id("workspace-list").flex_1().min_h_0().mt_1().mb_2().px_3().overflow_y_scroll().child(items))
+            .child(div().id("workspace-list").flex_1().min_h_0().mt_1().mb_2().px_3().child(items).scrollbar(t))
             .child(col().p_3().gap_2().border_t_1().border_color(rgb(t.line))
                 .when(!configured,|b|b.child(self.command("setup","sparkles","待完成 · 初始配置",Command::Settings("wizard"),cx).text_color(rgb(t.amber))))
                 .child(row().justify_between().child(self.command("settings","settings","设置",Command::Settings("model"),cx).px(px(12.)).bg(rgb(t.card)).border_1().border_color(rgb(t.line)))
@@ -273,26 +256,25 @@ impl Chat{
         let t=self.theme;let master=(self.page==Page::Chat||self.page==Page::Settings&&self.prev==Page::Chat)&&self.session=="chaobot";
         let compact=main_width<736.;
         let mut controls=row().gap(px(8.));
-        if !compact {
-            controls=controls.child(pill_glass("connection",t)
-                .when(self.connected,|b|b.bg(rgb(t.glass)))
-                .when(!self.connected,|b|b.bg(rgb(t.amber_bg())).border_color(rgb(t.amber_border())).text_color(rgb(t.amber)))
-                .child(pulse_dot(if self.connected{"connection-ready"}else{"connection-wait"},if self.connected{t.green}else{t.amber}))
-                .when(width>=1280.,|b|b.child(label("127.0.0.1",11.5,t.muted).font_family("Consolas"))).child(icon("refresh-cw",12.,t.muted))
-                .on_click(cx.listener(|this,_,w,cx|this.execute(Command::Refresh,false,w,cx))))
-            .child(pill_glass("commands",t).child(icon("command",12.,t.muted)).child(label("K",11.5,t.muted).font_family("Consolas")).on_click(cx.listener(|this,_,_,cx|this.prompt(Overlay::Search,cx))));
-        }
+        // Compact widths drop text labels, never the buttons themselves.
+        controls=controls.child(pill_glass("connection",t)
+            .when(self.connected,|b|b.bg(rgb(t.glass)))
+            .when(!self.connected,|b|b.bg(rgb(t.amber_bg())).border_color(rgb(t.amber_border())).text_color(rgb(t.amber)))
+            .child(pulse_dot(if self.connected{"connection-ready"}else{"connection-wait"},if self.connected{t.green}else{t.amber}))
+            .when(width>=1280.,|b|b.child(label("127.0.0.1",11.5,t.muted).font_family("Consolas"))).child(icon("refresh-cw",12.,t.muted))
+            .on_click(cx.listener(|this,_,w,cx|this.execute(Command::Refresh,false,w,cx))))
+        .child(pill_glass("commands",t).child(icon("command",12.,t.muted)).when(!compact,|b|b.child(label("K",11.5,t.muted).font_family("Consolas"))).on_click(cx.listener(|this,_,_,cx|this.prompt(Overlay::Search,cx))));
         controls=controls.child(div().w(px(1.)).h(px(28.)).bg(rgb(t.line)));
         let mut buttons=row();
         for (id,size) in [("minus",14.),("square",13.),("x",15.)]{
-            buttons=buttons.child(button(id,t).p_0().size(px(32.)).child(icon(id,size,t.muted)).occlude().when(id=="x",|b|b.hover(|s|s.bg(rgb(0xce3737)).text_color(rgb(0xffffff))))
-                .on_click(cx.listener(move|_,_,w,_|match id{"x"=>w.remove_window(),"minus"=>w.minimize_window(),_=>w.zoom_window()})));
+            buttons=buttons.child(button(id,t).p_0().size(px(32.)).child(icon(id,size,t.muted)).occlude().when(id=="x",|b|b.hover(|s|s.bg(rgb(0xce3737)).text_color(rgb(0xffffff)))).when(id!="x",|b|b.hover(move|s|s.bg(rgb(t.active))))
+                .on_click(cx.listener(move|this,_,w,cx|match id{"x"=>this.request_close(w,cx),"minus"=>w.minimize_window(),_=>toggle_zoom(w)})));
         }
         controls=controls.child(buttons);
         let avatar_size=(35.2+width*0.008).clamp(40.,48.);
         div().relative().w_full().flex_shrink_0().h(px(if master{88.}else{52.}))
             .child(div().size_full().window_control_area(WindowControlArea::Drag))
-            .when(narrow,|h|h.child(button("drawer",t).absolute().left_3().top_3().rounded_full().bg(rgb(t.glass)).child(icon("menu",16.,t.ink)).on_click(cx.listener(|this,_,_,cx|{this.drawer=true;cx.notify()}))))
+            .when(narrow,|h|h.child(button("drawer",t).absolute().left_3().top_3().rounded_full().bg(rgb(t.glass)).occlude().child(icon("menu",16.,t.ink)).on_click(cx.listener(|this,_,_,cx|{this.drawer=true;cx.notify()}))))
             .when(master,|h|h.child(col().absolute().top(px(if main_width<560.{22.}else{10.})).left(relative(0.5)).ml(-px(40.)).w(px(80.)).items_center().window_control_area(WindowControlArea::Drag)
                 .child(avatar(false,avatar_size,t)).child(label("ChaoBot",11.5,t.ink).font_weight(FontWeight::MEDIUM).rounded_full().bg(rgb(t.glass_strong())).border_1().border_color(rgb(t.line)).mt(-px(9.)).px(px(10.)).py(px(1.)).shadow_sm())))
             .child(controls.occlude().absolute().top_3().right(px(if narrow{10.}else{24.})))
@@ -418,7 +400,7 @@ impl Chat{
                     body=body.child(crate::pages::approval(
                         a,t,entity.clone(),format!("inline-{index}"),
                         chat.approval_notes.get(&a.id).map(String::as_str).unwrap_or_default(),
-                        chat.editing_note.as_deref()==Some(a.id.as_str()),chat.edit.clone(),
+                        chat.editing_note.as_deref()==Some(a.id.as_str()),chat.edit.clone(),chat.busy,
                     ));
                 }
                 if let Some(error)=&msg.error_card{
@@ -451,13 +433,13 @@ impl Chat{
             row.with_animation((ElementId::from("chat-row"),msg.id.clone()),Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
                 |el,delta|el.opacity(0.55+0.45*delta).relative().top(px((1.-delta)*3.))).into_any_element()
         }).min_h_0().flex_1().w_full();
-        col().relative().w_full().flex_1().min_h_0().child(transcript)
+        col().relative().w_full().flex_1().min_h_0().child(crate::scrollbar::transcript(transcript,&self.list,t))
             .when(!self.messages.is_empty(),|d|d
                 .child(div().absolute().top_0().left_0().right_0().h(px(18.)).bg(linear_gradient(180.,
                     linear_color_stop(rgba(alpha(t.bg,0xf2)),0.),linear_color_stop(rgba(alpha(t.bg,0)),1.))))
                 .child(div().absolute().bottom_0().left_0().right_0().h(px(24.)).bg(linear_gradient(180.,
                     linear_color_stop(rgba(alpha(t.bg,0)),0.),linear_color_stop(rgba(alpha(t.bg,0xf2)),1.)))))
-            .child(scrollbar(self.list.clone(),t,cx)).into_any_element()
+            .into_any_element()
     }
 
     fn composer(&self,cx:&mut Context<Self>)->Div{
@@ -472,7 +454,32 @@ impl Chat{
             else{self.active().map(|t|t.project_name.clone()).unwrap_or_else(||self.workspace.rsplit(['\\','/']).next().unwrap_or("").to_string())};
         let target=if master{if workspace.is_empty(){"主管家".to_string()}else{format!("主管家 · 默认工作区 {workspace}")}}else{format!("DSH · {workspace}")};
         let hint=if blocked{"当前任务待处理，可先写草稿，不会自动发送…"}else if master{"直接交代任务或提问，主管家会按目标工作区处理…"}else{"在当前工作区继续会话…"};
-        let permission=self.options["permission"].as_str().filter(|value|!matches!(value.to_ascii_lowercase().as_str(),""|"auto"|"default"));
+        let mut permission=self.options["permission"].as_str().filter(|value|!matches!(value.to_ascii_lowercase().as_str(),""|"auto"|"default")).map(str::to_owned);
+        if permission.is_none() {
+            if let Some(preset_id)=self.session.strip_prefix("dsh:") {
+                if let Some(session)=self.sessions.iter().find(|s|field(s,"id")==preset_id) {
+                    let preset=field(session,"permissionPreset");
+                    if !preset.is_empty()&&!matches!(preset.to_ascii_lowercase().as_str(),"auto"|"default"){permission=Some(preset.to_string());}
+                }
+            }
+        }
+        let model_label={
+            let wanted_model=self.options["model"].as_str().unwrap_or_default();
+            let wanted_provider=self.options["provider"].as_str().unwrap_or_default();
+            let mut found=String::new();
+            for provider in self.catalog["models"].as_array().into_iter().flatten() {
+                let models=provider["models"].as_array().into_iter().flatten();
+                for m in models {
+                    if m["id"].as_str()==Some(wanted_model)&&(wanted_provider.is_empty()||provider["id"].as_str()==Some(wanted_provider)) {
+                        found=field(m,"name").to_string();
+                        break;
+                    }
+                }
+                if !found.is_empty(){break;}
+            }
+            let label=if found.is_empty() { if wanted_model.is_empty(){"参数".to_string()}else{wanted_model.to_string()} } else {found};
+            if label.chars().count()>18 {format!("{}…",label.chars().take(17).collect::<String>())}else{label}
+        };
         let mut stack=col().w_full().mb(px(18.)).mt(px(8.)).gap(px(8.)).flex_shrink_0();
         match &state {
             SendState::Rejected(reason)=>{
@@ -512,7 +519,7 @@ impl Chat{
                 if measure{bench::painted();}
             }).w_full().h(px((lines*23).clamp(23,136) as f32))))
             .child(row().gap(px(8.)).items_center().child(row().gap(px(6.)).h(px(28.)).px(px(10.)).max_w(relative(0.65)).rounded_full().bg(rgb(t.card)).border_1().border_color(rgb(t.line)).child(dot(if master{t.accent}else{t.violet})).child(label(target,12.,t.ink).truncate()))
-                .when(!master,|r|r.child(button("options",t).child(icon("sliders-horizontal",14.,t.muted)).child("参数").on_click(cx.listener(|this,_,_,cx|{this.request("options","GET","/api/dsh/options",Value::Null);this.prompt(Overlay::Options,cx);}))))
+                .when(!master,|r|r.child(button("options",t).child(icon("sliders-horizontal",14.,t.muted)).child(model_label).on_click(cx.listener(|this,_,_,cx|{this.request("options","GET","/api/dsh/options",Value::Null);this.prompt(Overlay::Options,cx);}))))
                 .when_some(permission,|r,permission|r.child(chip(format!("权限：{permission}"),t.amber,t.amber_bg(),11.)))
                 .child(div().flex_1())
                 .when(self.sending||matches!(state,SendState::Sending),|r|r.child(row().gap(px(5.)).child(icon("loader-circle",13.,t.muted)).child(label("正在发送…",12.,t.muted))))
@@ -544,7 +551,7 @@ impl Chat{
         }
         col().min_h_0().w_full().flex_1().items_center().justify_center().gap_2()
             .child(label(if master{"今天想做什么？"}else{"开始新的 DSH 会话"},23.,t.ink))
-            .child(label(if master{"一句话交代任务，或直接追问当前进展。"}else{"在当前工作区交代任务。"},14.6,t.muted))
+            .child(label(if master{"一句话交代任务，或直接追问当前进展。".to_string()}else if self.workspace.is_empty(){"在当前工作区交代任务。".to_string()}else{format!("在 {} 开始新会话 · {}",self.workspace.rsplit(['\\','/']).next().unwrap_or(&self.workspace),self.workspace)},14.6,t.muted))
             .child(examples).child(label("点击示例仅填入输入框，确认目标后再发送",12.,t.dim))
     }
 }
@@ -572,19 +579,26 @@ impl Render for Chat {
                     if self.cursor.is_some()&&self.list.logical_scroll_top().item_ix==0{
                         stream=stream.child(button("older",t).child(if self.loading{"加载中…"}else{"加载更早消息"}).on_click(cx.listener(|this,_,_,cx|this.earlier(cx))));
                     }
+                    if !self.connected&&self.messages.is_empty(){
+                        stream=stream.child(col().w_full().gap(px(10.)).pt(px(18.)).px_2()
+                            .child(label("正在同步…",12.5,t.muted))
+                            .child(div().w(relative(0.62)).h(px(16.)).rounded(px(8.)).bg(rgb(t.card)))
+                            .child(div().w(relative(0.82)).h(px(16.)).rounded(px(8.)).bg(rgb(t.card)))
+                            .child(div().w(relative(0.45)).h(px(16.)).rounded(px(8.)).bg(rgb(t.card))));
+                    }
                     stream=stream.child(self.transcript(cx));
                     if self.session=="chaobot"{
                         let pending:Vec<_>=self.approvals.values().filter(|a|a.status=="pending"&&!self.messages.has_approval(&a.id)).cloned().collect();
                         if !pending.is_empty(){
-                            let mut holder=col().id("pinned-approvals").w_full().max_h(px(270.)).overflow_y_scroll().pt(px(4.));
+                            let mut holder=col().id("pinned-approvals").w_full().max_h(px(270.)).pt(px(4.));
                             for item in &pending{
                                 holder=holder.child(crate::pages::approval(
                                     item,t,cx.entity(),format!("pinned-{}",item.id),
                                     self.approval_notes.get(&item.id).map(String::as_str).unwrap_or_default(),
-                                    self.editing_note.as_deref()==Some(item.id.as_str()),self.edit.clone(),
+                                    self.editing_note.as_deref()==Some(item.id.as_str()),self.edit.clone(),self.busy,
                                 ));
                             }
-                            stream=stream.child(holder);
+                            stream=stream.child(holder.scrollbar(t));
                         }
                     }
                     if self.gap || !self.messages.at_bottom(&self.list){
@@ -602,25 +616,7 @@ impl Render for Chat {
                 let k=&e.keystroke;
                 if k.key=="escape"{this.key(27,w,cx)}else if k.key=="k"&&k.modifiers.control{this.key(75,w,cx)}
             }))
-            .on_mouse_up(MouseButton::Left,cx.listener(Self::stop_drag))
-            .on_mouse_up_out(MouseButton::Left,cx.listener(Self::stop_drag))
             .when(!narrow,|r|r.child(self.sidebar(side,cx))).child(main);
-        if let Some(grab) = self.thumb_grab {
-            root = root.on_mouse_move(cx.listener(move |chat, ev:&MouseMoveEvent, _, cx| {
-                if !ev.dragging() {
-                    chat.thumb_grab = None;
-                    chat.list.scrollbar_drag_ended();
-                } else {
-                    let bounds = chat.list.viewport_bounds();
-                    let max = f32::from(chat.list.max_offset_for_scrollbar().y);
-                    if let Some((_, travel, _)) = thumb_geometry(bounds.size.height.into(), max, 0.) {
-                        let y = f32::from(ev.position.y - bounds.top()) - 6. - grab;
-                        chat.list.set_offset_from_scrollbar(point(px(0.), px(-max * (y/travel).clamp(0.,1.))));
-                    }
-                }
-                cx.notify();
-            }));
-        }
         if self.drawer{
             root=root.child(div().id("drawer-shade").absolute().inset_0().occlude().bg(rgba(0x00000088)).on_click(cx.listener(|this,_,_,cx|this.close(cx))))
                 .child(div().absolute().left_0().top_0().h_full().occlude().child(self.sidebar(264.,cx)));
@@ -628,7 +624,20 @@ impl Render for Chat {
         if self.page==Page::Settings{root=root.child(div().absolute().inset_0().occlude().child(self.settings_view(cx)));}
         if let Some(layer)=&self.overlay{
             if matches!(layer,Overlay::Field(..)){
-                root=root.on_scroll(cx.listener(|this,_,_,cx|this.accept_field(cx)));
+                // A nested scroll pane may consume the bubble event. Commit
+                // the Win32 edit before the pane moves and clips its canvas.
+                let chat = cx.weak_entity();
+                root = root.child(canvas(|_, _, _| (), move |_, _, window, _| {
+                    window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                        if phase.capture() {
+                            let _ = chat.update(cx, |this, cx| {
+                                if matches!(this.overlay, Some(Overlay::Field(..))) {
+                                    this.accept_field(cx);
+                                }
+                            });
+                        }
+                    });
+                }).absolute());
             }else{root=root.child(self.layer(layer,cx));}
         }
         if !self.status.is_empty() && self.page!=Page::Settings{

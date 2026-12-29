@@ -6,38 +6,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { memory } from "./verify-resident.mjs";
 
-// Separate idle-memory control. No DevTools, Playwright or injected browser flags.
-// This branch intentionally doesn't report a UI-ready time.
-async function measureTauri(bin, options, dir, round, service) {
-  const flags = ["--data-dir", dir];
-  const visible = process.env.CHAOBOT_ACTIVE === "1";
-  const env = { ...options.env, CHAOBOT_TEST_HIDDEN: "1" };
-  if (visible) delete env.CHAOBOT_TEST_HIDDEN;
-  delete env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
-  const child = spawn(bin, flags, { ...options, windowsHide: !visible, env, stdio: "inherit" });
-  const exited = once(child, "exit");
-  try {
-    await delay(round === 1 ? 4500 : 1500);
-    assert.equal(child.exitCode, null);
-    const counters = memory(child.pid);
-    assert.ok(counters.webviews > 0);
-    const close = spawn(bin, ["--close-window", ...flags], options);
-    assert.equal((await once(close, "exit", { signal: AbortSignal.timeout(5000) }))[0], 0);
-    assert.equal((await Promise.race([exited, delay(8000, [null], { ref: false })]))[0], 0);
-    await delay(600);
-    const after = memory(service.pid, counters.processes);
-    assert.equal(after.leftover, 0);
-    assert.equal(after.webviews, 0);
-    console.log(JSON.stringify({ round, kind: "tauri", visible, webviews: counters.webviews,
-      privateMiB: counters.privateMiB, workingSetMiB: counters.workingSetMiB, leftover: after.leftover }));
-  } finally {
-    if (child.exitCode === null) child.kill();
-  }
-}
-
-// Separate idle run so the CIM query never overlaps a timed typing/scroll run.
 function idleCounters(pid, resident) {
   assert.ok(Number.isInteger(pid) && Number.isInteger(resident));
   const script = `
@@ -212,7 +181,7 @@ export async function verifyNative(bin, options, dir, nonce) {
     }
     assert.ok(data?.messages.chaobot[0].id.startsWith(nonce));
     if (interactive) {
-      const chat = spawn(process.env.CHAOBOT_REFERENCE === "1" ? bin : join(dirname(bin), "chaobot-native.exe"), ["--data-dir", dir],
+      const chat = spawn(join(dirname(bin), "chaobot-native.exe"), ["--data-dir", dir],
         { ...options, windowsHide: false, stdio: "inherit" });
       console.log("Isolated chat PID", chat.pid);
       try {
@@ -225,10 +194,6 @@ export async function verifyNative(bin, options, dir, nonce) {
       return;
     }
     for (let round = 1; round <= rounds; round++) {
-      if (process.env.CHAOBOT_TAURI_CONTROL === "1") {
-        await measureTauri(bin, options, dir, round, service);
-        continue;
-      }
       for (const kind of process.env.CHAOBOT_GPUI_ONLY === "1" ? ["native"] : round % 2 ? ["quick", "native"] : ["native", "quick"]) {
         assert.equal(service.exitCode, null);
         await measure(join(dirname(bin), "chaobot-" + kind + ".exe"), kind, round, options, dir, service.pid);

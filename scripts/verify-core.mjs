@@ -15,8 +15,7 @@ const probe = createServer().listen(port, host);
 await once(probe, "listening");
 await new Promise(resolve => probe.close(resolve));
 const native = process.argv[3] === "native";
-const desktop = process.argv[3] === "desktop" || native;
-if (!desktop) assert.equal(spawnSync(bin, ["--help"], { windowsHide: true }).status, 0);
+if (!native) assert.equal(spawnSync(bin, ["--help"], { windowsHide: true }).status, 0);
 const dir = mkdtempSync(join(tmpdir(), "chaobot-core-"));
 const options = { cwd: dir, windowsHide: true, env: { ...process.env, DSH_HOME: dir } };
 const save = (file, value) => writeFileSync(join(dir, file), JSON.stringify(value));
@@ -30,8 +29,7 @@ save("config.json", {
   safety: { requireHighRiskApproval: true, isolateWorktreesByDefault: true, stallTimeoutSecs: 180,
     turnTimeoutSecs: 1800, maxConcurrentTasks: 3, highRiskActions: ["git_push"] },
 });
-const ui = process.argv[3] === "ui";
-const mode = ui || desktop ? undefined : process.argv[3];
+const mode = native ? undefined : process.argv[3];
 const multi = mode === "multi" || mode === "focused";
 if (mode) assert.ok(process.platform === "win32" && (multi || ["recent", "full"].includes(mode)));
 const nonce = crypto.randomUUID();
@@ -169,9 +167,6 @@ writeFileSync(join(dir, "state.lock"), "");
 if (native) {
   const { verifyNative } = await import("./verify-native.mjs");
   await verifyNative(bin, options, dir, nonce);
-} else if (desktop) {
-  const { verifyResident } = await import("./verify-resident.mjs");
-  await verifyResident(bin, options, dir, nonce);
 } else {
   await verifyCore();
 }
@@ -195,10 +190,6 @@ async function verifyCore() {
       await measureReconnects();
     } else {
       await verify();
-      if (ui) {
-        const { verifyHistoryUI } = await import("./verify-history-ui.mjs");
-        await verifyHistoryUI();
-      }
     }
   } finally {
     core.kill();

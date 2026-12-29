@@ -2,6 +2,7 @@
 
 #[path = "../../native-common/client.rs"]
 mod client;
+mod delivery;
 #[path = "../../native-common/editor.rs"]
 mod editor;
 #[path = "../../native-common/instance.rs"]
@@ -97,7 +98,7 @@ impl Panel {
         let port = self.port;
         let window = self.window as usize;
         let worker = thread::Builder::new().spawn(move || {
-            let _ = tx.send(client::submit(port, "chaobot", &content));
+            let _ = tx.send(delivery::submit(port, "chaobot", &content));
             unsafe { PostMessageW(window as HWND, WM_NULL, 0, 0) };
         });
         if worker.is_err() {

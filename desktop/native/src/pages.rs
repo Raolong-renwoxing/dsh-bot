@@ -1,3 +1,4 @@
+use crate::scrollbar::Scrollable;
 use crate::{Chat,Command,Overlay,view::*,api::field,feed::{Approval,Task}};
 use gpui::{prelude::*,*};
 use serde_json::{Value,json};
@@ -9,6 +10,61 @@ fn tone_colors(t: Theme, tone: &str) -> (u32, u32) {
         "red" => (t.red, t.red_bg()),
         "accent" => (t.accent, t.accent_bg()),
         _ => (t.muted, t.hover),
+    }
+}
+
+/// Detail-page copy action with a 1.5s "已复制" confirmation (same pattern
+/// as the reply copy button in view.rs).
+#[derive(IntoElement)]
+struct CopyButton {
+    id: &'static str,
+    text: String,
+    label: &'static str,
+    icon_only: bool,
+    pill: bool,
+    t: Theme,
+}
+
+impl RenderOnce for CopyButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { id, text, label, icon_only, pill, t } = self;
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut hash);
+        let state = window.use_keyed_state(("detail-copied", hash.finish()), cx, |_, _| None::<std::time::Instant>);
+        let copied = state.read(cx).is_some();
+        let color = if copied { t.green } else { t.muted };
+        let mut el = if pill {
+            button(id, t).h(px(30.)).px(px(10.)).rounded_full().border_1().border_color(rgb(t.line)).bg(rgb(t.input()))
+        } else if icon_only {
+            button(id, t).size(px(32.)).p_0().rounded(px(8.)).border_1().border_color(rgb(t.line)).bg(rgb(t.input()))
+        } else {
+            button(id, t)
+        };
+        el = el.child(icon(if copied { "check" } else { "copy" }, if icon_only { 14. } else { 13. }, color));
+        if !icon_only {
+            el = el.child(if copied { "已复制" } else { label });
+        }
+        el.on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            let now = std::time::Instant::now();
+            state.update(cx, |stamp, cx| {
+                *stamp = Some(now);
+                cx.notify();
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(1500))
+                        .await;
+                    let _ = weak.update(cx, |stamp, cx| {
+                        if *stamp == Some(now) {
+                            *stamp = None;
+                            cx.notify()
+                        }
+                    });
+                })
+                .detach();
+            });
+        })
     }
 }
 
@@ -26,6 +82,7 @@ pub fn approval(
     note: &str,
     editing: bool,
     edit: std::rc::Rc<crate::input::Input>,
+    busy: bool,
 ) -> AnyElement {
     let pending = a.status == "pending";
     let (status_text, status_color, status_bg, border) = match a.status.as_str() {
@@ -73,16 +130,24 @@ pub fn approval(
                 }),
         );
     }
-    let time = clock(a.created_at.as_deref().unwrap_or_default());
+    let shown_at = if pending {
+        a.created_at.as_deref().unwrap_or_default()
+    } else {
+        a.decided_at.as_deref().or(a.created_at.as_deref()).unwrap_or_default()
+    };
+    let time = clock(shown_at);
     let mut header = row().w_full().flex_wrap().items_center().justify_between().gap(px(8.)).child(top_left);
     if !time.is_empty() {
         header = header.child(label(time, 11.5, t.dim).font_family("Consolas"));
     }
     panel = panel.child(header);
 
-    let target = row().gap(px(8.)).flex_wrap().items_center()
+    let mut target = row().gap(px(8.)).flex_wrap().items_center()
         .child(icon("folder-git", 14., t.muted))
         .child(label(a.target_path.clone(), 12., t.muted).font_family("Consolas").min_w_0().flex_1());
+    if let Some(branch) = a.branch_name.as_deref().filter(|b| !b.is_empty()) {
+        target = target.child(chip(format!("分支 {branch}"), t.muted, t.card, 11.5));
+    }
     let detail = col().w_full().min_w_0().gap(px(8.)).p(px(12.)).rounded(px(10.)).border_1().border_color(rgb(t.line)).bg(rgb(t.input()))
         .child(target)
         .child(
@@ -162,10 +227,14 @@ pub fn approval(
             .border_color(rgb(t.line))
             .bg(rgb(t.card))
             .text_color(rgb(t.ink))
+            .when(busy, |b| b.opacity(0.55))
             .child(icon("x", 16., t.ink))
-            .child("拒绝")
+            .child(if busy { "处理中…" } else { "拒绝" })
             .on_click(move |_, window, cx| {
                 reject_entity.update(cx, |this, cx| {
+                    if this.busy {
+                        return;
+                    }
                     this.execute(
                         Command::Decide(reject_id.clone(), "rejected"),
                         false,
@@ -186,10 +255,14 @@ pub fn approval(
             .bg(rgb(t.amber_solid()))
             .text_color(rgb(0x17130d))
             .hover(move |style| style.bg(rgb(t.amber)).text_color(rgb(0x17130d)))
+            .when(busy, |b| b.opacity(0.55))
             .child(icon("check", 16., 0x17130d))
-            .child("同意执行")
+            .child(if busy { "处理中…" } else { "同意执行" })
             .on_click(move |_, window, cx| {
                 approve_entity.update(cx, |this, cx| {
+                    if this.busy {
+                        return;
+                    }
                     this.execute(
                         Command::Decide(approve_id.clone(), "approved"),
                         false,
@@ -333,24 +406,40 @@ pub fn task_card(
 
 impl Chat{
     pub fn field_value(&self,key:&str)->String{self.fields.get(key).cloned().unwrap_or_default()}
-    pub fn field(&self,key:&str,hint:&str,secret:bool,cx:&mut Context<Self>)->AnyElement{
-        let t=self.theme;let key=key.to_string();let hint=hint.to_string();
-        if matches!(&self.overlay,Some(Overlay::Field(current,..)) if current==&key){
-            let edit=self.edit.clone();
-            return row().id(format!("editing-{key}")).w_full().min_w_0().h(px(37.)).px(px(11.)).rounded_lg().border_1().border_color(rgb(t.accent)).bg(rgb(t.paper))
-                .on_mouse_down_out(cx.listener(|this,_,_,cx|this.accept_field(cx)))
-                .child(canvas(|_,_,_|(),move|bounds,_,w,_|{
-                    let clip=w.content_mask().bounds;
-                    if bounds.top()>=clip.top()&&bounds.bottom()<=clip.bottom(){
-                        edit.place(bounds,w.scale_factor(),t.ink,t.paper,&hint);
-                    }else{edit.visible(false);}
-                }).w_full().h(px(23.))).into_any_element();
+    pub fn field(
+        &self, key: &str, hint: &str, secret: bool, suffix: Option<Stateful<Div>>, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let key = key.to_string();
+        let hint = hint.to_string();
+        let editing = matches!(&self.overlay, Some(Overlay::Field(current, ..)) if current == &key);
+        // The Win32 child window always paints above GPUI. Give the action its
+        // own space inside the border, outside the native editor's rectangle.
+        let mut frame = row().id(format!("field-{key}")).w_full().min_w_0().h(px(37.))
+            .pl(px(11.)).pr(px(if suffix.is_some() { 5. } else { 11. })).gap(px(6.))
+            .rounded(px(8.)).bg(rgb(t.paper)).border_1().overflow_hidden()
+            .border_color(rgb(if editing { t.accent } else { t.line }))
+            .hover(move |s| s.border_color(rgb(t.accent)));
+        if editing {
+            let edit = self.edit.clone();
+            frame = frame.on_mouse_down_out(cx.listener(|this, _, _, cx| this.accept_field(cx)))
+                .child(canvas(|_, _, _| (), move |bounds, _, w, _| {
+                    let clip = w.content_mask().bounds;
+                    if bounds.top() >= clip.top() && bounds.bottom() <= clip.bottom() {
+                        edit.place(bounds, w.scale_factor(), t.ink, t.paper, &hint);
+                    } else {
+                        edit.visible(false);
+                    }
+                }).flex_1().min_w_0().h(px(23.)));
+        } else {
+            let value = self.field_value(&key);
+            let empty = value.is_empty();
+            let text = if empty { hint } else if secret { "••••••••••••".into() } else { value };
+            frame = frame.cursor_text()
+                .child(label(text, 13., if empty { t.dim } else { t.ink }).flex_1().min_w_0().truncate())
+                .on_click(cx.listener(move |this, _, _, cx| this.prompt(Overlay::Field(key.clone(), secret), cx)));
         }
-        let value=self.field_value(&key);let empty=value.is_empty();
-        let text=if empty{hint.clone()}else if secret{"••••••••••••".into()}else{value};
-        row().id(format!("field-{key}")).cursor_text().border_1().border_color(rgb(t.line)).bg(rgb(t.paper)).rounded(px(8.)).px_3().h(px(37.)).w_full().min_w_0().overflow_hidden()
-            .hover(move|s|s.border_color(rgb(t.accent))).child(label(text,13.,if empty{t.dim}else{t.ink}).truncate())
-            .on_click(cx.listener(move|this,_,_,cx|this.prompt(Overlay::Field(key.clone(),secret),cx))).into_any_element()
+        frame.children(suffix).into_any_element()
     }
     fn single_edit(&self,hint:String)->Div{
         let t=self.theme;let edit=self.edit.clone();
@@ -359,10 +448,10 @@ impl Chat{
     pub fn layer(&self,layer:&Overlay,cx:&mut Context<Self>)->Div{
         let t=self.theme;
         let cancel=|cx:&mut Context<Self>|button("cancel-layer",t).child("取消").on_click(cx.listener(|this,_,_,cx|this.close(cx)));
-        let mut panel=col().relative().occlude().w(px(560.)).max_w(relative(0.93)).max_h(relative(0.80)).rounded(px(14.)).overflow_hidden().bg(rgb(t.glass)).border_1().border_color(rgb(t.line)).shadow_lg();
+        let mut panel=col().relative().occlude().w(px(560.)).max_w(relative(0.93)).max_h(relative(0.80)).rounded(px(14.)).overflow_hidden().bg(rgb(t.glass)).border_1().border_color(rgb(t.line)).shadow(t.modal_shadow());
         match layer{
             Overlay::Search=>{
-                let mut choices=col().id("choices").min_h_0().max_h(px(456.)).overflow_y_scroll().track_scroll(&self.menu_scroll).px_2().pb_2();
+                let mut choices=col().id("choices").min_h_0().max_h(px(456.)).px_2().pb_2();
                 let mut group="";
                 let items=self.choices();
                 if items.is_empty(){
@@ -377,20 +466,32 @@ impl Chat{
                         row().id(("choice",i)).gap(px(12.)).min_h(px(40.)).py(px(6.)).px(px(10.)).rounded(px(8.)).cursor_pointer()
                             .when(selected,|b|b.bg(rgb(t.active))).when(!selected,|b|b.hover(move|s|s.bg(rgb(t.hover))))
                             .child(image).child(col().min_w_0().flex_1().child(label(item.2,13.5,t.ink).font_weight(FontWeight::MEDIUM).truncate()).child(label(item.3,12.,t.dim).truncate()))
+                            // Repainting a scrolled list under a stationary pointer must not
+                            // override the selection made with the arrow keys.
+                            .on_mouse_move(cx.listener(move|this,_,_,cx|{if this.selected!=i{this.selected=i;cx.notify();}}))
                             .on_click(cx.listener(move|this,_,w,cx|this.execute(item.4.clone(),false,w,cx)))));
                 }
+                let scroll = self.menu_scroll.clone();
                 panel=panel.child(row().h(px(48.)).flex_shrink_0().gap_3().px_4().border_b_1().border_color(rgb(t.line))
                     .child(icon("search",16.,t.muted))
                     .child(self.single_edit("搜索会话、选择工作区新建，或打开设置…".into()))
                     .child(row().id("search-cancel").h(px(22.)).px(px(6.)).rounded(px(5.)).border_1().border_color(rgb(t.line)).bg(rgb(t.card)).cursor_pointer()
                         .child(label("ESC",10.5,t.dim).font_family("Consolas"))
                         .on_click(cx.listener(|this,_,_,cx|this.close(cx)))))
-                    .child(choices);
+                    .child(choices.scrollbar_with(&self.menu_scroll,t))
+                    // Ignore the trailing pb_2 when the last command is fully visible.
+                    .child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                        if scroll.max_offset().y + scroll.offset().y > window.rem_size() * 0.5 + px(0.5) {
+                            window.paint_quad(fill(bounds, linear_gradient(180.,
+                                linear_color_stop(rgba(t.glass << 8), 0.),
+                                linear_color_stop(rgb(t.glass), 1.))));
+                        }
+                    }).absolute().left_0().right(px(8.)).bottom_0().h(px(28.)));
             }
             Overlay::Field(..)=>unreachable!("inline fields are painted by the form"),
             Overlay::Confirm(text,command)=>{
                 let cmd=command.clone();
-                panel=panel.p_4().gap_4().child(div().id("confirm-content").max_h(px(260.)).overflow_y_scroll().child(label(text.clone(),14.,t.ink)))
+                panel=panel.p_4().gap_4().child(div().id("confirm-content").max_h(px(260.)).child(label(text.clone(),14.,t.ink)).scrollbar(t))
                     .child(row().gap_2().justify_end().child(cancel(cx)).child(button("confirm",t).bg(rgb(t.red)).text_color(rgb(t.paper)).child("确认操作").on_click(cx.listener(move|this,_,w,cx|this.execute(cmd.clone(),true,w,cx)))));
             }
             Overlay::Options=>panel=panel.p_4().gap_3().child(self.option_list(cx)).child(button("close-opts",t).child("完成").bg(rgb(t.card)).on_click(cx.listener(|this,_,_,cx|this.close(cx)))),
@@ -401,7 +502,7 @@ impl Chat{
     }
     fn option_list(&self,cx:&mut Context<Self>)->AnyElement{
         let t=self.theme;
-        let mut body=col().id("opt-list").min_h_0().overflow_y_scroll().gap_2().child(label("DSH 会话参数",16.,t.ink));
+        let mut body=col().id("opt-list").min_h_0().gap_2().child(label("DSH 会话参数",16.,t.ink));
         let mut groups=vec![("模型","model",vec![]),("推理强度","reasoningEffort",vec![]),("权限","permission",vec![]),("智能体团队","agentTeams",vec![("开启".to_string(),json!(true)),("关闭".to_string(),json!(false))])];
         for provider in self.catalog["models"].as_array().into_iter().flatten(){
             for m in provider["models"].as_array().into_iter().flatten(){
@@ -429,7 +530,7 @@ impl Chat{
             }
             body=body.child(choices);
         }
-        body.into_any_element()
+        body.scrollbar(t)
     }
     pub fn today(&self, main_width: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
@@ -535,6 +636,7 @@ impl Chat{
                 self.approval_notes.get(&item.id).map(String::as_str).unwrap_or_default(),
                 self.editing_note.as_deref() == Some(item.id.as_str()),
                 self.edit.clone(),
+                self.busy,
             ));
         }
         body = body.child(approval_section);
@@ -612,9 +714,8 @@ impl Chat{
             .min_h_0()
             .px(px((main_width * 0.025).clamp(12., 24.)))
             .pt(px(12.))
-            .overflow_y_scroll()
             .child(animated("today-page", body.mx_auto()))
-            .into_any_element()
+            .scrollbar(t)
     }
 
     pub fn task_header(&self,cx:&mut Context<Self>)->Div{
@@ -650,14 +751,14 @@ impl Chat{
         let mut path_line=row().min_w_0().gap(px(8.)).items_center().overflow_hidden();
         if let Some(task)=active{
             let path=if task.working_dir.is_empty(){task.repo_root.clone()}else{task.working_dir.clone()};
-            path_line=path_line.child(label(path,11.5,t.dim).font_family("Consolas").min_w_0().truncate());
+            path_line=path_line.child(label(path,11.5,t.dim).font_family("Consolas").min_w_0().truncate().text_ellipsis_middle());
             if let Some(branch)=task.branch_name.as_ref().filter(|branch|!branch.is_empty()){
                 path_line=path_line.child(row().flex_shrink_0().gap(px(4.)).items_center()
                     .child(icon("git-branch",12.,t.dim))
                     .child(label(branch.clone(),11.5,t.dim).font_family("Consolas")));
             }
         }else if !self.workspace.is_empty(){
-            path_line=path_line.child(label(self.workspace.clone(),11.5,t.dim).font_family("Consolas").min_w_0().truncate());
+            path_line=path_line.child(label(self.workspace.clone(),11.5,t.dim).font_family("Consolas").min_w_0().truncate().text_ellipsis_middle());
         }
         let identity=row().flex_1().min_w_0().overflow_hidden().gap(px(8.)).items_center()
             .child(button("task-back",t).size(px(32.)).p_0().rounded(px(8.)).border_1().border_color(rgb(t.line)).bg(rgb(t.card))
@@ -769,11 +870,11 @@ impl Chat{
                 .child(label(if tracking{"原连接已结束，请在 DSH 桌面端回答。ChaoBot 将继续核对原任务。"}else{"普通问题可在企微原聊天或 DSH 桌面端回答，回答后原任务将继续执行。"},12.5,t.body()).line_height(px(20.))));
         }
         if let Some(approval_item)=local_approval.filter(|approval|!self.messages.has_approval(&approval.id)){
-            cues=cues.child(div().id("task-approval").max_h(px(300.)).overflow_y_scroll().child(approval(
+            cues=cues.child(div().id("task-approval").max_h(px(300.)).child(approval(
                 approval_item,t,cx.entity(),"task-inline".into(),
                 self.approval_notes.get(&approval_item.id).map(String::as_str).unwrap_or_default(),
-                self.editing_note.as_deref()==Some(approval_item.id.as_str()),self.edit.clone(),
-            )));
+                self.editing_note.as_deref()==Some(approval_item.id.as_str()),self.edit.clone(),self.busy,
+            )).scrollbar(t));
         }
         let has_delivery=task.status=="completed"&&(task.diff_summary.as_ref().is_some_and(|text|!text.is_empty())||!task.output_files.is_empty()||task.diff_patch.is_some());
         if has_delivery{
@@ -811,7 +912,7 @@ impl Chat{
                     .child(icon("triangle-alert",16.,t.red)).child(label(error.clone(),12.5,t.red).line_height(px(20.)).min_w_0().flex_1()));
             }
         }
-        if self.messages.is_empty()&&!task.title.is_empty(){
+        if self.messages.is_empty()&&!has_delivery&&!task.title.is_empty(){
             let empty_preview=if !task.last_output_preview.is_empty(){
                 task.last_output_preview.as_str()
             }else if !task.last_prompt.is_empty(){
@@ -848,8 +949,7 @@ impl Chat{
                 let copy=self.detail.clone();
                 let mut right=row().gap(px(8.));
                 if !self.detail.is_empty(){
-                    right=right.child(button("copy-diff",t).h(px(30.)).px(px(10.)).rounded_full().border_1().border_color(rgb(t.line)).bg(rgb(t.input())).child(icon("copy",13.,t.muted)).child("复制")
-                        .on_click(move|_,_,cx|cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))));
+                    right=right.child(CopyButton{id:"copy-diff",text:copy,label:"复制",icon_only:false,pill:true,t});
                 }
                 right=right.child(chip(status,t.muted,t.hover,11.).font_family("Consolas"));
                 panel=panel.child(self.detail_heading("file-diff","工作区代码变更摘要",&summary,right));
@@ -866,7 +966,7 @@ impl Chat{
                     panel=panel.child(col().w_full().items_center().py(px(42.))
                         .child(label("该任务为只读分析或尚未生成 diff 补丁。",13.,t.dim)));
                 }else{
-                    let mut code=col().id("diff-code").w_full().max_h(px((height*0.62).clamp(260.,560.))).overflow_y_scroll()
+                    let mut code=col().id("diff-code").w_full().max_h(px((height*0.62).clamp(260.,560.)))
                         .p(px(7.)).rounded(px(10.)).border_1().border_color(rgb(t.line)).bg(rgb(t.code));
                     for line in self.detail.lines().take(2000){
                         let added=line.starts_with('+')&&!line.starts_with("+++");
@@ -876,7 +976,7 @@ impl Chat{
                         code=code.child(row().w_full().px(px(8.)).py(px(2.)).rounded(px(4.)).bg(rgb(bg))
                             .child(label(if line.is_empty(){" ".to_string()}else{line.to_string()},12.5,color).font_family("Consolas").line_height(px(19.))));
                     }
-                    panel=panel.child(code);
+                    panel=panel.child(code.scrollbar(t));
                     if self.detail.lines().nth(2000).is_some(){
                         panel=panel.child(label("预览前 2000 行；复制可取得完整 diff。",11.5,t.amber));
                     }
@@ -888,13 +988,12 @@ impl Chat{
                     row().gap(px(8.)).child(dot(state)).child(label("只读输出日志",11.5,t.dim).font_family("Consolas"))));
                 let rows=active.and_then(|task|task.terminal_tail.clone()).filter(|rows|!rows.is_empty()).unwrap_or_else(||vec!["等待本机输出…".into()]);
                 let copy=rows.join("\n");
-                let mut code=col().id("terminal-tail").w_full().gap(px(1.)).max_h(px((height*0.62).clamp(260.,560.))).overflow_y_scroll()
+                let mut code=col().id("terminal-tail").w_full().gap(px(1.)).max_h(px((height*0.62).clamp(260.,560.)))
                     .p(px(14.)).rounded(px(10.)).border_1().border_color(rgb(t.line)).bg(rgb(t.code));
                 for line in rows{
                     code=code.child(label(line.replace('\t',"    "),12.5,t.body()).font_family("Consolas").line_height(px(20.)));
                 }
-                panel=panel.child(code).child(row().justify_end().child(button("copy-terminal",t).child(icon("copy",13.,t.muted)).child("复制日志")
-                    .on_click(move|_,_,cx|cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))));
+                panel=panel.child(code.scrollbar(t)).child(row().justify_end().child(CopyButton{id:"copy-terminal",text:copy,label:"复制日志",icon_only:false,pill:false,t}));
             }
             _=>{
                 let running=self.sessions.iter().any(|session|session["id"].as_str()==Some(native.as_str())&&session["active"]==true);
@@ -902,8 +1001,7 @@ impl Chat{
                 let refresh_id=native.clone();
                 let mut controls=row().gap(px(6.));
                 if !self.detail.is_empty(){
-                    controls=controls.child(button("copy-transcript",t).size(px(32.)).p_0().rounded(px(8.)).border_1().border_color(rgb(t.line)).bg(rgb(t.input()))
-                        .child(icon("copy",14.,t.muted)).on_click(move|_,_,cx|cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))));
+                    controls=controls.child(CopyButton{id:"copy-transcript",text:copy,label:"",icon_only:true,pill:false,t});
                 }
                 controls=controls.child(button("refresh-transcript",t).size(px(32.)).p_0().rounded(px(8.)).border_1().border_color(rgb(t.line)).bg(rgb(t.input()))
                     .child(icon("refresh-cw",14.,t.muted)).on_click(cx.listener(move|this,_,_,cx|this.load_detail("会话记录",&refresh_id,cx))));
@@ -952,6 +1050,6 @@ impl Chat{
                 }
             }
         }
-        div().id("detail").flex_1().min_h_0().w_full().overflow_y_scroll().pb(px(16.)).child(panel).into_any_element()
+        div().id("detail").flex_1().min_h_0().w_full().pb(px(16.)).child(panel).scrollbar(t)
     }
 }

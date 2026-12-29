@@ -10,8 +10,11 @@ mod history;
 mod input;
 #[path = "../../native-common/instance.rs"]
 mod instance;
+#[path = "../../native-common/snapshot.rs"]
+mod snapshot;
 #[path = "../../native-common/probe.rs"]
 mod probe;
+mod scrollbar;
 mod view;
 mod api;
 mod actions;
@@ -47,7 +50,12 @@ use std::{collections::HashMap, rc::Rc, thread};
 struct Chat {
     input: Rc<input::Input>,
     session: String,
+    pending: std::path::PathBuf,
     drafts: HashMap<String, String>,
+    draft_versions: HashMap<String, u64>,
+    snapshot_link: std::sync::Arc<std::sync::Mutex<Option<snapshot::Link>>>,
+    closing: bool,
+    explicit_session: bool,
     messages: history::History,
     gap: bool,
     tasks: Vec<Task>,
@@ -55,7 +63,6 @@ struct Chat {
     approval_notes: HashMap<String, String>,
     editing_note: Option<String>,
     list: ListState,
-    thumb_grab: Option<f32>,
     arrival: Option<(String, std::time::Instant)>,
     cursor: Option<Cursor>,
     loading: bool,
@@ -100,9 +107,40 @@ struct Chat {
 }
 
 impl Chat {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, initial: String, pending: std::path::PathBuf) -> Self {
         bench::stage("window");
         let (tx, rx) = async_channel::bounded(32);
+        // Drop any wake-up left by a previous run, then forward future
+        // wake-ups (tray/notification launches of a second process) here.
+        instance::clear_pending(&pending);
+        {
+            let poll_tx = tx.clone();
+            let poll_path = pending.clone();
+            thread::spawn(move || loop {
+                thread::sleep(std::time::Duration::from_millis(500));
+                if let Some(id) = instance::read_pending(&poll_path) {
+                    if poll_tx.send_blocking(Event::OpenSession(id)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // Attach to the resident for the cross-process draft snapshot in
+        // the background; the Restore event arrives once the backend is up.
+        let snapshot_link = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let slot = snapshot_link.clone();
+            let restore_tx = tx.clone();
+            thread::spawn(move || {
+                if let Some((link, restored)) = snapshot::connect_attach(
+                    &snapshot::candidate_dirs(),
+                    std::time::Duration::from_secs(10),
+                ) {
+                    *slot.lock().unwrap() = Some(link);
+                    let _ = restore_tx.send_blocking(Event::Restore(restored));
+                }
+            });
+        }
         let input = input::Input::new(window, tx.clone(),false);
         let edit=input::Input::new(window,tx.clone(),true);
         edit.visible(false);
@@ -123,15 +161,20 @@ impl Chat {
             }
         })
         .detach();
-        let session = "chaobot".to_string();
+        let explicit_session = instance::valid_session(&initial);
+        let session = if explicit_session { initial } else { "chaobot".to_string() };
         let list=ListState::new(0,ListAlignment::Top,px(180.));list.set_follow_mode(gpui::FollowMode::Tail);
         Self {
             connection: Connection::open(session.clone(), 1, tx.clone()),
-            input,session,edit,focus,
+            input,session,pending,edit,focus,
             theme:Theme::load(window),page:Page::Chat,prev:Page::Chat,drawer:false,overlay:None,settings:Default::default(),
             selected:0,menu_scroll:Default::default(),fields:Default::default(),busy:false,health:Value::Null,config:Value::Null,bridge:Value::Null,sessions:vec![],routines:vec![],activities:vec![],
             workspace:String::new(),collapsed:Default::default(),expanded:Default::default(),tab:"对话",detail:String::new(),detail_tag:String::new(),detail_loading:false,detail_error:String::new(),detail_messages:Vec::new(),options:Value::Null,catalog:Value::Null,failures:0,
             tx,
+            snapshot_link,
+            closing: false,
+            explicit_session,
+            draft_versions: HashMap::new(),
             drafts: HashMap::new(),
             messages: history::History::default(),
             tasks: Vec::new(),
@@ -140,7 +183,6 @@ impl Chat {
             editing_note: None,
             gap: false,
             list,
-            thumb_grab: None,
             arrival: None,
             cursor: None,
             loading: false,
@@ -161,6 +203,7 @@ impl Chat {
             let text = editor::text(self.input.hwnd);
             if !text.is_empty() {
                 self.drafts.insert(self.session.clone(), text);
+                *self.draft_versions.entry(self.session.clone()).or_default() += 1;
             }
             editor::set_text(
                 self.input.hwnd,
@@ -174,13 +217,68 @@ impl Chat {
         self.messages = history::History::default();
         self.gap = false;
         self.list.reset(0);
-        self.thumb_grab = None;
         self.arrival = None;
         self.cursor = None;
         self.status = "正在同步…".into();
         self.connection = Connection::open(self.session.clone(), self.generation, self.tx.clone());
         self.input.focus();
         cx.notify();
+    }
+
+    fn snapshot_value(&mut self) -> Value {
+        let mut drafts: HashMap<String, snapshot::Draft> = self
+            .drafts
+            .iter()
+            .map(|(id, text)| {
+                (
+                    id.clone(),
+                    snapshot::Draft {
+                        text: text.clone(),
+                        version: *self.draft_versions.get(id).unwrap_or(&0),
+                    },
+                )
+            })
+            .collect();
+        let current = editor::text(self.input.hwnd);
+        if !current.is_empty() || drafts.contains_key(&self.session) {
+            let version = self.draft_versions.entry(self.session.clone()).or_default();
+            *version += 1;
+            let version = *version;
+            drafts.insert(
+                self.session.clone(),
+                snapshot::Draft { text: current, version },
+            );
+        }
+        serde_json::to_value(snapshot::Snapshot {
+            session_id: self.session.clone(),
+            drafts,
+        })
+        .unwrap_or(Value::Null)
+    }
+
+    /// Save the draft snapshot through the resident pipe, then close. The
+    /// window-close callback and the custom X button both funnel here; a
+    /// timer guarantees the close even if the resident never answers.
+    pub fn request_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        let value = self.snapshot_value();
+        let slot = self.snapshot_link.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            snapshot::save_snapshot(&slot, &value);
+            let _ = tx.send_blocking(Event::CloseAfterSave);
+        });
+        let timer_tx = self.tx.clone();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = timer_tx.send(Event::CloseAfterSave).await;
+        })
+        .detach();
     }
 
     fn earlier(&mut self, cx: &mut Context<Self>) {
@@ -317,6 +415,52 @@ impl Chat {
                     Err(error) => self.status = error,
                 }
             }
+            Event::Restore(restored) => {
+                let snapshot = restored.snapshot;
+                for (id, draft) in &snapshot.drafts {
+                    self.draft_versions.insert(id.clone(), draft.version);
+                    if *id == self.session {
+                        self.drafts
+                            .entry(id.clone())
+                            .or_insert_with(|| draft.text.clone());
+                        if editor::text(self.input.hwnd).is_empty() && !draft.text.is_empty() {
+                            editor::set_text(self.input.hwnd, &draft.text);
+                        }
+                    } else {
+                        self.drafts
+                            .entry(id.clone())
+                            .or_insert_with(|| draft.text.clone());
+                    }
+                }
+                if restored.tray_unavailable
+                    && (self.status.is_empty() || self.status == "正在连接本机后台…")
+                {
+                    self.status = "托盘暂不可用，关窗后后台仍会运行".into();
+                }
+                // An explicit --session launch (tray/notification wake-up)
+                // wins over whatever session the snapshot remembers.
+                if !self.explicit_session && instance::valid_session(&snapshot.session_id)
+                    && snapshot.session_id != self.session
+                {
+                    self.navigate(&snapshot.session_id, "", cx);
+                }
+            }
+            Event::CloseAfterSave => {
+                window.remove_window();
+                return;
+            }
+            Event::OpenSession(id) => {
+                // Wake-up from tray/notification: switch only when the editor
+                // is idle; while sending/composing the poll thread retries.
+                if !instance::valid_session(&id) || id == self.session {
+                    instance::clear_pending(&self.pending);
+                    return;
+                }
+                self.navigate(&id, "", cx);
+                if self.session == id {
+                    instance::clear_pending(&self.pending);
+                }
+            }
             Event::Submit => return self.submit(cx),
             Event::Key(key)=>self.key(key,window,cx),
             Event::Edited=>{
@@ -413,6 +557,8 @@ fn main() {
     let Some(instance) = instance::Instance::acquire() else {
         return;
     };
+    let initial = instance::session_target().unwrap_or_default();
+    let pending = instance.pending_path();
     let instance = Rc::new(instance);
     let active = instance.clone();
     gpui_platform::application().with_assets(view::Assets).run(move |cx: &mut App| {
@@ -437,14 +583,22 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(opts, move |window, cx| {
-            window.set_window_title("ChaoBot · 原生聊天");
+            window.set_window_title("ChaoBot");
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let RawWindowHandle::Win32(handle) =
                 HasWindowHandle::window_handle(window).unwrap().as_raw()
             {
                 active.register(handle.hwnd.get() as _);
             }
-            cx.new(|cx| Chat::new(window, cx))
+            let entity = cx.new(|cx| Chat::new(window, cx, initial, pending));
+            let closer = entity.clone();
+            // OS close (Alt+F4/taskbar) must save the draft snapshot first;
+            // request_close removes the window once the save lands.
+            window.on_window_should_close(cx, move |window, app| {
+                let _ = closer.update(app, |this, cx| this.request_close(window, cx));
+                false
+            });
+            entity
         })
         .detach_and_log_err(cx);
         if bench::active() {

@@ -3,8 +3,8 @@
 极薄的 DeepSeek Harness Desktop Cordis 桥接插件。零依赖、免构建。
 
 ## 作用
-- 所有企业微信配置、长连接、多 Bot 人设、记忆、定时任务界面与系统托盘仍全部保留在独立桌面应用 **DSH Bot** 中。
-- 本插件仅在 DSH Desktop 启动时自动读取 `$DSH_HOME/dsh-bot/app-config.json` 中的 `mcp.port` 与 `mcp.token`，主动反向连入 `ws://127.0.0.1:<port>/bridge?token=<token>`，通过官方 Host 服务（`ctx.connection.createPeer` + `ctx.typertGateway`）把当前正在运行的 DSH Desktop 安全桥接给 DSH Bot。
+
+ChaoBot 的常驻服务会嵌入插件源码。插件运行在 DSH Desktop 内，通过本机 WebSocket 连接 ChaoBot。默认读取 `$DSH_HOME/dsh-bot/app-config.json` 中的 `mcp.port` 和 `mcp.token`。如需手工安装，可使用本目录。
 
 ## 安装步骤
 > 注意：DSH Desktop 的 `desktop` profile 由 Electron 应用独占管理，不支持在终端运行 `dsh plugin --profile desktop add ...`。请直接通过 DSH Desktop 界面的插件管理器安装。
@@ -14,4 +14,4 @@
    ```text
    <仓库路径>\packages\dsh-desktop-bridge
    ```
-3. 安装完成后点击 **「立即启用」**（如提示需要重启则重启 DSH Desktop），再在 **DSH Bot → DSH 连接** 中切换到 **「DSH Desktop 桥接」** 模式即可自动连接。
+3. 安装完成后点击 **「立即启用」**（如提示需要重启则重启 DSH Desktop），再回到 ChaoBot 设置中的 DSH 页面检查连接状态。

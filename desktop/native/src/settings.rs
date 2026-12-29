@@ -1,5 +1,6 @@
 use crate::{
     Chat, Page,
+    scrollbar::Scrollable,
     view::{Theme, avatar, icon},
 };
 use gpui::{
@@ -578,7 +579,7 @@ impl Chat {
         col(6.)
             .flex_1()
             .child(caption(label, self.theme.muted))
-            .child(self.field(key, hint, secret, cx))
+            .child(self.field(key, hint, secret, None, cx))
     }
     fn new_secret(
         &self,
@@ -589,23 +590,27 @@ impl Chat {
     ) -> Div {
         let visible = self.settings.reveal == Some(key);
         let glyph = if visible { "eye-off" } else { "eye" };
-        col(6.).child(caption(title, self.theme.muted)).child(
-            row(6.)
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(self.field(key, hint, !visible, cx)),
-                )
-                .child(
-                    button("reveal", glyph, "", self.theme).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.settings.reveal = (!visible).then_some(key);
-                            cx.notify();
-                        },
-                    )),
-                ),
-        )
+        let reveal = button("reveal", glyph, "", self.theme)
+            .size(px(26.))
+            .min_w(px(26.))
+            .flex_shrink_0()
+            .bg(rgba(0x00000000))
+            .border_color(rgba(0x00000000))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.settings.reveal = (!visible).then_some(key);
+                if let Some(crate::Overlay::Field(current, masked)) = &mut this.overlay {
+                    if current == key {
+                        *masked = visible;
+                        this.edit.password(*masked);
+                        this.edit.focus();
+                    }
+                }
+                cx.notify();
+            }));
+        col(6.)
+            .child(caption(title, self.theme.muted))
+            .child(self.field(key, hint, !visible, Some(reveal), cx))
     }
 
     pub fn settings_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -770,7 +775,7 @@ impl Chat {
             .text_color(rgb(t.ink))
             .border_1()
             .border_color(rgb(t.line))
-            .shadow_lg()
+            .shadow(t.modal_shadow())
             .on_click(|_, _, cx| cx.stop_propagation())
             .when(wizard, |d| {
                 d.child(div().bg(rgb(t.hover)).h(px(3.)).flex_shrink_0().child(
@@ -796,7 +801,6 @@ impl Chat {
                     .id(("tab-scroll", step))
                     .min_h_0()
                     .flex_1()
-                    .overflow_y_scroll()
                     .child(
                         div()
                             .px(px(24.))
@@ -806,7 +810,8 @@ impl Chat {
                             .when(self.busy, |d| {
                                 d.child(div().absolute().inset_0().occlude().bg(rgba(0x00000014)))
                             }),
-                    ),
+                    )
+                    .scrollbar(t),
             )
             .when(!self.status.is_empty(), |d| {
                 d.child(
@@ -820,8 +825,8 @@ impl Chat {
                                 .max_h(px(72.))
                                 .min_w_0()
                                 .flex_1()
-                                .overflow_y_scroll()
-                                .child(caption(&self.status, t.ink)),
+                                .child(caption(&self.status, t.ink))
+                                .scrollbar(t),
                         )
                         .child(button("dismiss-message", "x", "", t).on_click(cx.listener(
                             |this, _, _, cx| {
@@ -1064,6 +1069,7 @@ impl Chat {
                             .flex_1()
                             .min_w_0()
                             .truncate()
+                            .when(key == "pluginPathHint", |d| d.text_ellipsis_middle())
                             .font_family("Consolas")
                             .p(px(8.))
                             .bg(rgb(t.bg))
@@ -1098,7 +1104,7 @@ impl Chat {
                 workspaces = workspaces.child(
                     col(1.)
                         .child(caption(ws["name"].as_str().unwrap_or(""), t.ink).truncate())
-                        .child(caption(ws["path"].as_str().unwrap_or(""), t.dim).truncate()),
+                        .child(caption(ws["path"].as_str().unwrap_or(""), t.dim).truncate().text_ellipsis_middle()),
                 );
             }
             let mut sessions = col(6.);
@@ -1133,8 +1139,8 @@ impl Chat {
                                     .id("cfg-workspaces")
                                     .mt(px(8.))
                                     .max_h(px(112.))
-                                    .overflow_y_scroll()
-                                    .child(workspaces),
+                                    .child(workspaces)
+                                    .scrollbar(t),
                             ),
                     )
                     .child(
@@ -1150,8 +1156,8 @@ impl Chat {
                                     .id("cfg-sessions")
                                     .mt(px(8.))
                                     .max_h(px(112.))
-                                    .overflow_y_scroll()
-                                    .child(sessions),
+                                    .child(sessions)
+                                    .scrollbar(t),
                             ),
                     ),
             );
@@ -1236,9 +1242,9 @@ impl Chat {
                         .bg(rgb(t.code))
                         .rounded(px(8.))
                         .max_h(px(144.))
-                        .overflow_y_scroll()
                         .font_family("Consolas")
-                        .child(caption(logs, t.muted)),
+                        .child(caption(logs, t.muted))
+                        .scrollbar(t),
                 );
             }
         }
@@ -1620,7 +1626,6 @@ impl Chat {
             .min_h_0()
             .flex_1()
             .w_full()
-            .overflow_y_scroll()
             .child(
                 div()
                     .flex()
@@ -1628,7 +1633,7 @@ impl Chat {
                     .px(px(24.))
                     .child(content.child(cards)),
             )
-            .into_any_element()
+            .scrollbar(t)
     }
 }
 

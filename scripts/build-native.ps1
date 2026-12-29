@@ -1,4 +1,4 @@
-param([switch]$Offline, [switch]$ChatOnly)
+param([switch]$Offline, [switch]$ChatOnly, [switch]$Test)
 
 $ErrorActionPreference = 'Stop'
 $previousTarget = $env:CARGO_TARGET_DIR
@@ -12,9 +12,7 @@ try {
     $target = (rustc -vV | Select-String '^host: ').Line.Substring(6)
     if ($target -ne 'x86_64-pc-windows-gnu') { throw "This build recipe uses Windows GNU x64. Current target is $target" }
     if (!$ChatOnly) {
-        npm --prefix desktop run build
-        if ($LASTEXITCODE) { throw 'Desktop web build failed' }
-        cargo build --release @options -p chaobot-desktop --bin chaobot-desktop --features tauri/custom-protocol
+        cargo build --release @options -p chaobot-desktop --bin chaobot-desktop
         if ($LASTEXITCODE) { throw 'Resident build failed' }
 
         $env:CARGO_TARGET_DIR = Join-Path $root 'target/c2-quick'
@@ -24,7 +22,7 @@ try {
     $env:CARGO_TARGET_DIR = Join-Path $root 'target/c2'
     $metadata = cargo metadata @options --filter-platform $target --format-version 1 --manifest-path desktop/native/Cargo.toml
     if ($LASTEXITCODE) { throw 'Cannot resolve GPUI renderer' }
-    $renderer = ($metadata | ConvertFrom-Json -AsHashtable).packages | Where-Object {
+    $renderer = ($metadata | ConvertFrom-Json).packages | Where-Object {
         $_.name -eq 'gpui_renderer_d3d11' -and $_.version -eq '0.3.0'
     }
     if (!$renderer) { throw 'Update the shader recipe before changing GPUI versions' }
@@ -49,9 +47,17 @@ try {
     }
     git -c core.autocrlf=false apply --directory=$relative --ignore-space-change desktop/native/gpui-0.3.0.patch
     if ($LASTEXITCODE) { throw 'GPUI 0.3.0 renderer patch failed' }
-    $paths = 'paths=[' + (ConvertTo-Json -Compress $local.Replace('\','/')) + ']'
+    $quoted = ConvertTo-Json -Compress $local.Replace('\','/')
+    # Windows PowerShell 5.1 strips embedded quotes when passing arguments
+    # to native commands; pre-escape them so cargo receives valid TOML.
+    if ($PSVersionTable.PSVersion.Major -lt 7) { $quoted = $quoted.Replace('"','\"') }
+    $paths = 'paths=[' + $quoted + ']'
     cargo build --release @options --config $paths --manifest-path desktop/native/Cargo.toml
     if ($LASTEXITCODE) { throw 'GPUI build failed' }
+    if ($Test) {
+        cargo test @options --config $paths --manifest-path desktop/native/Cargo.toml
+        if ($LASTEXITCODE) { throw 'GPUI tests failed' }
+    }
     if ($ChatOnly) {
         Get-Item "$env:CARGO_TARGET_DIR/release/chaobot-native.exe" | Select-Object FullName,Length
         return
@@ -59,9 +65,9 @@ try {
     $out = Join-Path $root 'target/native-bundle'
     New-Item -ItemType Directory -Force -Path $out | Out-Null
     Copy-Item -LiteralPath target/release/chaobot-desktop.exe -Destination "$out/ChaoBot.exe"
-    Copy-Item -LiteralPath target/release/WebView2Loader.dll,target/c2-quick/release/chaobot-quick.exe,target/c2/release/chaobot-native.exe -Destination $out
+    Copy-Item -LiteralPath target/c2-quick/release/chaobot-quick.exe,target/c2/release/chaobot-native.exe -Destination $out
     Copy-Item -LiteralPath "$local/LICENSE-APACHE" -Destination "$out/GPUI-LICENSE-APACHE.txt"
-    Copy-Item -LiteralPath desktop/native/README.md,desktop/native/assets/LUCIDE-LICENSE.txt -Destination $out
+    Copy-Item -LiteralPath LICENSE-APACHE,LICENSE-MIT,NOTICE,desktop/native/README.md,desktop/native/assets/LUCIDE-LICENSE.txt -Destination $out
     Get-ChildItem -LiteralPath $out | Select-Object Name,Length
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget

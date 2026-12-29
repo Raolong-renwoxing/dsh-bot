@@ -171,13 +171,13 @@ fn never_follows_redirects_or_confirms_malformed_receipts() {
         reply(&mut read_request(&listener), r#"{"ok":"true"}"#);
         reply(&mut read_request(&listener), r#"{"ok":true}"#);
     });
-    assert!(client::submit(port, "chaobot", DRAFT_TEXT).is_err());
+    assert!(delivery::submit(port, "chaobot", DRAFT_TEXT).is_err());
     target.set_nonblocking(true).unwrap();
     assert_eq!(
         target.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    assert!(client::submit(port, "chaobot", DRAFT_TEXT).is_err());
-    assert!(client::submit(port, "chaobot", DRAFT_TEXT).is_ok());
+    assert!(delivery::submit(port, "chaobot", DRAFT_TEXT).is_err());
+    assert!(delivery::submit(port, "chaobot", DRAFT_TEXT).is_ok());
     server.join().unwrap();
 }
