@@ -9,10 +9,9 @@ use windows_sys::Win32::{
 };
 
 pub fn enabled() -> bool {
-    std::env::args_os()
-        .nth(1)
-        .is_some_and(|a| a == "--data-dir")
-        && std::env::args_os().nth(3).is_some_and(|a| a == "--probe")
+    let args = crate::instance::window_args();
+    args.first().is_some_and(|a| a == "--data-dir")
+        && args.get(2).is_some_and(|a| a == "--probe")
 }
 
 pub fn ready(hwnd: HWND, rows: usize) {

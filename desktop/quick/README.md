@@ -4,12 +4,12 @@
 
 ## 运行
 
-将新版 ChaoBot.exe 和 chaobot-quick.exe 放到同一目录。打开 chaobot-quick.exe 或从托盘选择“快捷输入”。准备发送时，由同目录 ChaoBot.exe 启动或确认后台。旧版后台或其他程序占用 8787 端口时先保留草稿，不自动切换到其他程序。
+从托盘选择**快捷输入**。准备发送时，ChaoBot 会启动或确认后台。旧版后台或其他程序占用 8787 端口时先保留草稿，不自动切换到其他程序。
 
-也可在仓库根目录按[原生窗口构建说明](../README.md)生成整个便携包，随后运行以下命令。
+也可在仓库根目录按[原生窗口构建说明](../README.md)生成可执行文件，随后运行以下命令。
 
 ~~~powershell
-./target/native-bundle/chaobot-quick.exe
+./target/ChaoBot.exe --quick
 ~~~
 
 按 Enter 换行，Ctrl+A 全选。点击“发送”或按 Ctrl+Enter 提交到主管家。检测到输入法还在组词时不提交。发送期间编辑框只读。

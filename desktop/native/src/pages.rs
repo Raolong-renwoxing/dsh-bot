@@ -46,7 +46,7 @@ impl RenderOnce for CopyButton {
             el = el.child(if copied { "已复制" } else { label });
         }
         el.on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            if !crate::selection::copy_text(cx, &text) { return; }
             let now = std::time::Instant::now();
             state.update(cx, |stamp, cx| {
                 *stamp = Some(now);
@@ -84,13 +84,25 @@ pub fn approval(
     edit: std::rc::Rc<crate::input::Input>,
     busy: bool,
 ) -> AnyElement {
-    let pending = a.status == "pending";
-    let (status_text, status_color, status_bg, border) = match a.status.as_str() {
-        "pending" => ("本机待审批", t.amber, t.amber_bg(), t.amber_border()),
-        "approved" => ("已同意放行", t.green, t.green_bg(), t.green_border()),
-        _ => ("已拒绝拦截", t.muted, t.hover, t.line),
-    };
-    let panel_bg = if pending { t.amber_bg() } else if a.status == "approved" { t.green_bg() } else { t.hover };
+    if a.status != "pending" {
+        let (result, color) = match (a.status.as_str(), a.execution.as_deref()) {
+            ("approved", Some("running")) => ("已同意，执行中", t.mist()),
+            ("approved", Some("succeeded")) => ("执行成功", t.green),
+            ("approved", Some("failed")) => ("执行失败，请核对实际变更", t.red),
+            ("approved", Some("unknown")) => ("结果待核对，未自动重试", t.amber),
+            ("approved", _) => ("已同意", t.green),
+            ("rejected", _) => ("已拒绝，未执行", t.muted),
+            _ => ("请核对审批状态", t.amber),
+        };
+        let note = a.note.as_deref().unwrap_or(note);
+        return row().w_full().flex_wrap().gap(px(8.))
+            .child(icon("shield-alert",14.,color))
+            .child(label(a.action_label.clone(),12.5,t.body()))
+            .child(label(result,12.5,color))
+            .when(!note.is_empty(),|r| r.child(label(note.to_string(),12.,t.muted)))
+            .into_any_element();
+    }
+    let (status_text, status_color, status_bg, border) = ("需要确认", t.amber, t.amber_bg(), t.amber_border());
     let mut panel = col()
         .w_full()
         .mt(px(10.))
@@ -99,7 +111,7 @@ pub fn approval(
         .rounded(px(12.))
         .border_1()
         .border_color(rgb(border))
-        .bg(rgb(panel_bg));
+        .bg(rgb(status_bg));
 
     let task = a.task.clone();
     let jump_entity = entity.clone();
@@ -107,35 +119,21 @@ pub fn approval(
         .child(chip(
             format!("{status_text} · {}", a.action_label),
             status_color,
-            if pending { t.card } else { status_bg },
+            t.glass_strong(),
             12.,
-        ).border_1().border_color(rgb(border)))
-        .child(chip(format!("{} · DSH 桌面端", a.task), t.violet, t.hover, 11.5).font_family("Consolas"));
-    if pending {
+        ).border_1().border_color(rgb(border)));
+    if a.task != "chaobot" {
         top_left = top_left.child(
-            button(format!("{key}-jump"), t)
-                .h(px(26.))
-                .px(px(4.))
-                .text_color(rgb(t.muted))
-                .child("进入任务会话")
+            button(format!("{key}-jump"), t).h(px(26.)).px(px(4.))
+                .text_color(rgb(t.muted)).child("进入任务")
                 .on_click(move |_, window, cx| {
                     jump_entity.update(cx, |this, cx| {
-                        this.execute(
-                            Command::Session(task.clone(), String::new()),
-                            false,
-                            window,
-                            cx,
-                        )
+                        this.execute(Command::Session(task.clone(), String::new()), false, window, cx)
                     })
                 }),
         );
     }
-    let shown_at = if pending {
-        a.created_at.as_deref().unwrap_or_default()
-    } else {
-        a.decided_at.as_deref().or(a.created_at.as_deref()).unwrap_or_default()
-    };
-    let time = clock(shown_at);
+    let time = clock(a.created_at.as_deref().unwrap_or_default());
     let mut header = row().w_full().flex_wrap().items_center().justify_between().gap(px(8.)).child(top_left);
     if !time.is_empty() {
         header = header.child(label(time, 11.5, t.dim).font_family("Consolas"));
@@ -158,148 +156,129 @@ pub fn approval(
     panel = panel.child(detail);
     panel = panel.child(label(a.impact_summary.clone(), 13., t.body()).line_height(px(21.)));
 
-    if pending {
-        let note_box = if editing {
-            let edit_place = edit.clone();
-            let finish_entity = entity.clone();
-            div()
-                .id(format!("note-editing-{}", a.id))
-                .w_full()
-                .h(px(36.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(t.amber))
-                .bg(rgb(t.input()))
-                .on_mouse_down_out(move |_, _, cx| {
-                    finish_entity.update(cx, |this, cx| {
-                        this.finish_note();
-                        cx.notify();
-                    });
-                })
-                .child(
-                    canvas(|_, _, _| (), move |bounds, _, window, _| {
-                        edit_place.place(
-                            bounds,
-                            window.scale_factor(),
-                            t.ink,
-                            t.input(),
-                            "可选备注（记入本地审计日志，留空直接决定）",
-                        );
-                    })
-                    .w_full()
-                    .h(px(22.)),
-                )
-        } else {
-            let note_id = a.id.clone();
-            let note_entity = entity.clone();
-            let text: SharedString = if note.is_empty() {
-                "可选备注（记入本地审计日志，留空直接决定）".into()
-            } else {
-                note.to_owned().into()
-            };
-            row()
-                .id(format!("note-{}", a.id))
-                .w_full()
-                .h(px(36.))
-                .px(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(t.line))
-                .bg(rgb(t.input()))
-                .cursor_text()
-                .hover(move |style| style.border_color(rgb(t.amber_border())))
-                .child(label(text, 12.5, if note.is_empty() { t.dim } else { t.ink }))
-                .on_click(move |_, _, cx| {
-                    note_entity.update(cx, |this, cx| this.edit_note(note_id.clone(), cx));
-                })
-        };
-        panel = panel.child(note_box);
-
-        let reject_id = a.id.clone();
-        let reject_entity = entity.clone();
-        let reject_btn = button(format!("{key}-reject"), t)
-            .flex_1()
-            .h(px(40.))
-            .justify_center()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(t.line))
-            .bg(rgb(t.card))
-            .text_color(rgb(t.ink))
-            .when(busy, |b| b.opacity(0.55))
-            .child(icon("x", 16., t.ink))
-            .child(if busy { "处理中…" } else { "拒绝" })
-            .on_click(move |_, window, cx| {
-                reject_entity.update(cx, |this, cx| {
-                    if this.busy {
-                        return;
-                    }
-                    this.execute(
-                        Command::Decide(reject_id.clone(), "rejected"),
-                        false,
-                        window,
-                        cx,
-                    )
-                })
-            });
-        let approve_id = a.id.clone();
-        let approve_entity = entity.clone();
-        let approve_btn = button(format!("{key}-approve"), t)
-            .flex_1()
-            .h(px(40.))
-            .justify_center()
+    let note_box = if editing {
+        let edit_place = edit.clone();
+        let finish_entity = entity.clone();
+        div()
+            .id(format!("note-editing-{}", a.id))
+            .w_full()
+            .h(px(36.))
+            .px(px(10.))
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(t.amber))
-            .bg(rgb(t.amber_solid()))
-            .text_color(rgb(0x17130d))
-            .hover(move |style| style.bg(rgb(t.amber)).text_color(rgb(0x17130d)))
-            .when(busy, |b| b.opacity(0.55))
-            .child(icon("check", 16., 0x17130d))
-            .child(if busy { "处理中…" } else { "同意执行" })
-            .on_click(move |_, window, cx| {
-                approve_entity.update(cx, |this, cx| {
-                    if this.busy {
-                        return;
-                    }
-                    this.execute(
-                        Command::Decide(approve_id.clone(), "approved"),
-                        false,
-                        window,
-                        cx,
-                    )
+            .bg(rgb(t.input()))
+            .on_mouse_down_out(move |_, _, cx| {
+                finish_entity.update(cx, |this, cx| {
+                    this.finish_note();
+                    cx.notify();
+                });
+            })
+            .child(
+                canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    edit_place.place(
+                        bounds,
+                        window.scale_factor(),
+                        t,
+                        t.input(),
+                        "可选备注（记入本地审计日志，留空直接决定）",
+                    );
                 })
-            });
-        panel = panel.child(row().w_full().gap(px(10.)).child(reject_btn).child(approve_btn));
+                .w_full()
+                .h(px(22.)),
+            )
     } else {
-        let status_line = if a.status == "approved" {
-            match a.execution.as_deref() {
-                Some("running") => "已同意，正在执行本机命令".to_string(),
-                Some("succeeded") => "已同意，命令已成功执行".to_string(),
-                Some("failed") => "已同意，命令执行失败，请核对实际变更".to_string(),
-                Some("unknown") => "已同意，执行结果未知，请核对工作区。未自动重试".to_string(),
-                _ => "已同意，请查看原会话中的执行结果".to_string(),
-            }
+        let note_id = a.id.clone();
+        let note_entity = entity.clone();
+        let text: SharedString = if note.is_empty() {
+            "可选备注（记入本地审计日志，留空直接决定）".into()
         } else {
-            "已拒绝该高风险操作，未执行外部变更".to_string()
+            note.to_owned().into()
         };
-        let mut footer = row().w_full().flex_wrap().gap(px(10.)).items_center().border_t_1().border_color(rgb(t.line)).pt(px(10.))
-            .child(icon(if a.status == "approved" { "circle-check" } else { "x" }, 14., status_color))
-            .child(label(status_line, 12.5, status_color).font_weight(FontWeight::MEDIUM));
-        let decided_note = a.note.as_deref().unwrap_or(note);
-        if !decided_note.is_empty() {
-            footer = footer.child(label(format!("备注：{decided_note}"), 11.5, t.dim));
-        }
-        panel = panel.child(footer);
-    }
+        row()
+            .id(format!("note-{}", a.id))
+            .w_full()
+            .h(px(36.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.input()))
+            .cursor_text()
+            .hover(move |style| style.border_color(rgb(t.amber_border())))
+            .child(label(text, 12.5, if note.is_empty() { t.dim } else { t.ink }))
+            .on_click(move |_, _, cx| {
+                note_entity.update(cx, |this, cx| this.edit_note(note_id.clone(), cx));
+            })
+    };
+    panel = panel.child(note_box);
+
+    let reject_id = a.id.clone();
+    let reject_entity = entity.clone();
+    let reject_btn = button_base(format!("{key}-reject"), t)
+        .flex_1()
+        .h(px(40.))
+        .justify_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(t.line))
+        .bg(rgb(t.paper))
+        .text_color(rgb(t.ink))
+        .when(!busy, |b| b.hover(move |s| s.bg(rgb(t.red_bg())).border_color(rgb(t.red_border()))))
+        .when(busy, |b| b.opacity(0.55).cursor_default())
+        .child(icon("x", 16., t.ink))
+        .child(if busy { "处理中…" } else { "拒绝" })
+        .on_click(move |_, window, cx| {
+            reject_entity.update(cx, |this, cx| {
+                if this.busy {
+                    return;
+                }
+                this.execute(
+                    Command::Decide(reject_id.clone(), "rejected"),
+                    false,
+                    window,
+                    cx,
+                )
+            })
+        });
+    let approve_id = a.id.clone();
+    let approve_entity = entity.clone();
+    let approve_btn = button_base(format!("{key}-approve"), t)
+        .flex_1()
+        .h(px(40.))
+        .justify_center()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(t.amber_border()))
+        .bg(rgb(t.amber_solid()))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.approval_ink()))
+        .when(!busy, |b| b.hover(move |s| s.border_color(rgb(t.amber)).shadow_sm()))
+        .when(busy, |b| b.opacity(0.55).cursor_default())
+        .child(icon("check", 16., t.approval_ink()))
+        .child(if busy { "处理中…" } else { "同意执行" })
+        .on_click(move |_, window, cx| {
+            approve_entity.update(cx, |this, cx| {
+                if this.busy {
+                    return;
+                }
+                this.execute(
+                    Command::Decide(approve_id.clone(), "approved"),
+                    false,
+                    window,
+                    cx,
+                )
+            })
+        });
+    panel = panel.child(row().w_full().gap(px(10.)).child(reject_btn).child(approve_btn));
     let state_key=format!("approval-state-{}-{}-{}",a.id,a.status,a.execution.as_deref().unwrap_or(""));
-    panel.with_animation(state_key,Animation::new(std::time::Duration::from_millis(210)).with_easing(ease_out_quint()),
-        |el,delta|el.opacity(0.68+0.32*delta).mt(px(10.+(1.-delta)*4.))).into_any_element()
+    panel.with_animation(state_key,Animation::new(std::time::Duration::from_millis(150)).with_easing(ease_out_quint()),
+        |el,delta|el.opacity(0.65+0.35*delta)).into_any_element()
 }
 
 pub fn task_card(
     task: &Task,
+    owner: Option<&str>,
     t: Theme,
     entity: Entity<Chat>,
     key: String,
@@ -341,11 +320,11 @@ pub fn task_card(
         "waiting_input" => "等待回答：可在企微原聊天或 DSH 桌面端直接回复".to_string(),
         _ => {
             if !task.last_output_preview.is_empty() {
-                task.last_output_preview.clone()
+                crate::history::visible_reply(&task.last_output_preview)
             } else if let Some(diff) = task.diff_summary.as_ref().filter(|d| !d.is_empty()) {
                 diff.clone()
             } else {
-                task.repo_root.clone()
+                owner.unwrap_or(&task.repo_root).to_string()
             }
         }
     };
@@ -374,16 +353,16 @@ pub fn task_card(
         .rounded(px(12.))
         .border_1()
         .border_color(rgb(t.line))
-        .bg(rgb(t.card))
+        .bg(rgb(t.glass_strong()))
         .cursor_pointer()
-        .hover(move |style| style.bg(rgb(t.hover)).border_color(rgb(t.line)))
+        .hover(move |style| style.bg(rgb(t.hover)).border_color(rgb(t.bubble_border())))
         .child(avatar(true, 28., t))
         .child(
             col().min_w_0().flex_1().gap(px(4.))
                 .child(
                     row().gap(px(8.)).flex_wrap().items_center()
                         .child(label(task.title.clone(), 14., t.ink).font_weight(FontWeight::MEDIUM))
-                        .child(chip(format!("{} · {}", task.project_name, task.id), t.violet, t.hover, 11.).font_family("Consolas")),
+                        .child(chip(format!("{} · {}", owner.map(crate::workspaces::leaf).unwrap_or(&task.project_name), task.id), t.violet, t.accent_bg(), 11.).font_family("Consolas")),
                 )
                 .child(label(subtitle, 12., t.muted).min_w_0())
                 .when(has_meta, |col| col.child(meta)),
@@ -419,14 +398,14 @@ impl Chat{
             .pl(px(11.)).pr(px(if suffix.is_some() { 5. } else { 11. })).gap(px(6.))
             .rounded(px(8.)).bg(rgb(t.paper)).border_1().overflow_hidden()
             .border_color(rgb(if editing { t.accent } else { t.line }))
-            .hover(move |s| s.border_color(rgb(t.accent)));
+            .when(!editing, |field| field.hover(move |s| s.border_color(rgb(t.bubble_border()))));
         if editing {
             let edit = self.edit.clone();
             frame = frame.on_mouse_down_out(cx.listener(|this, _, _, cx| this.accept_field(cx)))
                 .child(canvas(|_, _, _| (), move |bounds, _, w, _| {
                     let clip = w.content_mask().bounds;
                     if bounds.top() >= clip.top() && bounds.bottom() <= clip.bottom() {
-                        edit.place(bounds, w.scale_factor(), t.ink, t.paper, &hint);
+                        edit.place(bounds, w.scale_factor(), t, t.paper, &hint);
                     } else {
                         edit.visible(false);
                     }
@@ -443,7 +422,7 @@ impl Chat{
     }
     fn single_edit(&self,hint:String)->Div{
         let t=self.theme;let edit=self.edit.clone();
-        div().flex_1().min_w_0().h(px(24.)).child(canvas(|_,_,_|(),move|bounds,_,w,_|edit.place(bounds,w.scale_factor(),t.ink,t.glass,&hint)).size_full())
+        div().flex_1().min_w_0().h(px(24.)).child(canvas(|_,_,_|(),move|bounds,_,w,_|edit.place(bounds,w.scale_factor(),t,t.glass,&hint)).size_full())
     }
     pub fn layer(&self,layer:&Overlay,cx:&mut Context<Self>)->Div{
         let t=self.theme;
@@ -461,21 +440,19 @@ impl Chat{
                     let first=group!=item.0;group=item.0;
                     let selected=i==self.selected;
                     let image=if matches!(item.1,"whale"|"penguin"){avatar(item.1=="penguin",28.,t)}
-                        else{row().size(px(28.)).flex_shrink_0().bg(rgb(t.card)).rounded(px(7.)).justify_center().child(icon(item.1,15.,t.muted))};
+                        else{row().size(px(28.)).flex_shrink_0().bg(rgb(if selected{t.glass_strong()}else{t.card})).rounded(px(7.)).justify_center().child(icon(item.1,15.,if selected{t.accent}else{t.muted}))};
                     choices=choices.child(col().flex_shrink_0().when(first,|c|c.child(label(item.0,11.5,t.dim).font_weight(FontWeight::MEDIUM).pl(px(10.)).pt(px(10.)).pb(px(4.)))).child(
                         row().id(("choice",i)).gap(px(12.)).min_h(px(40.)).py(px(6.)).px(px(10.)).rounded(px(8.)).cursor_pointer()
                             .when(selected,|b|b.bg(rgb(t.active))).when(!selected,|b|b.hover(move|s|s.bg(rgb(t.hover))))
-                            .child(image).child(col().min_w_0().flex_1().child(label(item.2,13.5,t.ink).font_weight(FontWeight::MEDIUM).truncate()).child(label(item.3,12.,t.dim).truncate()))
-                            // Repainting a scrolled list under a stationary pointer must not
-                            // override the selection made with the arrow keys.
-                            .on_mouse_move(cx.listener(move|this,_,_,cx|{if this.selected!=i{this.selected=i;cx.notify();}}))
+                            .child(image).child(col().min_w_0().flex_1().child(label(item.2,13.5,if selected{t.accent}else{t.ink}).font_weight(FontWeight::MEDIUM).truncate()).child(label(item.3,12.,t.muted).truncate()))
                             .on_click(cx.listener(move|this,_,w,cx|this.execute(item.4.clone(),false,w,cx)))));
                 }
                 let scroll = self.menu_scroll.clone();
                 panel=panel.child(row().h(px(48.)).flex_shrink_0().gap_3().px_4().border_b_1().border_color(rgb(t.line))
-                    .child(icon("search",16.,t.muted))
+                    .child(icon("search",16.,t.accent))
                     .child(self.single_edit("搜索会话、选择工作区新建，或打开设置…".into()))
                     .child(row().id("search-cancel").h(px(22.)).px(px(6.)).rounded(px(5.)).border_1().border_color(rgb(t.line)).bg(rgb(t.card)).cursor_pointer()
+                        .hover(move|s|s.bg(rgb(t.hover)).border_color(rgb(t.bubble_border())))
                         .child(label("ESC",10.5,t.dim).font_family("Consolas"))
                         .on_click(cx.listener(|this,_,_,cx|this.close(cx)))))
                     .child(choices.scrollbar_with(&self.menu_scroll,t))
@@ -492,12 +469,12 @@ impl Chat{
             Overlay::Confirm(text,command)=>{
                 let cmd=command.clone();
                 panel=panel.p_4().gap_4().child(div().id("confirm-content").max_h(px(260.)).child(label(text.clone(),14.,t.ink)).scrollbar(t))
-                    .child(row().gap_2().justify_end().child(cancel(cx)).child(button("confirm",t).bg(rgb(t.red)).text_color(rgb(t.paper)).child("确认操作").on_click(cx.listener(move|this,_,w,cx|this.execute(cmd.clone(),true,w,cx)))));
+                    .child(row().gap_2().justify_end().child(cancel(cx)).child(button_base("confirm",t).bg(rgb(t.red)).text_color(rgb(t.paper)).hover(|s|s.shadow_sm()).child("确认操作").on_click(cx.listener(move|this,_,w,cx|this.execute(cmd.clone(),true,w,cx)))));
             }
-            Overlay::Options=>panel=panel.p_4().gap_3().child(self.option_list(cx)).child(button("close-opts",t).child("完成").bg(rgb(t.card)).on_click(cx.listener(|this,_,_,cx|this.close(cx)))),
+            Overlay::Options=>panel=panel.p_4().gap_3().child(self.option_list(cx)).child(button_base("close-opts",t).child("完成").bg(rgb(t.accent)).text_color(rgb(t.fg)).hover(move|s|s.bg(rgb(t.action_hover()))).on_click(cx.listener(|this,_,_,cx|this.close(cx)))),
         }
         col().absolute().inset_0().occlude().items_center().when(matches!(layer,Overlay::Search),|el|el.pt(relative(0.064))).when(!matches!(layer,Overlay::Search),|el|el.justify_center())
-            .child(div().id("dismiss").absolute().inset_0().bg(rgba(0x00000090)).on_click(cx.listener(|this,_,_,cx|this.close(cx))))
+            .child(div().id("dismiss").absolute().inset_0().bg(t.scrim()).on_click(cx.listener(|this,_,_,cx|this.close(cx))))
             .child(animated("layer",panel))
     }
     fn option_list(&self,cx:&mut Context<Self>)->AnyElement{
@@ -520,7 +497,10 @@ impl Chat{
             opts.insert(0,("跟随会话".into(),Value::Null));
             for (i,(name,value)) in opts.into_iter().enumerate(){
                 let active=if key=="model"{self.options["model"]==value["model"]&&self.options["provider"]==value["provider"]}else{self.options[key]==value};
-                choices=choices.child(button(format!("{key}-{i}"),t).child(name).when(active,|b|b.bg(rgb(t.active)).text_color(rgb(t.accent))).on_click(cx.listener(move|this,_,_,cx|{
+                let choice=button_base(format!("{key}-{i}"),t).child(name)
+                    .when(active,|b|b.bg(rgb(t.active)).text_color(rgb(t.accent)))
+                    .when(!active,|b|b.hover(move|s|s.bg(rgb(t.hover)).text_color(rgb(t.ink))));
+                choices=choices.child(choice.on_click(cx.listener(move|this,_,_,cx|{
                     if this.options.is_null(){this.options=json!({});}
                     if key=="model"{
                         this.options["model"]=value["model"].clone();this.options["provider"]=value["provider"].clone();this.options["reasoningEffort"]=Value::Null;
@@ -537,7 +517,7 @@ impl Chat{
         let pending: Vec<_> = self.approvals.values().filter(|a| a.status == "pending").collect();
         let pending_ids: std::collections::HashSet<&str> =
             pending.iter().map(|a| a.task.as_str()).collect();
-        let tasks: Vec<_> = self.tasks.iter().filter(|task| !task.archived).collect();
+        let tasks: Vec<_> = self.tasks.iter().filter(|task| !task.archived && !self.dsh_archived(task)).collect();
         let latency = self.health["services"]
             .as_array()
             .into_iter()
@@ -560,7 +540,7 @@ impl Chat{
             for (title, value, color, mono) in group {
                 line = line.child(
                     col().flex_1().min_w_0().px(px(14.)).py(px(12.)).rounded(px(12.))
-                        .border_1().border_color(rgb(t.line)).bg(rgb(t.card))
+                        .border_1().border_color(rgb(t.line)).bg(rgb(t.glass_strong()))
                         .child(
                             label(value.clone(), 22., *color)
                                 .font_weight(FontWeight::MEDIUM)
@@ -657,6 +637,7 @@ impl Chat{
         for task in tasks {
             task_section = task_section.child(task_card(
                 task,
+                self.task_owner(task),
                 t,
                 cx.entity(),
                 format!("today-{}", task.id),
@@ -722,7 +703,14 @@ impl Chat{
         let t=self.theme;
         let active=self.active();
         let dsh_session=self.session.strip_prefix("dsh:").and_then(|id|self.sessions.iter().find(|session|session["id"].as_str()==Some(id)));
-        let name=active.map(|a|a.title.as_str()).or_else(||dsh_session.map(|s|field(s,"title"))).unwrap_or("新会话");
+        let owner=active.and_then(|a|self.task_owner(a));
+        let name=active.map(|a|a.title.as_str()).or_else(||dsh_session.map(|s|field(s,"title"))).unwrap_or_else(||{
+            match self.session.strip_prefix("dsh:") {
+                Some(id) if crate::workspaces::archived(&self.bridge,id)=>"已归档会话",
+                Some(_)=>"DSH 会话",
+                None=>"新会话",
+            }
+        });
         let mut title_line=row().min_w_0().gap(px(8.)).flex_wrap().items_center().overflow_hidden()
             .child(label(name.to_string(),14.5,t.ink).font_weight(FontWeight::MEDIUM).min_w_0().truncate());
         if let Some(task)=active{
@@ -735,7 +723,7 @@ impl Chat{
                 format!("task-status-{}-{status}",task.id),Animation::new(std::time::Duration::from_millis(200)).with_easing(ease_out_quint()),
                 |el,delta|el.opacity(0.52+0.48*delta).relative().top(px((1.-delta)*2.)));
             title_line=title_line
-                .child(chip(task.project_name.clone(),t.violet,t.hover,11.).font_family("Consolas"))
+                .child(chip(owner.map(crate::workspaces::leaf).unwrap_or(&task.project_name).to_owned(),t.violet,t.hover,11.))
                 .child(status_chip);
         }else if let Some(session)=dsh_session{
             let permission=field(session,"permissionPreset");
@@ -750,7 +738,8 @@ impl Chat{
         }
         let mut path_line=row().min_w_0().gap(px(8.)).items_center().overflow_hidden();
         if let Some(task)=active{
-            let path=if task.working_dir.is_empty(){task.repo_root.clone()}else{task.working_dir.clone()};
+            let path=task.worktree_path.as_deref().or(owner).unwrap_or(
+                if task.working_dir.is_empty(){&task.repo_root}else{&task.working_dir}).to_owned();
             path_line=path_line.child(label(path,11.5,t.dim).font_family("Consolas").min_w_0().truncate().text_ellipsis_middle());
             if let Some(branch)=task.branch_name.as_ref().filter(|branch|!branch.is_empty()){
                 path_line=path_line.child(row().flex_shrink_0().gap(px(4.)).items_center()
@@ -773,8 +762,8 @@ impl Chat{
             if tab=="会话记录"&&native.is_none()||active.is_none()&&tab!="会话记录"{continue;}
             let id=if tab=="会话记录"{native.unwrap_or_default().to_string()}else{self.session.clone()};
             let selected=self.tab==tab;
-            tabs=tabs.child(button(("worker-subview",index),t).h(px(26.)).px(px(8.)).rounded_full().gap(px(4.))
-                .when(selected,|button|button.bg(rgb(t.active)).text_color(rgb(t.ink)))
+            tabs=tabs.child(button_base(("worker-subview",index),t).h(px(26.)).px(px(8.)).rounded_full().gap(px(4.))
+                .when(selected,|button|button.bg(rgb(t.active)).text_color(rgb(t.accent)).font_weight(FontWeight::MEDIUM))
                 .when(!selected,|button|button.hover(move|style|style.bg(rgb(t.hover)).text_color(rgb(t.ink))))
                 .child(icon(match tab{"对话"=>"message-circle","变更"=>"file-diff","终端"=>"terminal",_=>"clipboard-check"},13.,if selected{t.accent}else{t.muted}))
                 .child(tab)
@@ -790,7 +779,7 @@ impl Chat{
             let tracking=task.dsh_receipt.as_ref().is_some_and(|v|v["reconciling"]==true);
             let mut commands:Vec<(&str,&str,&str)>=Vec::new();
             if task.needs_review{commands.push(("acknowledge","check","已核对"))}
-            if !local && !task.archived && !task.needs_review && ap.is_none(){
+            if !local && !task.archived && !self.dsh_archived(task) && !task.needs_review && ap.is_none(){
                 match task.status.as_str(){
                     "paused"=>commands.push(("resume","play","重新执行")),
                     "cancelled"|"failed"=>commands.push(("retry","rotate-ccw","重试")),
@@ -821,34 +810,32 @@ impl Chat{
         let Some(task)=self.active() else{return div().into_any_element()};
         let local_approval=self.approvals.values().find(|a|a.task==task.id&&a.status=="pending");
         let tracking=task.dsh_receipt.as_ref().is_some_and(|receipt|receipt["reconciling"]==true);
-        let proof=task.dsh_receipt.as_ref().and_then(|receipt|receipt.get("proof")).filter(|proof|!proof.is_null());
         let mut cues=col().id("task-cues").w_full().flex_shrink_0().gap(px(10.)).pb(px(10.));
         if tracking&&task.status=="running"{
             cues=cues.child(col().w_full().gap(px(4.)).p(px(12.)).rounded(px(12.)).bg(rgb(t.card)).border_1().border_color(rgb(t.line))
-                .child(label(task.last_output_preview.clone(),13.,t.body()))
+                .child(label("正在核对原任务的执行结果",13.,t.body()))
                 .child(label("自动核对期间不会重发指令。停止核对只会停止本机跟踪。",11.5,t.dim)));
-        }
-        if let Some(proof)=proof{
-            let first=proof["firstTurn"].as_u64().unwrap_or(0);
-            let final_turn=proof["finalTurn"].as_u64().unwrap_or(first);
-            let turns=if first==final_turn{format!("{first}")}else{format!("{first}–{final_turn}")};
-            cues=cues.child(label(format!(
-                "DSH 已核对第 {turns} 轮 · 工具回执 {} 条 · 日志序号 {}–{}",
-                proof["toolResults"].as_u64().unwrap_or(0),
-                proof["requestSeq"].as_u64().unwrap_or(0),
-                proof["endSeq"].as_u64().unwrap_or(0),
-            ),11.5,t.dim));
         }
         if task.needs_review{
             let id=task.id.clone();
             let attempt=task.attempt_id.clone();
+            let recheck_id=task.id.clone();
+            let recheck_attempt=task.attempt_id.clone();
+            let can_recheck=task.dsh_receipt.as_ref().is_some_and(|receipt|{
+                receipt["proof"].is_null()
+                    && receipt["requestId"].as_str().is_some_and(|request|!request.is_empty())
+                    && receipt["sessionId"].as_str()==task.native_session_id.as_deref()
+            });
             let path=if task.working_dir.is_empty(){task.repo_root.as_str()}else{task.working_dir.as_str()};
             cues=cues.child(col().w_full().gap(px(8.)).p(px(14.)).rounded(px(14.)).border_1().border_color(rgb(t.amber_border())).bg(rgb(t.amber_bg()))
                 .child(label("执行结果待核对",13.5,t.amber).font_weight(FontWeight::BOLD))
                 .child(label(format!("请先核对原会话 {} 和工作区 {path} 的实际变更。确认后可手动指定后续步骤，不会自动重试。",
                     task.native_session_id.as_deref().unwrap_or("pending")),13.,t.body()).line_height(px(21.)))
-                .child(button("acknowledge",t).h(px(32.)).px(px(12.)).self_start().rounded(px(8.)).border_1().border_color(rgb(t.amber_border())).bg(rgb(t.card)).text_color(rgb(t.amber))
-                    .child("已核对，解除暂停").on_click(cx.listener(move|this,_,window,cx|this.execute(Command::Task(id.clone(),"acknowledge",attempt.clone()),false,window,cx)))));
+                .child(row().gap(px(8.)).flex_wrap().child(button("acknowledge",t).h(px(32.)).px(px(12.)).rounded(px(8.)).border_1().border_color(rgb(t.amber_border())).bg(rgb(t.card)).text_color(rgb(t.amber))
+                    .child("已核对，解除暂停").on_click(cx.listener(move|this,_,window,cx|this.execute(Command::Task(id.clone(),"acknowledge",attempt.clone()),false,window,cx))))
+                    .when(can_recheck,|actions|actions.child(button("recheck",t).h(px(32.)).px(px(12.)).rounded(px(8.)).border_1().border_color(rgb(t.mist())).bg(rgb(t.card)).text_color(rgb(t.mist()))
+                        .child(icon("refresh-cw",12.,t.mist())).child("重新核对结果")
+                        .on_click(cx.listener(move|this,_,window,cx|this.execute(Command::Task(recheck_id.clone(),"recheck",recheck_attempt.clone()),false,window,cx)))))));
         }
         if task.status=="waiting_approval"&&local_approval.is_none(){
             cues=cues.child(col().w_full().gap(px(8.)).p(px(14.)).rounded(px(14.)).border_1().border_color(rgb(t.amber_border())).bg(rgb(t.amber_bg()))
@@ -857,8 +844,7 @@ impl Chat{
                     .child(button("refresh-approval",t).h(px(28.)).px(px(10.)).rounded_full().border_1().border_color(rgb(t.amber_border()))
                         .bg(rgb(t.input())).text_color(rgb(t.amber)).child(icon("refresh-cw",12.,t.amber)).child("刷新状态")
                         .on_click(cx.listener(|this,_,window,cx|this.execute(Command::Refresh,false,window,cx)))))
-                .child(label(format!("{}。企微回复和此处输入均不会替代授权。",
-                    if task.last_output_preview.is_empty(){"请在 DSH 桌面端处理审批"}else{&task.last_output_preview}),12.5,t.body()).line_height(px(20.))));
+                .child(label("请在 DSH 核对请求。企微和这里的回复不会放行操作。",12.5,t.body()).line_height(px(20.))));
         }
         if task.status=="waiting_input"{
             cues=cues.child(col().w_full().gap(px(8.)).p(px(14.)).rounded(px(14.)).border_1().border_color(rgb(t.amber_border())).bg(rgb(t.amber_bg()))
@@ -876,12 +862,14 @@ impl Chat{
                 self.editing_note.as_deref()==Some(approval_item.id.as_str()),self.edit.clone(),self.busy,
             )).scrollbar(t));
         }
-        let has_delivery=task.status=="completed"&&(task.diff_summary.as_ref().is_some_and(|text|!text.is_empty())||!task.output_files.is_empty()||task.diff_patch.is_some());
+        let has_diff=task.diff_patch.as_ref().is_some_and(|text|!text.is_empty())||task.diff_deferred||task.diff_summary.as_ref().is_some_and(|text|!text.is_empty());
+        let has_delivery=task.status=="completed"&&(has_diff||!task.output_files.is_empty());
         if has_delivery{
             let diff_id=task.id.clone();
-            let preview=if !task.last_output_preview.is_empty(){task.last_output_preview.clone()}else{task.diff_summary.clone().unwrap_or_default()};
+            let preview=task.diff_summary.clone().filter(|s|!s.is_empty()).unwrap_or_else(||
+                if task.output_files.is_empty(){"工作区有变更".into()}else{format!("已生成 {} 个文件",task.output_files.len())});
             let mut buttons=row().flex_wrap().gap(px(6.));
-            if task.diff_patch.is_some()||task.diff_deferred||task.diff_summary.as_ref().is_some_and(|text|!text.is_empty()){
+            if has_diff{
                 buttons=buttons.child(button("delivery-diff",t).h(px(28.)).px(px(10.)).rounded_full().border_1().border_color(rgb(t.line)).bg(rgb(t.card)).text_color(rgb(t.muted))
                     .child(icon("file-diff",13.,t.muted)).child("查看变更")
                     .on_click(cx.listener(move|this,_,_,cx|this.load_detail("变更",&diff_id,cx))));
@@ -922,7 +910,7 @@ impl Chat{
             };
             cues=cues.child(col().w_full().gap(px(4.)).p(px(16.)).rounded(px(14.)).border_1().border_color(rgb(t.line)).bg(rgb(t.card)).items_center()
                 .child(label(task.title.clone(),14.,t.ink).font_weight(FontWeight::MEDIUM))
-                .child(label(empty_preview,12.5,t.muted)));
+                .child(label(crate::history::visible_reply(empty_preview),12.5,t.muted)));
         }
         cues.into_any_element()
     }
@@ -1023,6 +1011,8 @@ impl Chat{
                     let floor=total.saturating_sub(500);
                     if floor>0{panel=panel.child(label(format!("仅显示最近 500 条，共 {total} 条；复制可获取完整记录。"),11.5,t.amber));}
                     let mut messages=col().w_full().gap(px(18.)).pt(px(2.));
+                    let frame=self.selection.begin_frame();
+                    let selection=self.selection.clone();
                     for (index,(role,content,blocks)) in self.detail_messages.iter().enumerate().skip(floor){
                         let user=role=="user";
                         let role_label=if user{"你"}else if role=="assistant"{"DSH 桌面端"}else{"系统"};
@@ -1034,7 +1024,7 @@ impl Chat{
                         }else{
                             let mut body=col().w_full().min_w_0().gap(px(6.));
                             for (part,block) in blocks.iter().enumerate(){
-                                body=body.child(crate::prose::message_block(block,t,index*32+part));
+                                body=body.child(crate::prose::message_block(block,t,index*32+part,&format!("detail-{index}"),part,&selection,&self.focus,frame));
                             }
                             messages=messages.child(col().w_full().gap(px(5.)).child(label(role_label,11.5,t.dim)).child(body));
                         }
@@ -1043,7 +1033,8 @@ impl Chat{
                 }else if !self.detail.trim().is_empty(){
                     let blocks=crate::history::layout(&self.detail);
                     let mut body=col().w_full().gap(px(8.));
-                    for (part,block) in blocks.iter().enumerate(){body=body.child(crate::prose::message_block(block,t,part));}
+                    let frame=self.selection.begin_frame();
+                    for (part,block) in blocks.iter().enumerate(){body=body.child(crate::prose::message_block(block,t,part,"detail-current",part,&self.selection,&self.focus,frame));}
                     panel=panel.child(body);
                 }else{
                     panel=panel.child(col().w_full().items_center().py(px(42.)).child(label("这段 DSH 历史中暂无可显示的文字消息。",13.,t.dim)));

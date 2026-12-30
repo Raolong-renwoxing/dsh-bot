@@ -1,5 +1,12 @@
 use std::{env,fs,path::PathBuf};
 fn main(){
+    for path in ["chaobot.rc", "../resident/icon.ico", "../quick/quick.rc",
+                 "../../LICENSE-APACHE", "../../LICENSE-MIT", "../../NOTICE", "README.md"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    embed_resource::compile_for("chaobot.rc", ["chaobot-native"], embed_resource::NONE)
+        .manifest_required()
+        .unwrap();
     println!("cargo:rerun-if-changed=assets");
     let mut paths: Vec<_> = fs::read_dir("assets").unwrap().map(|f|f.unwrap().file_name().into_string().unwrap()).collect();
     paths.sort();

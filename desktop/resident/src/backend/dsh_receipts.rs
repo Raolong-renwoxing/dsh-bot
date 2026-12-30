@@ -129,9 +129,9 @@ impl Sample {
 
 enum Observation {
     Waiting(TaskStatus, &'static str),
-    Incomplete(&'static str),
+    Incomplete(String),
     Interrupted(u64),
-    Review(&'static str),
+    Review(String),
     Done(DshTurnOutcome, super::models::DshProof),
 }
 
@@ -186,7 +186,7 @@ impl Reader<'_> {
             ));
         }
         if state.cursor == -1 {
-            return Ok(Incomplete("DSH 会话尚无请求记录"));
+            return Ok(Incomplete("DSH 会话尚无请求记录".into()));
         }
         if interrupted == Some(state.cursor as u64) {
             return Ok(Interrupted(state.cursor as u64));
@@ -200,12 +200,12 @@ impl Reader<'_> {
                 .or_else(|| row["id"].as_str())
                 == Some(sid.as_str())
         }) else {
-            return Ok(Incomplete("DSH 会话列表缺少原会话"));
+            return Ok(Incomplete("DSH 会话列表缺少原会话".into()));
         };
         if activity::is_subagent_row(root)
             || !activity::session_cwd(root).is_some_and(|p| same_path(p, &task.working_dir))
         {
-            return Ok(Review("DSH 会话工作区或归属不匹配"));
+            return Ok(Review("DSH 会话工作区或归属不匹配".into()));
         }
         if root["running"].as_bool().ok_or("DSH 缺少运行状态")?
             || activity::has_running_descendants(&sessions, sid)?
@@ -286,7 +286,7 @@ async fn reconcile(owner: Weak<BackendState>, id: String, attempt: String) {
                 "等待连接 DSH，自动核对原请求。未重发指令。",
             )),
             Some(key) if !same_path(&key.home, &receipt.host_home) => {
-                Ok(Observation::Review("DSH 主目录已更换"))
+                Ok(Observation::Review("DSH 主目录已更换".into()))
             }
             Some(key) => {
                 let result = Reader {
@@ -314,7 +314,7 @@ async fn reconcile(owner: Weak<BackendState>, id: String, attempt: String) {
             let limit = if limit == 0 { 1800 } else { limit };
             if resume_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(limit)
             {
-                Ok(Observation::Review("DSH 未在等待期内恢复原轮次"))
+                Ok(Observation::Review("DSH 未在等待期内恢复原轮次".into()))
             } else {
                 observation
             }

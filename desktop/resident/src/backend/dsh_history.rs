@@ -23,28 +23,28 @@ impl Reader<'_> {
                 .read("session/events", json!({"request": request}))
                 .await?;
             let Some(more) = page["hasMore"].as_bool() else {
-                return Ok(Observation::Review("DSH 回执分页标记缺失"));
+                return Ok(Observation::Review("DSH 回执分页标记缺失".into()));
             };
             if page["cursor"] != cursor {
-                return Ok(Observation::Review("DSH 回执游标不一致"));
+                return Ok(Observation::Review("DSH 回执游标不一致".into()));
             }
             let Some(records) = page["records"].as_array_mut() else {
-                return Ok(Observation::Review("DSH 回执记录缺失"));
+                return Ok(Observation::Review("DSH 回执记录缺失".into()));
             };
             // maxMessages limits messages, not log entries.
             if records.is_empty() || events.len() + records.len() > 4096 {
-                return Ok(Observation::Review("DSH 回执为空或超过核对范围"));
+                return Ok(Observation::Review("DSH 回执为空或超过核对范围".into()));
             }
             for record in records.iter_mut().rev() {
                 let Some(event) = record.get_mut("event").map(Value::take) else {
-                    return Ok(Observation::Review("DSH 记录缺少事件"));
+                    return Ok(Observation::Review("DSH 记录缺少事件".into()));
                 };
                 if record["type"] != "event"
                     || before == 0
                     || event["seq"] != before - 1
                     || event["type"].as_str().is_none()
                 {
-                    return Ok(Observation::Review("DSH 回执乱序、重复或有缺口"));
+                    return Ok(Observation::Review("DSH 回执乱序、重复或有缺口".into()));
                 }
                 before -= 1;
                 if event["type"] == "user/message"
@@ -64,13 +64,13 @@ impl Reader<'_> {
             }
             if !more {
                 if before != 0 || matched {
-                    return Ok(Observation::Review("DSH 缺少完整的起始轮次"));
+                    return Ok(Observation::Review("DSH 缺少完整的起始轮次".into()));
                 }
-                return Ok(Observation::Incomplete("未找到与原请求匹配的 DSH 执行记录"));
+                return Ok(Observation::Incomplete("未找到与原请求匹配的 DSH 执行记录".into()));
             }
             request["beforeSeq"] = json!(before);
         }
-        Ok(Observation::Review("DSH 回执超过分页上限"))
+        Ok(Observation::Review("DSH 回执超过分页上限".into()))
     }
 }
 
@@ -85,7 +85,7 @@ fn validate(
     receipt: &DshReceipt,
     prompt: &str,
     cursor: u64,
-) -> Result<Observation, &'static str> {
+) -> Result<Observation, String> {
     let first = events[0]["data"]["turn"].as_u64().ok_or("DSH 缺少轮次号")?;
     let mut turn = first;
     let mut end = None;
@@ -110,7 +110,7 @@ fn validate(
                 || turn == u64::MAX
                 || Some(turn + 1) != data["turn"].as_u64()
             {
-                return Err("DSH 轮次不连续");
+                return Err("DSH 轮次不连续".into());
             }
             turn += 1;
             prior = end.take();
@@ -123,17 +123,21 @@ fn validate(
             "assistant/message" | "assistant/attempt" | "tool/call" | "tool/result" | "turn/end"
         ) && (end.is_some() || !admitted || data["turn"] != turn)
         {
-            return Err("DSH 回执与请求轮次不符");
+            return Err("DSH 回执与请求轮次不符".into());
         }
         match kind {
             "user/message" => {
                 if e["surfaceOp"] != "append" || end.is_some() {
-                    return Err("DSH 消息已改写或不属于当前轮次");
+                    return Err("DSH 消息已改写或不属于当前轮次".into());
                 }
                 let source = &data["source"];
-                match source["kind"].as_str() {
-                    Some("runtime-context") if source["rpcId"].is_null() => continue,
-                    Some("user")
+                let kind = source["kind"]
+                    .as_str()
+                    .ok_or("DSH 消息缺少来源或已改写")?;
+                let has_rpc = !source["rpcId"].is_null();
+                match kind {
+                    "runtime-context" if !has_rpc => continue,
+                    "user"
                         if !admitted
                             && prior.is_none()
                             && source["rpcId"] == receipt.request_id =>
@@ -143,34 +147,49 @@ fn validate(
                             || parts[0]["type"] != "text"
                             || parts[0]["text"] != prompt
                         {
-                            return Err("DSH 请求正文与本轮指令不符");
+                            return Err("DSH 请求正文与本轮指令不符".into());
                         }
                         request_seq = e["seq"].as_u64();
                     }
-                    Some("session-auto-resume")
-                        if !admitted
-                            && prior == Some(End::Interrupted)
-                            && source["rpcId"].is_null() => {}
-                    Some("subagent-settled" | "agent-message")
+                    "session-auto-resume" if !admitted && prior == Some(End::Interrupted) && !has_rpc => {}
+                    "subagent-settled" | "agent-message"
                         if request_seq.is_some()
                             && (admitted || prior == Some(End::Completed))
-                            && source["rpcId"].is_null() =>
+                            && !has_rpc =>
                     {
                         let child = source["senderSessionId"]
                             .as_str()
                             .ok_or("DSH 子任务缺少来源")?;
                         if !children.contains(child) {
-                            return Err("无法核对唤醒主任务的子会话");
+                            return Err("无法核对唤醒主任务的子会话".into());
                         }
-                        if source["kind"] == "subagent-settled" {
+                        if kind == "subagent-settled" {
                             if source["stopReason"] != "completed" {
-                                return Err("DSH 子任务未正常完成");
+                                return Err("DSH 子任务未正常完成".into());
                             }
                             pending_children.remove(child);
                         }
                         reply = None;
                     }
-                    _ => return Err("DSH 存在其他请求或无法归属的续跑"),
+                    "user" => return Err("DSH 存在其他请求或无法归属的续跑".into()),
+                    "session-auto-resume" | "subagent-settled" | "agent-message" => {
+                        return Err(format!(
+                            "DSH 自动续跑来源无法归属（{kind}，seq {}）",
+                            e["seq"]
+                        ));
+                    }
+                    // DSH adds harness-owned context and notices inside an open
+                    // turn (ptc-mode, time-context, skill catalogs, reminders…).
+                    // They carry no user rpcId and are not the request being
+                    // receipted. Keep the current reply instead of rejecting a
+                    // completed answer just because DSH gained a new notice kind.
+                    _ if !has_rpc && admitted => continue,
+                    _ => {
+                        return Err(format!(
+                            "DSH 回执含无法归属的消息来源 {kind}（seq {}）",
+                            e["seq"]
+                        ));
+                    }
                 }
                 admitted = true;
             }
@@ -184,7 +203,7 @@ fn validate(
             "assistant/attempt" => reply = None,
             "assistant/message" => {
                 if e["surfaceOp"] != "append" || !tools.is_empty() {
-                    return Err("DSH 助手消息已改写或工具尚无回执");
+                    return Err("DSH 助手消息已改写或工具尚无回执".into());
                 }
                 let content = data["message"]["content"]
                     .as_array()
@@ -196,7 +215,7 @@ fn validate(
                         .ok_or("DSH 工具请求缺少标识")?;
                     let step = data["step"].as_u64().ok_or("DSH 工具请求缺少步骤")?;
                     if tools.insert(id, (step, None)).is_some() {
-                        return Err("DSH 工具请求重复");
+                        return Err("DSH 工具请求重复".into());
                     }
                 }
                 reply = if data["interrupted"].as_bool() == Some(true) || !tools.is_empty() {
@@ -212,7 +231,7 @@ fn validate(
                     .ok_or("DSH 工具调用缺少标识")?;
                 let (step, seq) = tools.get_mut(id).ok_or("DSH 工具调用未匹配到请求")?;
                 if data["step"] != *step || seq.replace(&e["seq"]).is_some() {
-                    return Err("DSH 工具调用重复或跨步骤");
+                    return Err("DSH 工具调用重复或跨步骤".into());
                 }
                 let name: String = data["name"]
                     .as_str()
@@ -232,13 +251,13 @@ fn validate(
                     .as_str()
                     .ok_or("DSH 工具结果缺少调用标识")?;
                 let Some((step, Some(seq))) = tools.remove(id) else {
-                    return Err("DSH 工具结果无法配对");
+                    return Err("DSH 工具结果无法配对".into());
                 };
                 if data["error"]["code"] == "TOOL_OUTCOME_UNKNOWN" {
-                    return Err("DSH 工具已启动但结果未知");
+                    return Err("DSH 工具已启动但结果未知".into());
                 }
                 let Some(is_error) = message["isError"].as_bool() else {
-                    return Err("DSH 工具执行报错或回执不一致");
+                    return Err("DSH 工具执行报错或回执不一致".into());
                 };
                 if data["step"] != step
                     || message["source"]["callId"] != id
@@ -246,7 +265,7 @@ fn validate(
                     || e["sourceEventSeqs"] != json!([seq])
                     || !data["error"].is_null()
                 {
-                    return Err("DSH 工具执行报错或回执不一致");
+                    return Err("DSH 工具执行报错或回执不一致".into());
                 }
                 if is_error {
                     tool_errors += 1;
@@ -256,14 +275,14 @@ fn validate(
             }
             "turn/end" => {
                 if !tools.is_empty() {
-                    return Err("DSH 有工具调用缺少执行回执");
+                    return Err("DSH 有工具调用缺少执行回执".into());
                 }
                 let reason = &data["reason"];
                 end = Some(match reason["kind"].as_str() {
                     Some("completed") => End::Completed,
                     Some("interrupted") => End::Interrupted,
                     Some("aborted") if reason["reason"]["kind"] == "disposed" => End::Interrupted,
-                    _ => return Err("DSH 轮次未正常完成"),
+                    _ => return Err("DSH 轮次未正常完成".into()),
                 });
                 end_seq = e["seq"].as_u64().ok_or("DSH 缺少结束序号")?;
             }
@@ -274,12 +293,12 @@ fn validate(
         return Ok(Observation::Interrupted(cursor));
     }
     if end != Some(End::Completed) || !pending_children.is_empty() {
-        return Ok(Observation::Incomplete("DSH 原任务或子任务尚无完整终态"));
+        return Ok(Observation::Incomplete("DSH 原任务或子任务尚无完整终态".into()));
     }
     let (text, thinking) = extract_assistant_parts(reply.ok_or("DSH 没有最终正文")?);
     let (reply, thinking) = split_thinking_and_content(&text, thinking.as_deref());
     if reply.trim().is_empty() {
-        return Err("DSH 最终正文为空");
+        return Err("DSH 最终正文为空".into());
     }
     let proof = DshProof {
         request_seq: request_seq.ok_or("缺少 DSH 请求序号")?,

@@ -1,4 +1,4 @@
-param([switch]$Offline, [switch]$ChatOnly, [switch]$Test)
+param([switch]$Offline, [switch]$Test, [switch]$Candidate)
 
 $ErrorActionPreference = 'Stop'
 $previousTarget = $env:CARGO_TARGET_DIR
@@ -6,19 +6,10 @@ $previousShaders = $env:GPUI_SHADERS_DIR
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
     $root = (Get-Location).Path
-    $env:CARGO_TARGET_DIR = Join-Path $root 'target'
     $options = @('--locked')
     if ($Offline) { $options += '--offline' }
     $target = (rustc -vV | Select-String '^host: ').Line.Substring(6)
     if ($target -ne 'x86_64-pc-windows-gnu') { throw "This build recipe uses Windows GNU x64. Current target is $target" }
-    if (!$ChatOnly) {
-        cargo build --release @options -p chaobot-desktop --bin chaobot-desktop
-        if ($LASTEXITCODE) { throw 'Resident build failed' }
-
-        $env:CARGO_TARGET_DIR = Join-Path $root 'target/c2-quick'
-        cargo build --release @options --manifest-path desktop/quick/Cargo.toml
-        if ($LASTEXITCODE) { throw 'Quick input build failed' }
-    }
     $env:CARGO_TARGET_DIR = Join-Path $root 'target/c2'
     $metadata = cargo metadata @options --filter-platform $target --format-version 1 --manifest-path desktop/native/Cargo.toml
     if ($LASTEXITCODE) { throw 'Cannot resolve GPUI renderer' }
@@ -53,22 +44,18 @@ try {
     if ($PSVersionTable.PSVersion.Major -lt 7) { $quoted = $quoted.Replace('"','\"') }
     $paths = 'paths=[' + $quoted + ']'
     cargo build --release @options --config $paths --manifest-path desktop/native/Cargo.toml
-    if ($LASTEXITCODE) { throw 'GPUI build failed' }
+    if ($LASTEXITCODE) { throw 'ChaoBot build failed' }
     if ($Test) {
-        cargo test @options --config $paths --manifest-path desktop/native/Cargo.toml
+        cargo test --release @options --config $paths --manifest-path desktop/native/Cargo.toml
         if ($LASTEXITCODE) { throw 'GPUI tests failed' }
+        cargo test --release @options --manifest-path desktop/quick/Cargo.toml --target-dir target/c2-quick
+        if ($LASTEXITCODE) { throw 'Quick input tests failed' }
     }
-    if ($ChatOnly) {
-        Get-Item "$env:CARGO_TARGET_DIR/release/chaobot-native.exe" | Select-Object FullName,Length
-        return
-    }
-    $out = Join-Path $root 'target/native-bundle'
-    New-Item -ItemType Directory -Force -Path $out | Out-Null
-    Copy-Item -LiteralPath target/release/chaobot-desktop.exe -Destination "$out/ChaoBot.exe"
-    Copy-Item -LiteralPath target/c2-quick/release/chaobot-quick.exe,target/c2/release/chaobot-native.exe -Destination $out
-    Copy-Item -LiteralPath "$local/LICENSE-APACHE" -Destination "$out/GPUI-LICENSE-APACHE.txt"
-    Copy-Item -LiteralPath LICENSE-APACHE,LICENSE-MIT,NOTICE,desktop/native/README.md,desktop/native/assets/LUCIDE-LICENSE.txt -Destination $out
-    Get-ChildItem -LiteralPath $out | Select-Object Name,Length
+    $destination = if ($Candidate) { 'target/candidate' } else { 'target' }
+    New-Item -ItemType Directory -Force -Path $destination | Out-Null
+    $out = Join-Path $root "$destination/ChaoBot.exe"
+    Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR/release/chaobot-native.exe" -Destination $out
+    Get-Item -LiteralPath $out | Select-Object FullName,Length
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget
     $env:GPUI_SHADERS_DIR = $previousShaders

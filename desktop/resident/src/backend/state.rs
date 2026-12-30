@@ -8,9 +8,11 @@ use crate::backend::models::{
 use crate::backend::tools::scan_dsh_desktop_tool;
 use chrono::Utc;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, RwLock};
 use zeroclaw_memory::SqliteMemory;
 use zeroclaw_session::SessionStore;
@@ -23,19 +25,100 @@ pub struct BackendState {
     pub memory: SqliteMemory,
     pub(super) memory_durable: bool,
     pub session_store: Arc<SessionStore>,
+    pub(super) desktop_turn: Arc<tokio::sync::Mutex<()>>,
     pub tool_scans: RwLock<Vec<ToolScanItem>>,
     pub dsh_bridge: Arc<DshDesktopBridge>,
     pub model_latency_ms: RwLock<Option<u64>>,
     pub wecom_changed: tokio::sync::Notify,
     // Also retained by any in-flight blocking commit, even if its caller disconnects.
-    writer: Result<Arc<std::fs::File>, String>,
+    writer: Result<Arc<File>, String>,
     pub wecom_latency_ms: RwLock<Option<u64>>,
     pub events_tx: broadcast::Sender<WsServerEvent>,
 }
 
+#[cfg(windows)]
+fn open_lock(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // LockFileEx needs only read access. OPEN_ALWAYS with write access can
+    // return ERROR_ACCESS_DENIED on an existing hidden or read-only file.
+    let mut options = OpenOptions::new();
+    options.read(true).share_mode(0x1 | 0x2); // Allow readers/writers, never replacement.
+    match options.open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => options.write(true).create_new(true).open(path),
+        other => other,
+    }
+}
+
+#[cfg(not(windows))]
+fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn ensure_directory_writable(dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ADD_FILE: u32 = 2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    OpenOptions::new()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    Ok(())
+}
+
+fn lock_once(dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let file = open_lock(&dir.join("state.lock"))?;
+    file.try_lock()?;
+    #[cfg(windows)]
+    ensure_directory_writable(dir)?;
+    Ok(file)
+}
+
+async fn acquire_writer(dir: &Path) -> Result<Arc<File>, String> {
+    // Retry only before loading the snapshot. Taking ownership later could
+    // overwrite changes made by the previous writer after we read it.
+    let mut delays = [50, 100, 200, 400].into_iter();
+    loop {
+        let error = match lock_once(dir) {
+            Ok(file) => return Ok(Arc::new(file)),
+            Err(error) => error,
+        };
+        let busy = error.kind() == ErrorKind::WouldBlock
+            || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)));
+        let denied = error.kind() == ErrorKind::PermissionDenied;
+        if busy
+            || denied
+            || matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::Interrupted)
+        {
+            if let Some(ms) = delays.next() {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                continue;
+            }
+        }
+        let action = if busy {
+            "任务状态锁已被占用，请退出其他 ChaoBot 实例后重启"
+        } else if denied {
+            "无权访问任务状态锁，请检查数据目录的读写权限后重启 ChaoBot"
+        } else {
+            "无法打开任务状态锁，请检查数据目录后重启 ChaoBot"
+        };
+        return Err(format!(
+            "{action}（{}，{error}）",
+            dir.join("state.lock").display()
+        ));
+    }
+}
+
 impl BackendState {
     pub(super) async fn init_at(data_dir: PathBuf) -> Arc<Self> {
-        let _ = std::fs::create_dir_all(&data_dir);
+        let mut writer = acquire_writer(&data_dir).await;
 
         let mut cfg = load_json::<StoredConfig>(&data_dir.join("config.json")).unwrap_or_default();
         cfg.tools.default_worker = WorkerKind::Dsh;
@@ -47,26 +130,6 @@ impl BackendState {
             }
         }
 
-        let lock_path = data_dir.join("state.lock");
-        let mut writer = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| {
-                format!(
-                    "无法打开任务状态锁 {}，请检查其他实例或目录权限：{e}",
-                    lock_path.display()
-                )
-            })
-            .and_then(|file| {
-                file.try_lock().map(|_| Arc::new(file)).map_err(|e| {
-                    format!(
-                        "无法独占任务状态锁 {}，请检查其他实例或目录权限：{e}",
-                        lock_path.display()
-                    )
-                })
-            });
         let path = data_dir.join("state.json");
         let mut persisted = match std::fs::read(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_initial_state(&cfg),
@@ -110,7 +173,7 @@ impl BackendState {
                         a.created_at.cmp(&b.created_at).then(ia.cmp(ib))
                     });
                     for (_, m) in ordered {
-                        if let Err(e) = index_message(&session_store, m) {
+                        if let Err(e) = index_message(&session_store, &persisted, m) {
                             backfill_warnings.push(format!("WARN chaobot::session — {e}"));
                             break;
                         }
@@ -132,6 +195,7 @@ impl BackendState {
             memory,
             memory_durable,
             session_store: Arc::new(session_store),
+            desktop_turn: Default::default(),
             tool_scans: RwLock::new(scans),
             dsh_bridge,
             model_latency_ms: RwLock::new(None),
@@ -299,7 +363,7 @@ impl BackendState {
             for event in events {
                 if let WsServerEvent::MessageAdded { message } = &event {
                     // state.json is authoritative. Startup backfills this derived index by id.
-                    if let Err(e) = index_message(&index, message) {
+                    if let Err(e) = index_message(&index, &guard, message) {
                         guard
                             .daemon_logs
                             .push(format!("WARN chaobot::session — {e}"));
@@ -445,7 +509,7 @@ impl BackendState {
     }
 }
 
-fn index_message(store: &SessionStore, m: &ChatMessage) -> Result<(), String> {
+fn index_message(store: &SessionStore, state: &PersistedState, m: &ChatMessage) -> Result<(), String> {
     let content = match m.role.as_str() {
         "user" => m.content.clone(),
         "assistant" => zeroclaw_api::strip_think_tags(&m.content),
@@ -454,7 +518,7 @@ fn index_message(store: &SessionStore, m: &ChatMessage) -> Result<(), String> {
     store
         .append(
             &m.id,
-            &m.session_id,
+            state.master_scopes.get(&m.id).unwrap_or(&m.session_id),
             &m.role,
             &content,
             m.source.as_deref(),
@@ -536,6 +600,8 @@ fn default_initial_state(cfg: &StoredConfig) -> PersistedState {
     }];
 
     PersistedState {
+        master_scopes: HashMap::new(),
+        focus: HashMap::new(),
         active_turns: HashMap::new(),
         wecom_receipts: Default::default(),
         task_counter: 101,

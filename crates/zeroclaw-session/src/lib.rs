@@ -321,9 +321,29 @@ pub fn build_context_window(
     current_user_input: &str,
     token_budget: usize,
 ) -> Vec<ChatMessage> {
-    let summary = store.load_summary(session_id).ok().flatten();
+    let mut msgs = load_context(store, session_id, exclude_msg_id).unwrap_or_default();
+    let trimmed = current_user_input.trim();
+    if !trimmed.is_empty()
+        && !msgs
+            .last()
+            .is_some_and(|m| m.role == "user" && m.content == trimmed)
+    {
+        msgs.push(ChatMessage::user(trimmed));
+    }
+    trim_whole_turns(&msgs, token_budget)
+}
+
+/// Read the durable summary and tail without adding a turn or imposing a
+/// second history policy on an embedded Agent. Propagate storage errors so
+/// a failed read cannot turn a follow-up into an ungrounded new task.
+pub fn load_context(
+    store: &SessionStore,
+    session_id: &str,
+    exclude_msg_id: Option<&str>,
+) -> Result<Vec<ChatMessage>> {
+    let summary = store.load_summary(session_id)?;
     let after_seq = summary.as_ref().map_or(0, |s| s.compacted_up_to_seq);
-    let turns = store.load_since(session_id, after_seq).unwrap_or_default();
+    let turns = store.load_since(session_id, after_seq)?;
 
     let mut msgs = Vec::new();
     if let Some(ref s) = summary {
@@ -353,15 +373,7 @@ pub fn build_context_window(
             tool_calls: Vec::new(),
         });
     }
-    let trimmed = current_user_input.trim();
-    if !trimmed.is_empty()
-        && !msgs
-            .last()
-            .is_some_and(|m| m.role == "user" && m.content == trimmed)
-    {
-        msgs.push(ChatMessage::user(trimmed));
-    }
-    trim_whole_turns(&msgs, token_budget)
+    Ok(msgs)
 }
 
 /// Turn-end rolling summary compaction:
@@ -374,7 +386,10 @@ pub async fn maybe_compact_session(
     trigger_tokens: usize,
     tail_budget: usize,
 ) -> CompactionOutcome {
-    let existing = store.load_summary(session_id).ok().flatten();
+    let existing = match store.load_summary(session_id) {
+        Ok(summary) => summary,
+        Err(_) => return CompactionOutcome::Failed,
+    };
     let after_seq = existing.as_ref().map_or(0, |s| s.compacted_up_to_seq);
     let turns = match store.load_since(session_id, after_seq) {
         Ok(t) => t,

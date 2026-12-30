@@ -78,13 +78,14 @@ impl Block {
     }
 }
 
-const THINKING_OPEN: [&str; 5] = ["<think>", "<thinking>", "<thought>", "<|thought|>", "<|think|>"];
-const THINKING_CLOSE: [&str; 5] = [
+const THINKING_OPEN: [&str; 6] = ["<think>", "<thinking>", "<thought>", "<|thought|>", "<|think|>", "<reasoning>"];
+const THINKING_CLOSE: [&str; 6] = [
     "</think>",
     "</thinking>",
     "</thought>",
     "</|thought|>",
     "</|think|>",
+    "</reasoning>",
 ];
 
 fn thinking_tag(lower: &str, at: usize) -> Option<(bool, usize)> {
@@ -99,60 +100,87 @@ fn thinking_tag(lower: &str, at: usize) -> Option<(bool, usize)> {
     None
 }
 
-fn next_thinking_close(lower: &str, from: usize) -> Option<(usize, usize)> {
-    let mut offset = from;
-    while let Some(found) = lower[offset..].find('<') {
-        let at = offset + found;
-        if let Some((true, end)) = thinking_tag(lower, at) {
-            return Some((at, end));
-        }
-        offset = at + 1;
-    }
-    None
+// Carry only an incomplete tag across deltas. Hidden content never enters
+// the preview, Markdown blocks, code fences or copy buffer.
+#[derive(Default)]
+struct VisibleText {
+    pending: String,
+    depth: usize,
 }
 
-/// Keep legacy inline model thoughts out of the visible answer and render them
-/// as the same disclosure used for explicit `msg.thinking`.
-pub fn split_thinking_content(raw: &str, explicit: Option<&str>) -> (String, Option<String>) {
-    let mut parts = Vec::new();
-    if let Some(thinking) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(thinking.to_string());
-    }
-    let lower = raw.to_ascii_lowercase();
-    let mut output = String::with_capacity(raw.len());
-    let mut cursor = 0;
-    while let Some(found) = lower[cursor..].find('<') {
-        let at = cursor + found;
-        output.push_str(&raw[cursor..at]);
-        match thinking_tag(&lower, at) {
-            Some((true, end)) => cursor = at + end,
-            Some((false, end)) => {
-                let content = at + end;
-                if let Some((close, close_end)) = next_thinking_close(&lower, content) {
-                    let thought = raw[content..close].trim();
-                    if !thought.is_empty() {
-                        parts.push(thought.to_string());
-                    }
-                    cursor = close + close_end;
-                } else {
-                    let thought = raw[content..].trim();
-                    if !thought.is_empty() {
-                        parts.push(thought.to_string());
-                    }
-                    cursor = raw.len();
-                    break;
-                }
+impl VisibleText {
+    fn push(&mut self, chunk: &str) -> String {
+        if self.pending.is_empty() && !chunk.contains('<') {
+            return if self.depth == 0 { chunk.to_owned() } else { String::new() };
+        }
+        let mut raw = std::mem::take(&mut self.pending);
+        raw.push_str(chunk);
+        let lower = raw.to_ascii_lowercase();
+        let mut visible = String::new();
+        let mut cursor = 0;
+        while let Some(offset) = raw[cursor..].find('<') {
+            let at = cursor + offset;
+            if self.depth == 0 {
+                visible.push_str(&raw[cursor..at]);
             }
-            None => {
-                output.push('<');
+            if let Some((closing, len)) = thinking_tag(&lower, at) {
+                if closing {
+                    self.depth = self.depth.saturating_sub(1);
+                } else {
+                    self.depth += 1;
+                }
+                cursor = at + len;
+            } else if THINKING_OPEN.iter().chain(&THINKING_CLOSE).any(|tag| tag.starts_with(&lower[at..])) {
+                self.pending.push_str(&raw[at..]);
+                return visible;
+            } else {
+                if self.depth == 0 { visible.push('<'); }
                 cursor = at + 1;
             }
         }
+        if self.depth == 0 {
+            visible.push_str(&raw[cursor..]);
+        }
+        visible
     }
-    output.push_str(&raw[cursor..]);
-    let remaining = output.trim().to_string();
-    let thinking = (!parts.is_empty()).then(|| parts.join("\n\n"));
-    (remaining, thinking)
+}
+
+pub fn visible_reply(raw: &str) -> String {
+    let mut filter = VisibleText::default();
+    let mut text = filter.push(raw);
+    // A complete message may end with a literal less-than sign.
+    if filter.depth == 0 { text.push_str(&filter.pending); }
+    text
+}
+
+fn public_content(msg: &Message) -> String {
+    if msg.is_receipt() {
+        return "已接手任务".into();
+    }
+    let text = visible_reply(&msg.content);
+    if let Some(steps) = msg.steps.as_deref().filter(|steps| !steps.is_empty()) {
+        // Older interruption notices also embedded the tool log in the answer.
+        if text.starts_with("主控执行中断（") || text.starts_with("主控执行中断。") {
+            return "上次处理被中断，操作没有自动重试。请先核对结果再继续。".into();
+        }
+        if let Some((answer, log)) = text.rsplit_once("\n\n") {
+            if log.starts_with(&format!("{} · ", steps[0].tool)) {
+                return answer.into();
+            }
+        }
+    }
+    // Strip only the resident's generated envelope, never arbitrary Markdown.
+    if let Some(id) = &msg.dispatch_task_id {
+        if let Some(rest) = text.strip_prefix(&format!("任务 `{id}`（工作区 `")) {
+            if let Some((_, body)) = rest.split_once("`）") {
+                if let Some(("已完成。", reply)) = body.split_once("\n\n") {
+                    return reply.to_string();
+                }
+                return body.to_owned();
+            }
+        }
+    }
+    text
 }
 
 fn link(rest: &str) -> Option<(usize, &str, Mark)> {
@@ -450,7 +478,7 @@ pub fn layout(text: &str) -> Vec<Block> {
                         break;
                     }
                     let (next_kind, next_content) = classify(next);
-                    if next_kind != Kind::Body {
+                    if next_kind != Kind::Body || paragraph.trim_end().ends_with(['。','！','？','：','!','?']) {
                         break;
                     }
                     lines.next();
@@ -491,10 +519,7 @@ impl Entry {
     fn new(msg: Message, expanded: bool) -> Self {
         let mut msg = msg;
         if msg.role != "user" {
-            let (content, thinking) =
-                split_thinking_content(&msg.content, msg.thinking.as_deref());
-            msg.content = content;
-            msg.thinking = thinking;
+            msg.content = public_content(&msg);
         }
         let (text, truncated) = msg.display(expanded);
         let blocks = if msg.role == "user" {
@@ -519,6 +544,7 @@ impl Entry {
 // unfinished line is reparsed, even if a provider sends one character at a time.
 struct Stream {
     entry: Entry,
+    visible: VisibleText,
     line_start: usize,
     settled: usize,
     fence: Option<&'static str>,
@@ -538,6 +564,7 @@ impl Stream {
         entry.streaming = true;
         Self {
             entry,
+            visible: VisibleText::default(),
             line_start: 0,
             settled: 0,
             fence: None,
@@ -552,6 +579,8 @@ impl Stream {
         if self.saturated {
             return;
         }
+        let delta = self.visible.push(delta);
+        if delta.is_empty() && !text.is_empty() { return; }
         let take = delta.floor_char_boundary((LIMIT - text.len()).min(delta.len()));
         text.push_str(&delta[..take]);
         blocks.truncate(self.settled);
@@ -761,6 +790,17 @@ impl History {
             item_ix: self.entries[target].start,
             offset_in_item: px(0.),
         });
+    }
+
+    pub fn refresh_approval(&self, id: &str, list: &ListState) {
+        let follow = self.at_bottom(list);
+        for entry in &self.entries {
+            if entry.msg.approval_id.as_deref() == Some(id) {
+                let end = entry.start + entry.blocks.len();
+                list.remeasure_items(end-1..end);
+            }
+        }
+        if follow { list.scroll_to_end(); }
     }
 
     pub fn has_approval(&self, id: &str) -> bool {
@@ -1033,15 +1073,66 @@ mod tests {
             ("<|thought|>", "</|thought|>"),
         ] {
             let raw = format!("可见答复 {open}内部推理{close} 结尾");
-            let (visible, thinking) = split_thinking_content(&raw, None);
-            assert_eq!(visible, "可见答复  结尾");
-            assert_eq!(thinking.as_deref(), Some("内部推理"));
+            assert_eq!(visible_reply(&raw), "可见答复  结尾");
         }
-        let (visible, thinking) =
-            split_thinking_content("先给出结论<think>仍在思考", Some("显式思考"));
-        assert_eq!(visible, "先给出结论");
-        assert_eq!(thinking.as_deref(), Some("显式思考\n\n仍在思考"));
-        assert_eq!(split_thinking_content("残留答案</thinking>", None).0, "残留答案");
+        assert_eq!(visible_reply("先给出结论<think>仍在思考"), "先给出结论");
+        assert_eq!(visible_reply("残留答案</thinking>"), "残留答案");
+        assert_eq!(visible_reply("a < b <"), "a < b <");
+    }
+
+    #[test]
+    fn streaming_and_copy_do_not_expose_hidden_fields_or_partial_tags() {
+        let raw = "开始<ThINk>PRIVATE<reasoning>nested</reasoning>more</THINK>结束";
+        let mut stream = Stream::new("one");
+        for ch in raw.chars() {
+            stream.push(&ch.to_string());
+            assert!("开始结束".starts_with(&stream.entry.msg.content));
+        }
+        let msg: Message = serde_json::from_value(serde_json::json!({
+            "role":"assistant","content":raw, "thinking":"PRIVATE",
+            "steps":[{"tool":"PRIVATE","summary":"PRIVATE","output":"PRIVATE"}]
+        })).unwrap();
+        let entry = Entry::new(msg, false);
+        assert_eq!(entry.msg.content, "开始结束");
+        assert_eq!(stream.entry.msg.content, entry.msg.content);
+        assert_eq!(entry.msg.steps.unwrap()[0].label(), "执行操作");
+        assert_eq!(entry.blocks[0].text.as_ref(), "开始结束");
+    }
+
+    #[test]
+    fn receipt_and_answer_are_distinct_and_soft_wraps_stay_together() {
+        let mut msg = message("ack-a", "任务信息\n\n重复的摘要");
+        msg.dispatch_task_id = Some("t-1".into());
+        assert_eq!(public_content(&msg), "已接手任务");
+        msg.id = "report".into();
+        msg.content = "任务 `t-1`（工作区 `Downloads`）已完成。\n\n已完成。\n第二段\n继续".into();
+        let entry = Entry::new(msg, false);
+        assert_eq!(entry.msg.content, "已完成。\n第二段\n继续");
+        assert_eq!(entry.blocks.len(), 2);
+        assert_eq!(entry.blocks[1].text.as_ref(), "第二段 继续");
+    }
+
+    #[test]
+    fn interrupted_turn_keeps_advice_without_duplicating_private_tool_log() {
+        let mut msg = message("result", "请核对结果。\n\ndsh_read_session · PRIVATE");
+        msg.steps = Some(vec![crate::feed::Step {tool:"dsh_read_session".into(),..Default::default()}]);
+        assert_eq!(public_content(&msg),"请核对结果。");
+        msg.content="主控执行中断。dsh_read_session · PRIVATE。请核对后再继续。".into();
+        assert!(!public_content(&msg).contains("PRIVATE"));
+    }
+
+    #[test]
+    fn only_exact_assistant_notices_can_be_folded_and_delivery_is_preserved() {
+        let mut msg = message("m","审批 apr-1 已拒绝，未执行命令。");
+        assert_eq!(msg.approval_notice(),Some(("apr-1","rejected",false)));
+        msg.role = "user".into();
+        assert_eq!(msg.approval_notice(),None);
+        msg.role = "assistant".into();
+        msg.content.push_str("这里还有其他说明。");
+        assert_eq!(msg.approval_notice(),None);
+        msg.content="审批 apr-2 · 命令执行成功。\n\n清单已生成".into();
+        assert_eq!(msg.approval_notice(),Some(("apr-2","approved",true)));
+        assert_eq!(Entry::new(msg,false).blocks[1].text.as_ref(),"清单已生成");
     }
 
     #[test]

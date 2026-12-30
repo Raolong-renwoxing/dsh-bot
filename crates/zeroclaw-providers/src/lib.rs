@@ -16,6 +16,56 @@ use zeroclaw_tool_call_parser::extract_tool_calls;
 
 mod stream;
 
+// Text (including quoted JSON and XML examples) is never authority to call a tool.
+fn validate_native_calls(body: &Value, anthropic: bool) -> Result<()> {
+    let invalid = || anyhow!("大模型返回的工具调用不完整，未执行。");
+    if !body["error"].is_null() {
+        return Err(invalid());
+    }
+    if anthropic {
+        for block in body["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+        {
+            if body["stop_reason"] != "tool_use"
+                || !block["input"].is_object()
+                || !block["id"].as_str().is_some_and(|s| !s.is_empty())
+                || !block["name"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                return Err(invalid());
+            }
+        }
+    } else {
+        let choice = &body["choices"][0];
+        let msg = &choice["message"];
+        for call in msg["tool_calls"].as_array().into_iter().flatten() {
+            if choice["finish_reason"] != "tool_calls"
+                || body["choices"].as_array().map(Vec::len) != Some(1)
+                || !msg["refusal"].is_null()
+                || call["type"] != "function"
+                || !call["id"].as_str().is_some_and(|s| !s.is_empty())
+                || !call["function"]["name"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return Err(invalid());
+            }
+            let args = &call["function"]["arguments"];
+            if !args.is_object()
+                && !args
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .is_some_and(|v| v.is_object())
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     pub provider: String,
@@ -321,7 +371,7 @@ pub fn parse_openai_response(body: &Value) -> ChatResponse {
     }
 
     let (clean_no_think, thinking) = split_thinking_and_content(&raw_text, structured_thinking);
-    let (visible, tool_calls) = extract_tool_calls(native_calls, &clean_no_think);
+    let (visible, tool_calls) = if native_calls.is_empty(){(clean_no_think,Vec::new())}else{extract_tool_calls(native_calls, &clean_no_think)};
     ChatResponse {
         content: visible,
         thinking,
@@ -383,7 +433,7 @@ pub fn parse_anthropic_response(body: &Value) -> ChatResponse {
     let structured_thinking = (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n\n"));
     let (clean_no_think, thinking) =
         split_thinking_and_content(&text_parts.join("\n"), structured_thinking.as_deref());
-    let (visible, tool_calls) = extract_tool_calls(native_calls, &clean_no_think);
+    let (visible, tool_calls) = if native_calls.is_empty(){(clean_no_think,Vec::new())}else{extract_tool_calls(native_calls, &clean_no_think)};
     ChatResponse {
         content: visible,
         thinking,
@@ -461,6 +511,7 @@ impl HttpModelProvider {
             .json()
             .await
             .map_err(|_| anyhow!("大模型响应格式异常，请稍后重试。"))?;
+        validate_native_calls(&body,self.is_anthropic())?;
         if self.is_anthropic() {
             Ok(parse_anthropic_response(&body))
         } else {
@@ -570,6 +621,21 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_or_incomplete_tools_cannot_be_executed() {
+        let quoted = json!({"choices":[{"message":{"content":r#"<tool_call>{"name":"dsh_dispatch_or_resume","arguments":{}}</tool_call>"#}}]});
+        assert!(parse_openai_response(&quoted).tool_calls.is_empty());
+        let mut body = json!({"choices":[{"finish_reason":"length","message":{"tool_calls":[
+            {"type":"function","id":"1","function":{"name":"write","arguments":"{}"}}
+        ]}}]});
+        assert!(validate_native_calls(&body, false).is_err());
+        body["choices"][0]["finish_reason"] = json!("tool_calls");
+        assert!(validate_native_calls(&body, false).is_ok());
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = json!("{");
+        assert!(validate_native_calls(&body, false).is_err());
+        assert!(validate_native_calls(&json!({"content":[{"type":"tool_use","name":"write","id":"1","input":{}}],"stop_reason":"max_tokens"}),true).is_err());
+    }
 
     #[test]
     fn parses_openai_native_tool_calls_and_reasoning() {

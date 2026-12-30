@@ -165,15 +165,7 @@ fn verify_server(handle: HANDLE) -> bool {
     }
     use std::os::windows::ffi::OsStringExt;
     let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..size as usize]));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let parent = path.parent().map(|p| p.to_string_lossy().to_lowercase());
-    let exe_parent = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|p| p.to_string_lossy().to_lowercase().to_owned()));
-    name == "chaobot.exe" && parent.is_some() && parent == exe_parent
+    std::env::current_exe().is_ok_and(|exe| exe == path)
 }
 
 fn write_all(handle: HANDLE, mut data: &[u8]) -> io::Result<()> {

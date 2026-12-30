@@ -25,17 +25,16 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             'C:\ProgramData\mingw64\mingw64\bin' | Add-Content $env:GITHUB_PATH
           }
-      - name: Test backend and build native bundle
+      - name: Test backend and build ChaoBot.exe
         shell: pwsh
         run: |
           cargo test --locked --workspace --lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./scripts/build-native.ps1 -Test
-          Compress-Archive -Path target/native-bundle/* -DestinationPath ChaoBot-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: ChaoBot-windows-x64
-          path: ChaoBot-windows-x64.zip
+          path: target/ChaoBot.exe
           if-no-files-found: error
 
   release:
@@ -51,4 +50,4 @@ jobs:
       - name: Publish tagged build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" ChaoBot-windows-x64.zip --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" ChaoBot.exe --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

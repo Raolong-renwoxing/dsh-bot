@@ -99,7 +99,12 @@ fn extract_command(raw: &str, fallback: &str) -> String {
 
 fn contains_token_pair(lower: &str, first: &str, second: &str) -> bool {
     let tokens: Vec<&str> = lower
-        .split(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')'))
+        // Chinese task descriptions commonly put the command directly after
+        // punctuation. Check it before the model can rewrite or omit it.
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '&' | '|' | ';' | '(' | ')' | '，' | '：' | '。' | '；' | '（' | '）')
+        })
         .filter(|s| !s.is_empty())
         .collect();
     for (i, tok) in tokens.iter().enumerate() {
@@ -113,6 +118,23 @@ fn contains_token_pair(lower: &str, first: &str, second: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn command_after_chinese_separator_requires_approval() {
+    for separator in ["，", "：", "。", "；"] {
+        let input = format!("在 rods-etl 新建会话{separator}git push origin fixture-only");
+        assert!(matches!(
+            assess_input(&input),
+            RiskAssessment::HighRisk {
+                category: HighRiskCategory::GitPush,
+                command_preview,
+                ..
+            } if command_preview == "git push origin fixture-only"
+        ));
+    }
+    assert_eq!(assess_input("比较 mygit push 和 git pushdown"), RiskAssessment::Routine);
 }
 
 fn has_leading_or_chained_cmd(lower: &str, names: &[&str]) -> bool {

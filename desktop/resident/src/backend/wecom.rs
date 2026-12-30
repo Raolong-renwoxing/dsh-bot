@@ -737,10 +737,6 @@ fn result_page(mut text: &str, page: usize) -> String {
     }
 }
 
-fn is_explicit_wecom_owner(cfg: &StoredWeComConfig, msg: &Incoming) -> bool {
-    msg.chat_type == 1 && cfg.allowed_user_id.trim() == msg.sender
-}
-
 async fn answer(
     st: Arc<BackendState>,
     msg: &Incoming,
@@ -801,6 +797,7 @@ async fn answer(
     let mut repo_root = None;
     if let Some(pending) = context.pending.take_if(|_| !status_query) {
         if matches!(content.as_str(), "取消" | "算了" | "不用了") {
+            let _ = st.commit(|state,_| { state.focus.remove(&super::routing::scope()); Ok(()) }).await;
             return ("已取消，本次没有派单。".into(), Vec::new(), Vec::new());
         }
         if content.chars().all(|c| c.is_ascii_digit()) {
@@ -837,7 +834,6 @@ async fn answer(
         .content
         .strip_prefix("继续：")
         .or_else(|| msg.content.strip_prefix("继续:"))
-        .or_else(|| msg.content.strip_prefix("继续 "))
         .map(str::trim);
     let result_query = match msg.content.as_str() {
         "结果" | "查看结果" | "任务结果" => Some(1),
@@ -846,26 +842,16 @@ async fn answer(
             .and_then(|n| n.trim().parse::<usize>().ok()),
     };
     let outcome = if status_query || result_query.is_some() || followup.is_some() {
-        let recent_target = if let Some((id, first)) = context.recent.as_ref() {
-            Some((id.clone(), *first))
-        } else if is_explicit_wecom_owner(&st.config.read().await.wecom, msg) {
-            let archived = st.dsh_bridge.archived_session_ids().await;
-            let state = st.state.read().await;
-            state
-                .tasks
-                .iter()
-                .find(|task| {
-                    !task.archived
-                        && !task
-                            .native_session_id
-                            .as_ref()
-                            .is_some_and(|sid| archived.contains(sid))
-                })
-                .map(|task| (task.id.clone(), 0))
-        } else {
-            None
-        };
+        let scope = super::routing::scope();
+        let recent_target = st.state.read().await.focus.get(&scope)
+            .and_then(|f|f.task.clone()).map(|id| {
+                let first=context.recent.as_ref().filter(|(last,_)|last==&id).map_or(0,|(_,n)|*n);
+                (id,first)
+            });
         if let Some(prompt) = followup {
+            if super::routing::non_execution(prompt) {
+                return ("未续接。请明确要发送到原会话的指令。".into(),Vec::new(),vec![]);
+            }
             if prompt.is_empty() {
                 return ("请在「继续：」后面写上要追问的内容。".into(), Vec::new(), Vec::new());
             }
@@ -883,6 +869,7 @@ async fn answer(
                 );
             };
             let archived = st.dsh_bridge.archived_session_ids().await;
+            let workspaces = st.dsh_bridge.workspaces_snapshot().await;
             let state = st.state.read().await;
             let Some(task) = state.tasks.iter().find(|task| {
                 task.id == id
@@ -919,7 +906,9 @@ async fn answer(
             return (
                 format!(
                     "{} · {id} · {status}\n{}",
-                    task.project_name, task.last_output_preview
+                    task.native_session_id.as_deref()
+                        .and_then(|id| super::dsh_bridge::DshWorkspaceInfo::owner(&workspaces, id))
+                        .unwrap_or(&task.project_name), task.last_output_preview
                 ),
                 Vec::new(),
                 Vec::new(),
@@ -1050,6 +1039,7 @@ pub(super) async fn listen(
                 let (tx, ack) = tokio::sync::oneshot::channel();
                 pending.insert(msg.req.clone(), tx);
                 let key = (msg.chat_type, msg.chat_id.clone(), msg.sender.clone());
+                let scope = format!("master/wecom/{}", json!([cfg.bot_id, msg.chat_type, msg.chat_id, msg.sender]));
                 let lock = conversation.chats.entry(key).or_default().clone();
                 let state = st.clone();
                 let opening = response(&msg.req, &stream, "正在处理…", false);
@@ -1058,7 +1048,7 @@ pub(super) async fn listen(
                     let first = state.state.read().await.messages.get("chaobot").map_or(0, Vec::len);
                     let route = Route { inbox: context.inbox.clone(), message: msg.id.clone() };
                     let ((reply, tasks, files), _) = tokio::join!(
-                        ORIGIN.scope(route.clone(), answer(state, &msg, &mut context)),
+                        super::routing::CONVERSATION.scope(scope, ORIGIN.scope(route.clone(), answer(state, &msg, &mut context))),
                         timeout(Duration::from_secs(3), ack)
                     );
                     let deliveries = tasks
@@ -1093,11 +1083,27 @@ pub async fn run(st: Arc<BackendState>) {
             if !cfg.enabled || cfg.bot_id.trim().is_empty() || cfg.secret.trim().is_empty() {
                 return std::future::pending::<()>().await;
             }
+            // Reserved, inert fixture identity only. A real credential must
+            // never be redirected by the environment or a setting. Conversely
+            // this identity must never be submitted to the public service.
+            let endpoint = if cfg.bot_id == "chaobot-loopback-fixture" {
+                let port = std::env::var("CHAOBOT_FIXTURE_WECOM_PORT")
+                    .ok().and_then(|p| p.parse::<u16>().ok()).filter(|p| *p > 0);
+                let isolated = std::env::var_os("DSH_HOME").is_some_and(|p| Path::new(&p) == st.data_dir)
+                    && cfg.secret == "loopback-only"
+                    && st.config.read().await.model.base_url.starts_with("http://127.0.0.1:");
+                let Some(port) = port.filter(|_| isolated) else {
+                    return std::future::pending::<()>().await;
+                };
+                format!("ws://127.0.0.1:{port}")
+            } else {
+                URL.to_owned()
+            };
             let mut conversation = ConversationState::default();
             let mut delay = 2;
             loop {
                 let start = Instant::now();
-                let reason = match connect(URL, &cfg.bot_id, &cfg.secret).await {
+                let reason = match connect(&endpoint, &cfg.bot_id, &cfg.secret).await {
                     Ok(ws) => {
                         delay = 2;
                         status(&st, Some(start.elapsed().as_millis() as u64)).await;

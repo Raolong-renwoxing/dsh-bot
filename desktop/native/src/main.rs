@@ -7,6 +7,7 @@ mod client;
 mod editor;
 mod feed;
 mod history;
+mod workspaces;
 mod input;
 #[path = "../../native-common/instance.rs"]
 mod instance;
@@ -21,6 +22,7 @@ mod actions;
 mod pages;
 mod settings;
 mod prose;
+mod selection;
 use view::Theme;
 use serde_json::Value;
 use actions::{Overlay,Command};
@@ -57,6 +59,7 @@ struct Chat {
     closing: bool,
     explicit_session: bool,
     messages: history::History,
+    selection: selection::Selection,
     gap: bool,
     tasks: Vec<Task>,
     approvals: HashMap<String, Approval>,
@@ -90,6 +93,7 @@ struct Chat {
     config:Value,
     bridge:Value,
     sessions:Vec<Value>,
+    session_request:u64,
     routines:Vec<Value>,
     activities:Vec<Value>,
     workspace:String,
@@ -168,7 +172,7 @@ impl Chat {
             connection: Connection::open(session.clone(), 1, tx.clone()),
             input,session,pending,edit,focus,
             theme:Theme::load(window),page:Page::Chat,prev:Page::Chat,drawer:false,overlay:None,settings:Default::default(),
-            selected:0,menu_scroll:Default::default(),fields:Default::default(),busy:false,health:Value::Null,config:Value::Null,bridge:Value::Null,sessions:vec![],routines:vec![],activities:vec![],
+            selected:0,menu_scroll:Default::default(),fields:Default::default(),busy:false,health:Value::Null,config:Value::Null,bridge:Value::Null,sessions:vec![],session_request:0,routines:vec![],activities:vec![],
             workspace:String::new(),collapsed:Default::default(),expanded:Default::default(),tab:"对话",detail:String::new(),detail_tag:String::new(),detail_loading:false,detail_error:String::new(),detail_messages:Vec::new(),options:Value::Null,catalog:Value::Null,failures:0,
             tx,
             snapshot_link,
@@ -177,6 +181,7 @@ impl Chat {
             draft_versions: HashMap::new(),
             drafts: HashMap::new(),
             messages: history::History::default(),
+            selection: selection::Selection::default(),
             tasks: Vec::new(),
             approvals: HashMap::new(),
             approval_notes: HashMap::new(),
@@ -214,6 +219,7 @@ impl Chat {
         self.generation += 1;
         self.connected = false;
         self.loading = false;
+        self.selection.clear();
         self.messages = history::History::default();
         self.gap = false;
         self.list.reset(0);
@@ -321,6 +327,7 @@ impl Chat {
                     self.failures=0;
                     self.cursor = history_cursors.remove(&self.session);
                     let expanded = probe::enabled() && bench::flag("CHAOBOT_LONG");
+                    self.selection.clear();
                     self.messages.reset(
                         messages.remove(&self.session).unwrap_or_default(),
                         expanded,
@@ -338,6 +345,7 @@ impl Chat {
                     if self.gap || message.session_id!=self.session {
                         return;
                     }
+                    self.selection.clear();
                     let bottom=self.messages.at_bottom(&self.list);
                     let len = self.messages.len();
                     // Never evict the row being read or grow an unbounded unseen tail.
@@ -361,14 +369,24 @@ impl Chat {
                     }
                 }
                 Frame::MessageDelta{session_id,turn_id,delta,done}=>{
-                    if session_id==self.session && !self.gap{self.messages.stream(&turn_id,&delta,done,&self.list);}
+                    if session_id==self.session && !self.gap{
+                        self.selection.clear();
+                        self.messages.stream(&turn_id,&delta,done,&self.list);
+                    }
                 }
                 Frame::HealthUpdate{health}=>self.health=health,
                 Frame::DshBridgeUpdate{dsh_bridge}=>{
                     let connected=dsh_bridge["connected"]==true;
-                    if connected && self.bridge["connected"]!=true {self.request("sessions","GET","/api/dsh/sessions",Value::Null);}
-                    if !connected{self.sessions.clear();}
+                    let changed = self.bridge["connected"]!=true
+                        || self.bridge["archivedSessionIds"]!=dsh_bridge["archivedSessionIds"]
+                        || self.bridge["workspaces"]!=dsh_bridge["workspaces"];
                     self.bridge=dsh_bridge;
+                    if !connected {
+                        self.session_request+=1;
+                        self.sessions.clear();
+                    } else if changed || self.sessions.is_empty() {
+                        self.refresh_sessions();
+                    }
                 }
                 Frame::RoutineUpdated{routine}=>{
                     self.routines.retain(|r|r["id"]!=routine["id"]);self.routines.insert(0,routine);
@@ -377,12 +395,20 @@ impl Chat {
                     self.activities.insert(0,activity);self.activities.truncate(100);
                 }
                 Frame::Alert{title,message}=>self.status=format!("{title} · {message}"),
-                Frame::ApprovalRequested{approval}|Frame::ApprovalResolved{approval}=>{self.approvals.insert(approval.id.clone(),approval);}
+                Frame::ApprovalRequested{approval}|Frame::ApprovalResolved{approval}=>{
+                    self.messages.refresh_approval(&approval.id,&self.list);
+                    self.approvals.insert(approval.id.clone(),approval);
+                }
                 Frame::TaskUpdated{task}=>{
                     let reload=task.id==self.session && self.tab=="变更";
                     let id=task.id.clone();
+                    let rechecked=self.tasks.iter().find(|old|old.id==task.id).is_some_and(|old|old.status!="completed")
+                        && task.status=="completed";
                     self.tasks.retain(|t|t.id!=task.id);self.tasks.insert(0,task);
                     if reload{self.load_detail("变更",&id,cx);}
+                    // Recheck success replaces the old review notice on the backend;
+                    // reload so the verified answer is not appended below the stale error.
+                    if rechecked && id==self.session { self.switch(self.session.clone(),cx); }
                 }
                 Frame::Ignore => return,
             },
@@ -482,6 +508,7 @@ impl Chat {
                 self.connection=Connection::open(self.session.clone(),self.generation,self.tx.clone());
             }
             Event::Receipt(id, result) if id == self.session => {
+                self.expanded.remove("send-details");
                 self.input.read_only(false);
                 self.sending = false;
                 match result {
@@ -553,6 +580,14 @@ impl Chat {
 }
 
 fn main() {
+    match std::env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
+        Some("--chat-window") => run_chat(),
+        Some("--quick-window") => chaobot_quick::run(),
+        _ => chaobot_desktop_lib::run(),
+    }
+}
+
+fn run_chat() {
     bench::stage("entry");
     let Some(instance) = instance::Instance::acquire() else {
         return;

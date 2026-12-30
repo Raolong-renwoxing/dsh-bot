@@ -1,87 +1,69 @@
 //! GPUI rows reuse parsed text and mark ranges, including when a window resizes.
 use crate::{
     history::{Block, Fence, Kind, Mark},
+    selection::{SelectableText, Selection, SurfaceKey},
     view::{Theme, icon},
 };
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle,
-    InteractiveText, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, div,
-    prelude::*, px, rgb,
+    AnyElement, App, FocusHandle, FontStyle, FontWeight, HighlightStyle, SharedString,
+    StrikethroughStyle, UnderlineStyle, Window, div, prelude::*, px, rgb,
 };
 use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
 
-struct Destination(SharedString, Theme);
-
-impl Render for Destination {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .max_w(px(430.))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(self.1.line))
-            .bg(rgb(self.1.glass))
-            .text_color(rgb(self.1.ink))
-            .text_size(px(12.))
-            .child(self.0.clone())
-    }
-}
-
-fn inline(block: &Block, t: Theme, id: usize) -> AnyElement {
-    if block.marks.is_empty() {
-        return block.text.clone().into_any_element();
-    }
+fn inline(
+    block: &Block,
+    t: Theme,
+    key: SurfaceKey,
+    selection: Selection,
+    focus: &FocusHandle,
+    frame: u64,
+) -> AnyElement {
     let mut links = Vec::new();
-    let text = StyledText::new(block.text.clone()).with_highlights(block.marks.iter().map(
-        |(range, mark)| {
-            let mut style = HighlightStyle::default();
-            match mark {
-                Mark::Strong => style.font_weight = Some(FontWeight::SEMIBOLD),
-                Mark::Em => style.font_style = Some(FontStyle::Italic),
-                Mark::Strike => {
-                    style.color = Some(rgb(t.dim).into());
-                    style.strikethrough = Some(StrikethroughStyle {
-                        thickness: px(1.),
-                        color: None,
-                    });
-                }
-                Mark::Link(url) => {
-                    style.color = Some(rgb(t.accent).into());
-                    style.underline = Some(UnderlineStyle {
-                        thickness: px(1.),
-                        ..Default::default()
-                    });
-                    links.push((range.clone(), url.clone()));
-                }
-                Mark::Code => {
-                    style.color = Some(rgb(t.ink).into());
-                    style.background_color = Some(rgb(t.hover).into());
+    let mut highlights = Vec::new();
+    for (range, mark) in &block.marks {
+        let mut style = HighlightStyle::default();
+        match mark {
+            Mark::Strong => style.font_weight = Some(FontWeight::SEMIBOLD),
+            Mark::Em => style.font_style = Some(FontStyle::Italic),
+            Mark::Strike => {
+                style.color = Some(rgb(t.dim).into());
+                style.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                });
+            }
+            Mark::Link(url) => {
+                style.color = Some(rgb(t.mist()).into());
+                style.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    ..Default::default()
+                });
+                links.push((range.clone(), url.to_string()));
+            }
+            Mark::Code => {
+                if block.text[range.clone()].chars().take(25).count() > 24 {
+                    style.color = Some(rgb(t.muted).into());
+                } else {
+                    style.color = Some(rgb(t.body()).into());
+                    style.background_color = Some(rgb(t.card).into());
                 }
             }
-            (range.clone(), style)
-        },
-    ));
-    if links.is_empty() {
-        return text.into_any_element();
+        }
+        highlights.push((range.clone(), style));
     }
-    let urls: Vec<_> = links.iter().map(|(_, url)| url.clone()).collect();
-    InteractiveText::new(("link", id), text)
-        .on_click(
-            links.iter().map(|(r, _)| r.clone()).collect(),
-            move |i, _, cx| {
-                cx.stop_propagation();
-                cx.open_url(&urls[i]);
-            },
-        )
-        .tooltip(move |i, _, cx| {
-            let (_, url) = links.iter().find(|(r, _)| r.contains(&i))?;
-            Some(cx.new(|_| Destination(url.clone(), t)).into())
-        })
-        .into_any_element()
+    SelectableText::new(
+        key,
+        block.text.clone(),
+        highlights,
+        links,
+        selection,
+        focus.clone(),
+        frame,
+    )
+    .into_any_element()
 }
 
 #[derive(IntoElement)]
@@ -111,7 +93,7 @@ impl RenderOnce for CodeHeader {
             .child(
                 div()
                     .font_family("Consolas")
-                    .text_color(rgb(t.dim))
+                    .text_color(rgb(t.accent))
                     .child(fence.language.clone()),
             )
             .child(
@@ -129,7 +111,9 @@ impl RenderOnce for CodeHeader {
                     .child(if copied { "已复制" } else { "复制" })
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        cx.write_to_clipboard(ClipboardItem::new_string(fence.copy_text()));
+                        if !crate::selection::copy_text(cx, &fence.copy_text()) {
+                            return;
+                        }
                         let now = Instant::now();
                         state.update(cx, |stamp, cx| {
                             *stamp = Some(now);
@@ -152,13 +136,31 @@ impl RenderOnce for CodeHeader {
     }
 }
 
-pub fn message_block(block: &Block, t: Theme, index: usize) -> AnyElement {
+pub fn message_block(
+    block: &Block,
+    t: Theme,
+    index: usize,
+    message: &str,
+    part: usize,
+    selection: &Selection,
+    focus: &FocusHandle,
+    frame: u64,
+) -> AnyElement {
     let body = div()
         .w_full()
         .min_w_0()
-        .line_height(px(23.))
+        .line_height(px(24.))
         .text_color(rgb(t.body()));
-    let content = || inline(block, t, index * 16);
+    let content = || {
+        inline(
+            block,
+            t,
+            SurfaceKey::new(message, part, 0),
+            selection.clone(),
+            focus,
+            frame,
+        )
+    };
     match block.kind {
         Kind::Body => body.child(content()),
         Kind::Heading(level) => {
@@ -188,7 +190,7 @@ pub fn message_block(block: &Block, t: Theme, index: usize) -> AnyElement {
                     .rounded_r(px(8.))
                     .border_l(px(3.))
                     .border_color(rgb(t.accent))
-                    .bg(rgb(t.card))
+                    .bg(rgb(t.accent_bg()))
                     .text_color(rgb(t.muted))
                     .text_size(px(13.))
                     .line_height(px(21.))
@@ -211,9 +213,8 @@ pub fn message_block(block: &Block, t: Theme, index: usize) -> AnyElement {
                     }),
                 _ => div()
                     .size(px(5.))
-                    .mt(px(9.))
                     .rounded_full()
-                    .bg(rgb(t.accent)),
+                    .bg(rgb(t.mist())),
             };
             body.flex()
                 .items_start()
@@ -250,15 +251,15 @@ pub fn message_block(block: &Block, t: Theme, index: usize) -> AnyElement {
             ),
         Kind::Table(header) => body
             .flex()
-            .bg(rgb(t.card))
+            .bg(rgb(t.paper))
             .border_x_1()
             .border_b_1()
             .border_color(rgb(t.line))
             .text_size(px(12.5))
             .line_height(px(19.))
-            .text_color(rgb(t.muted))
+            .text_color(rgb(t.body()))
             .when(header, |s| {
-                s.bg(rgb(t.hover))
+                s.bg(rgb(t.accent_bg()))
                     .border_t_1()
                     .rounded_t(px(10.))
                     .font_weight(FontWeight::MEDIUM)
@@ -271,7 +272,14 @@ pub fn message_block(block: &Block, t: Theme, index: usize) -> AnyElement {
                     .min_w_0()
                     .px(px(if block.cells.len() <= 5 { 14. } else { 4. }))
                     .py_2()
-                    .child(inline(cell, t, index * 16 + i))
+                    .child(inline(
+                        cell,
+                        t,
+                        SurfaceKey::new(message, part, i),
+                        selection.clone(),
+                        focus,
+                        frame,
+                    ))
             })),
     }
     .into_any_element()

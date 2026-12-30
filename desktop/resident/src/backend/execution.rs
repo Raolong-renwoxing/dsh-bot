@@ -80,6 +80,13 @@ impl WorkerTask {
 
 impl PersistedState {
     pub(super) fn record_message(&mut self, message: ChatMessage, events: &mut Vec<WsServerEvent>) {
+        if message.session_id == "chaobot" {
+            let mut scope = super::routing::scope();
+            if let Some(id) = &message.dispatch_task_id {
+                scope = self.master_scopes.entry(id.clone()).or_insert(scope).clone();
+            }
+            self.master_scopes.insert(message.id.clone(), scope);
+        }
         let message = std::sync::Arc::new(message);
         self.messages
             .entry(message.session_id.clone())

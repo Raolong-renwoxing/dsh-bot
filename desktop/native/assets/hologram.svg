@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="1024" viewBox="0 0 320 1024">
+  <defs>
+    <linearGradient id="silk" gradientUnits="userSpaceOnUse" x1="258" y1="0" x2="8" y2="986">
+      <stop stop-color="#E8EAF0"/>
+      <stop offset=".135" stop-color="#EAA9DE"/>
+      <stop offset=".225" stop-color="#C19AEF"/>
+      <stop offset=".276" stop-color="#FBF7FF"/>
+      <stop offset=".32" stop-color="#D7CCEB"/>
+      <stop offset=".467" stop-color="#FFE4BF"/>
+      <stop offset=".6" stop-color="#ACCEFF"/>
+      <stop offset=".667" stop-color="#D9C1ED"/>
+      <stop offset=".78" stop-color="#EAA9DE"/>
+      <stop offset=".88" stop-color="#D7CCEB"/>
+      <stop offset="1" stop-color="#C5D8FD"/>
+    </linearGradient>
+    <radialGradient id="sky" cx="100%" cy="4%" r="90%">
+      <stop stop-color="#B5F5EA"/>
+      <stop offset="1" stop-color="#EEE8FC" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="shine" gradientUnits="userSpaceOnUse" cx="440" cy="85" r="890">
+      <stop offset=".53" stop-color="#AFCCFF" stop-opacity="0"/>
+      <stop offset=".635" stop-color="#FFFEFA" stop-opacity=".98"/>
+      <stop offset=".65" stop-color="#FFE5F3" stop-opacity=".88"/>
+      <stop offset=".72" stop-color="#EAA9DE" stop-opacity=".7"/>
+      <stop offset=".81" stop-color="#FFFEFA" stop-opacity=".75"/>
+      <stop offset=".93" stop-color="#D9C1ED" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="grain" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency=".75" numOctaves="2" stitchTiles="stitch"/>
+    </filter>
+    <pattern id="texture" width="96" height="96" patternUnits="userSpaceOnUse">
+      <rect width="96" height="96" filter="url(#grain)"/>
+    </pattern>
+  </defs>
+  <rect width="320" height="1024" fill="url(#silk)"/>
+  <rect width="320" height="490" fill="url(#sky)"/>
+  <rect width="320" height="1024" fill="url(#shine)"/>
+  <rect width="320" height="1024" fill="url(#texture)" opacity=".19"/>
+</svg>

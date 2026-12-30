@@ -9,12 +9,12 @@ import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { exe } from "./native-fixture.mjs";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 const helper = join(scriptsDir, "win32-window-helper.ps1");
 const root = resolve("target/parity");
 const iso = join(root, "flows3-fixture");
-const bundle = resolve("target/native-bundle");
 const outDir = join(root, "verify2");
 const TS = "2026-12-28T09:30:00.000Z";
 const results = [];
@@ -62,7 +62,7 @@ async function setLogicalSize(hwnd, lw, lh) {
   }, 8000, "client size");
 }
 async function launchGpui(extra = [], logical = [980, 640]) {
-  const child = spawn(join(bundle, "chaobot-native.exe"), ["--data-dir", iso, ...extra],
+  const child = spawn(exe, ["--chat-window", "--data-dir", iso, ...extra],
     { stdio: "ignore", windowsHide: false });
   const pid = child.pid;
   const hwnd = await waitFor(() => {
@@ -195,7 +195,7 @@ writeFileSync(join(iso, "config.json"), JSON.stringify({
 writeFileSync(join(iso, "state.json"), JSON.stringify(persisted));
 writeFileSync(join(iso, "state.lock"), "");
 
-const backend = spawn(join(bundle, "ChaoBot.exe"), ["--background", "--data-dir", iso],
+const backend = spawn(exe, ["--background", "--data-dir", iso],
   { stdio: "ignore", env: { ...process.env, DSH_HOME: iso } });
 let win = null;
 try {
@@ -289,11 +289,11 @@ try {
 } finally {
   if (win) { try { await win.close(); } catch {} }
   try {
-    const q = spawn(join(bundle, "ChaoBot.exe"), ["--quit", "--data-dir", iso], { stdio: "ignore" });
+    const q = spawn(exe, ["--quit", "--data-dir", iso], { stdio: "ignore" });
     await new Promise(r => { q.once("exit", r); setTimeout(r, 8000); });
   } catch {}
   for (let i = 0; i < 20 && await portUp(); i++) await delay(250);
-  if (backend.pid) { try { process.kill(backend.pid); } catch {} }
+  if (backend.exitCode === null && !backend.signalCode) backend.kill();
   stub.close();
   console.log(JSON.stringify({ step: "cleanup", portFree: !(await portUp()) }));
 }

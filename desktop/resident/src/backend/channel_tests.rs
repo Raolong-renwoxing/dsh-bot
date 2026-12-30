@@ -21,12 +21,20 @@ use uuid::Uuid;
 mod recovery_tests;
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
+#[path="master_tests.rs"]
+mod master_tests;
 
 async fn fixture() -> Arc<BackendState> {
     let dir = std::env::temp_dir().join(format!("chaobot-test-{}", Uuid::new_v4()));
     let st = BackendState::init_at(dir).await;
     st.config.write().await.tools.dsh_bridge_token.clear();
     st
+}
+
+fn native_call(name:&str,args:Value)->Json<Value>{
+    Json(json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+        {"id":"call-native","type":"function","function":{"name":name,"arguments":args.to_string()}}
+    ]}}]}))
 }
 
 async fn serve(router: Router) -> String {
@@ -142,10 +150,10 @@ async fn wecom_subscribes_deduplicates_and_shares_master_thread() {
 
     for (id, who, chat, count) in [
         ("bad", "bob", "single", 0),
-        ("a", "alice", "single", 4),
+        ("a", "alice", "single", 2),
         ("a", "alice", "single", 0),
-        ("b", "alice", "single", 6),
-        ("c", "alice", "group", 8),
+        ("b", "alice", "single", 4),
+        ("c", "alice", "group", 2),
     ] {
         socket
             .send(frame(json!({
@@ -437,6 +445,11 @@ async fn run_wecom_dispatch(scenario: QuestionScenario) {
                             }
                         }
                     }
+                    let probe=receive(&mut dsh_ws).await;
+                    assert_eq!(probe["endpoint"], "session/list");
+                    dsh_ws.send(frame(json!({"type":"rpc-result","id":probe["id"],"ok":true,
+                        "value":{"items":[{"sessionId":"dsh-sess-1","cwd":demo_repo_str,"running":false}]}
+                    }))).await.unwrap();
                     let followup = receive(&mut dsh_ws).await;
                     assert_eq!(followup["endpoint"], "session/prompt");
                     assert_eq!(followup["args"]["request"]["sessionId"], "dsh-sess-1");
@@ -692,7 +705,7 @@ async fn workspace_context_query_reads_transcript_and_synthesizes_with_llm() {
     wait_for_workspace(&st, 2).await;
 
     let dsh_responder = tokio::spawn(async move {
-        for _ in 0..2 {
+        for n in 0..3 {
             let list = receive(&mut socket).await;
             assert_eq!(list["endpoint"], "session/list");
             socket
@@ -719,6 +732,7 @@ async fn workspace_context_query_reads_transcript_and_synthesizes_with_llm() {
                 })))
                 .await
                 .unwrap();
+            if n==1 {continue;}
             let page = receive(&mut socket).await;
             assert_eq!(page["endpoint"], "session/events");
             assert_eq!(
@@ -741,13 +755,15 @@ async fn workspace_context_query_reads_transcript_and_synthesizes_with_llm() {
                 .await
                 .unwrap();
         }
+        // Keep this connection alive through the final ownership check.
+        socket
     });
 
     // Without API key: returns clean Markdown summary with matched workspace transcript.
     let raw_outcome = server::handle_master_message(
         st.clone(),
         MasterMessageInput {
-            content: "看看 dsh-bot 工作区最近聊了什么".into(),
+            content: "/read ws-session-1".into(),
             source: "wecom",
             repo_root: None,
             worker: None,
@@ -756,6 +772,9 @@ async fn workspace_context_query_reads_transcript_and_synthesizes_with_llm() {
         },
     )
     .await;
+    let focus=st.state.read().await.focus["master/wecom"].clone();
+    assert_eq!(focus.workspace,"ws-1");
+    assert_eq!(focus.session.as_deref(),Some("ws-session-1"));
     assert!(raw_outcome.reply.contains("dsh-bot"));
     assert!(raw_outcome.reply.contains("统一会话架构"));
     assert!(raw_outcome.reply.contains("推进桌面端和企微合并"));
@@ -767,7 +786,11 @@ async fn workspace_context_query_reads_transcript_and_synthesizes_with_llm() {
     let mock_llm = Router::new().route(
         "/chat/completions",
         post(|Json(body): Json<Value>| async move {
-            let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+            let last=body["messages"].as_array().unwrap().last().unwrap();
+            if last["role"]!="tool" {
+                return native_call("dsh_read_session",json!({"workspace":"ws-1","session":"ws-session-1"}));
+            }
+            let sys=last["content"].as_str().unwrap();
             assert!(sys.contains("已经完成路由方案"));
             assert!(!sys.contains("private"));
             Json(json!({
@@ -844,6 +867,7 @@ async fn http_dsh_transcript_endpoint_and_dispatch_with_native_session_id() {
         .unwrap()
         .unwrap();
 
+    let repo_path=demo_repo.to_string_lossy().to_string();
     let mut task_events = st.events_tx.subscribe();
     let bridge_mock = tokio::spawn(async move {
         let mut follow_id = String::new();
@@ -859,7 +883,7 @@ async fn http_dsh_transcript_endpoint_and_dispatch_with_native_session_id() {
                             "ok": true,
                             "id": msg["id"],
                             "value": {
-                                "items": [{
+                                "items": [{"sessionId":"existing-sess-42","cwd":repo_path},{
                                     "sessionId": "test-id",
                                     "cwd": "E:/dsh-bot",
                                     "projections": {"values": {"title": "测试会话"}}
@@ -1092,29 +1116,17 @@ async fn list_workspaces_discovers_session_cwds_and_default_repo_when_follow_emp
 }
 
 #[tokio::test]
-async fn wecom_resumes_existing_dsh_session_by_title_with_router_context() {
+async fn wecom_resumes_existing_dsh_session_by_title_with_agent_context() {
     let st = fixture().await;
     st.config.write().await.tools.default_repo_root.clear();
 
     let mock_model = Router::new().route(
         "/chat/completions",
         post(|Json(body): Json<Value>| async move {
-            let user_msg = body["messages"]
-                .as_array()
-                .and_then(|arr| arr.last())
-                .and_then(|m| m["content"].as_str())
-                .unwrap_or("");
-            assert!(
-                user_msg.contains("调研本周末体育比赛") && user_msg.contains("E:/wangzi"),
-                "router payload missing live session context: {user_msg}"
-            );
-            Json(json!({
-                "choices": [{
-                    "message": {
-                        "content": r#"{"intent":"dispatch_task","task":"补充明天的赛程","session":"sess-sports","confidence":0.95}"#
-                    }
-                }]
-            }))
+            let system=body["messages"][0]["content"].as_str().unwrap();
+            assert!(system.contains("调研本周末体育比赛") && system.contains("E:/wangzi"));
+            native_call("dsh_dispatch_or_resume",json!({"mode":"resume","workspace":"E:/wangzi","session":"sess-sports",
+                "prompt":"问一下明天的赛程","confidence":0.95}))
         }),
     );
     let model_addr = serve(mock_model).await;
@@ -1170,7 +1182,7 @@ async fn wecom_resumes_existing_dsh_session_by_title_with_router_context() {
                 }
                 "session/prompt" => {
                     assert_eq!(msg["args"]["request"]["sessionId"], "sess-sports");
-                    assert_eq!(msg["args"]["request"]["content"][0]["text"], "补充明天的赛程");
+                    assert_eq!(msg["args"]["request"]["content"][0]["text"], "问一下明天的赛程");
                     dsh_ws
                         .send(frame(json!({
                             "type": "rpc-result",
@@ -1261,16 +1273,13 @@ async fn conversational_dsh_options_query_and_dispatch_apply_options() {
     let mock_model = Router::new().route(
         "/chat/completions",
         post(|Json(body): Json<Value>| async move {
-            // Confirm router omits max_tokens so reasoning models do not truncate inside <think>.
-            assert!(body.get("max_tokens").is_none(), "router must omit max_tokens: {body}");
-            Json(json!({
-                "choices": [{
-                    "message": {
-                        "reasoning_content": "用户想用 gpt-6-luna high + workspace-write + 开启智能体团队续跑会话",
-                        "content": r#"{"intent":"dispatch_task","task":"调研今天天气","session":"sess-sports","model":"gpt-6-luna","reasoningEffort":"high","permission":"workspace-write","agentTeams":true,"confidence":0.96}"#
-                    }
-                }]
-            }))
+            assert!(body.get("max_tokens").is_none());
+            let last=body["messages"].as_array().unwrap().last().unwrap();
+            if last["role"]=="tool" {return Json(json!({"choices":[{"message":{"content":last["content"]}}]}));}
+            if last["content"].as_str().unwrap().contains("有哪些模型"){return native_call("dsh_list_options",json!({}));}
+            native_call("dsh_dispatch_or_resume",json!({"mode":"resume","workspace":"E:/wangzi","session":"sess-sports",
+                "prompt":"调研今天天气","model":"gpt-6-luna","reasoning_effort":"high","permission":"workspace-write",
+                "agent_teams":true,"confidence":0.96}))
         }),
     );
     let model_addr = serve(mock_model).await;
@@ -1450,7 +1459,7 @@ async fn conversational_dsh_options_query_and_dispatch_apply_options() {
     let dispatch = server::handle_master_message(
         st.clone(),
         MasterMessageInput {
-            content: "用 gpt-6-luna 推理强度 high 权限 workspace-write 开启智能体团队，续发调研今天天气".into(),
+            content: "继续 sess-sports，用 gpt-6-luna 推理强度 high 权限 workspace-write 开启智能体团队，调研今天天气".into(),
             source: "wecom",
             repo_root: None,
             force_dispatch: false,
@@ -1487,6 +1496,74 @@ async fn conversational_dsh_options_query_and_dispatch_apply_options() {
     })
     .await
     .unwrap();
+    let _ = std::fs::remove_dir_all(&st.data_dir);
+}
+
+#[tokio::test]
+async fn desktop_and_wecom_share_dsh_archive_and_directory_scope() {
+    let st = fixture().await;
+    {
+        let mut cfg = st.config.write().await;
+        cfg.wecom.bot_id = "testbot".into();
+        cfg.wecom.allowed_user_id = "alice".into();
+    }
+    let bridge = serve(Router::new().route("/bridge", get(server::ws_dsh_bridge))
+        .with_state(st.clone())).await;
+    let (mut dsh, _) = connect_async(format!("ws://{bridge}/bridge")).await.unwrap();
+    dsh.send(frame(json!({"type":"hello","clientId":"scope-test"}))).await.unwrap();
+    dsh.send(frame(json!({"type":"stream-item","streamId":"$workspaces","value":{
+        "type":"baseline","value":{"items":[
+            {"workspaceId":"north","path":"C:/North/Downloads","sessionIds":["a"]},
+            {"workspaceId":"south","path":"D:/South/Downloads","sessionIds":["b","arch"]},
+            {"workspaceId":"docs","path":"D:/South/Downloads/docs","sessionIds":["c"]}
+        ],"archivedSessionIds":["arch"]}
+    }}))).await.unwrap();
+    wait_for_workspace(&st, 3).await;
+    let responder = tokio::spawn(async move {
+        for _ in 0..2 {
+            let req = receive(&mut dsh).await;
+            assert_eq!(req["endpoint"], "session/list");
+            dsh.send(frame(json!({"type":"rpc-result","id":req["id"],"ok":true,"value":{"items":[
+                {"sessionId":"a","title":"北区清单","cwd":"C:/North/Downloads"},
+                {"sessionId":"b","title":"南区清单","cwd":"D:/runtime/tmp"},
+                {"sessionId":"arch","title":"归档内容","cwd":"D:/South/Downloads"},
+                {"sessionId":"c","title":"子目录清单","cwd":"D:/South/Downloads/docs"}
+            ]}}))).await.unwrap();
+        }
+    });
+    let query = "我只看 D:/South/Downloads 目录下的会话";
+    let desktop = server::handle_master_message(st.clone(), MasterMessageInput {
+        content: query.into(), source:"desktop", repo_root:None, force_dispatch:false,
+        dsh_options:None, worker:None,
+    }).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let state = st.clone();
+    let channel = tokio::spawn(async move {
+        let ws = wecom::connect(&url, "testbot", "fake").await.unwrap();
+        let cfg = state.config.read().await.wecom.clone();
+        wecom::listen(state, ws, &cfg, &mut Default::default()).await
+    });
+    let mut socket = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+    let auth = receive(&mut socket).await;
+    socket.send(frame(json!({"headers":auth["headers"],"errcode":0}))).await.unwrap();
+    socket.send(frame(json!({"cmd":"aibot_msg_callback","headers":{"req_id":"scope"},
+        "body":{"msgid":"scope","from":{"userid":"alice"},"chattype":"single",
+                "msgtype":"text","text":{"content":query}}
+    }))).await.unwrap();
+    let opening = receive(&mut socket).await;
+    socket.send(frame(json!({"headers":opening["headers"],"errcode":0}))).await.unwrap();
+    let reply = receive(&mut socket).await;
+    assert_eq!(reply["body"]["stream"]["finish"], true);
+    for text in [desktop.reply.as_str(), reply["body"]["stream"]["content"].as_str().unwrap()] {
+        assert!(text.contains("南区清单") && text.contains("D:/South/Downloads"), "{text}");
+        for excluded in ["北区清单", "子目录清单", "归档内容", "runtime/tmp"] {
+            assert!(!text.contains(excluded), "{text}");
+        }
+    }
+    responder.await.unwrap();
+    channel.abort();
+    let _ = channel.await;
     let _ = std::fs::remove_dir_all(&st.data_dir);
 }
 
@@ -1562,14 +1639,15 @@ async fn wecom_polishes_prompt_strips_action_card_and_uploads_file_natively() {
 
     let mock_model = Router::new().route(
         "/chat/completions",
-        post(|| async move {
-            Json(json!({
-                "choices": [{
-                    "message": {
-                        "content": r#"{"intent":"dispatch_task","task":"把 t-106 整理成一份精简版 Markdown 文件并发送到企业微信给我","session":"sess-ai","deliverFilesToWecom":true,"confidence":0.97}"#
-                    }
-                }]
-            }))
+        post(|Json(body):Json<Value>| async move {
+            // ZeroClaw appends its own tool and time instructions. Locate the
+            // live state by its section, independently of the prompt suffix.
+            let live = body["messages"][0]["content"].as_str().unwrap()
+                .split_once("当前本机实时状态：\n").unwrap().1.lines().next().unwrap();
+            let data: Value = serde_json::from_str(live).unwrap();
+            assert_eq!(data["focus"]["session"], "sess-ai");
+            native_call("dsh_dispatch_or_resume",json!({"mode":"resume","workspace":data["focus"]["workspace"],"session":"sess-ai",
+                "prompt":"把 t-106 整理成一份精简版 Markdown 文件并发送到企业微信给我","deliver_files_to_wecom":true,"confidence":0.97}))
         }),
     );
     let model_addr = serve(mock_model).await;
@@ -1699,7 +1777,7 @@ async fn wecom_polishes_prompt_strips_action_card_and_uploads_file_natively() {
                 "from": {"userid": "alice"},
                 "chattype": "single",
                 "msgtype": "text",
-                "text": {"content": "让 t-106 整理成精简妈当文件发给我企业微信上面"}
+                "text": {"content": "继续 sess-ai，把 t-106 整理成一份精简版 Markdown 文件并发送到企业微信给我"}
             }
         })))
         .await
@@ -1709,7 +1787,7 @@ async fn wecom_polishes_prompt_strips_action_card_and_uploads_file_natively() {
     let opening = receive(&mut wecom_ws).await;
     wecom_ws.send(frame(json!({"headers": opening["headers"], "errcode": 0}))).await.unwrap();
     let ack_stream = receive(&mut wecom_ws).await;
-    assert!(ack_stream["body"]["stream"]["content"].as_str().unwrap().contains("完成后自动回传文件"));
+    assert!(ack_stream["body"]["stream"]["content"].as_str().unwrap().contains("完成后自动回传文件"),"{ack_stream}");
 
     let mut saw_markdown = false;
     let mut saw_init = false;
@@ -1821,7 +1899,7 @@ async fn supervisor_uses_zeroclaw_memory_and_session_search_tools() {
                         "expected 10 unified DSH/WeCom/ZeroClaw tools: {body}"
                     );
                     Json(json!({
-                        "choices": [{
+                        "choices": [{"finish_reason":"tool_calls",
                             "message": {
                                 "content": "",
                                 "tool_calls": [
@@ -1875,7 +1953,7 @@ async fn supervisor_uses_zeroclaw_memory_and_session_search_tools() {
         st.clone(),
         MasterMessageInput {
             content: "记住以后调研默认用 wangzi，另外帮我找一下之前聊过的泊松模型".into(),
-            source: "wecom",
+            source: "desktop",
             repo_root: None,
             force_dispatch: false,
             dsh_options: None,
@@ -1886,7 +1964,8 @@ async fn supervisor_uses_zeroclaw_memory_and_session_search_tools() {
     assert!(outcome.reply.contains("已记住偏好"), "{}", outcome.reply);
 
     use zeroclaw_api::Memory as _;
-    let recalled = st.memory.recall("wangzi", 5, None).await.unwrap();
+    assert!(st.memory.recall("wangzi",5,Some("master/wecom")).await.unwrap().is_empty());
+    let recalled = st.memory.recall("wangzi", 5, Some("master/desktop")).await.unwrap();
     assert_eq!(recalled.len(), 1);
     assert!(recalled[0].content.contains("E:\\wangzi"));
     let _ = std::fs::remove_dir_all(&st.data_dir);
@@ -1915,7 +1994,7 @@ async fn supervisor_chat_tool_loop_configures_and_dispatches_dsh_on_followup() {
                 if n == 0 {
                     // Round 1: look up live options so voice-garbled "HY4.1worker布" maps to exact ID.
                     Json(json!({
-                        "choices": [{
+                        "choices": [{"finish_reason":"tool_calls",
                             "message": {
                                 "content": "",
                                 "tool_calls": [{
@@ -1929,24 +2008,16 @@ async fn supervisor_chat_tool_loop_configures_and_dispatches_dsh_on_followup() {
                 } else if n == 1 {
                     // Round 2: configure DSH session in wangzi AND dispatch resume.
                     Json(json!({
-                        "choices": [{
+                        "choices": [{"finish_reason":"tool_calls",
                             "message": {
                                 "content": "",
                                 "tool_calls": [
-                                    {
-                                        "id": "call_cfg",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "dsh_configure_session",
-                                            "arguments": r#"{"workspace":"wangzi","model":"workbuddy-ai/hy4.1-flash","permission":"workspace-write"}"#
-                                        }
-                                    },
                                     {
                                         "id": "call_disp",
                                         "type": "function",
                                         "function": {
                                             "name": "dsh_dispatch_or_resume",
-                                            "arguments": r#"{"workspace":"wangzi","session":"sess-wangzi","prompt":"检查赛程更新"}"#
+                                            "arguments": r#"{"mode":"resume","confidence":0.98,"workspace":"ws-wz","session":"sess-wangzi","prompt":"检查赛程更新","model":"workbuddy-ai/hy4.1-flash","permission":"workspace-write"}"#
                                         }
                                     }
                                 ]
@@ -2118,7 +2189,7 @@ async fn supervisor_chat_tool_loop_configures_and_dispatches_dsh_on_followup() {
     let outcome = server::handle_master_message(
         st.clone(),
         MasterMessageInput {
-            content: "WANGZI".into(),
+            content: "在 WANGZI 继续 sess-wangzi，用 workbuddy-ai/hy4.1-flash 权限 workspace-write 检查赛程更新".into(),
             source: "wecom",
             repo_root: None,
             force_dispatch: false,
@@ -2402,7 +2473,7 @@ async fn wecom_timed_question_cancel_race_and_multi_question_batch() {
         .await
         .unwrap();
 
-    let ack = wecom_reply(&mut wecom_ws, "t-dispatch", "alice", "single", "派单：核对发布方案").await;
+    let ack = wecom_reply(&mut wecom_ws, "t-dispatch", "alice", "single", "派单：在 timed-ws 核对发布方案").await;
     assert!(ack.contains("t-101"), "{ack}");
 
     let q1_push = timeout(Duration::from_secs(4), receive_alice_push(&mut wecom_ws))
@@ -2580,7 +2651,7 @@ async fn wecom_dsh_reconnect_invalidates_pending_question_without_redispatch() {
         .await
         .unwrap();
 
-    let ack = wecom_reply(&mut wecom_ws, "rc-dispatch", "alice", "single", "派单：验证断线重连").await;
+    let ack = wecom_reply(&mut wecom_ws, "rc-dispatch", "alice", "single", "派单：在 reconnect-ws 验证断线重连").await;
     assert!(ack.contains("t-101"), "{ack}");
     let q_push = timeout(Duration::from_secs(4), receive_alice_push(&mut wecom_ws))
         .await

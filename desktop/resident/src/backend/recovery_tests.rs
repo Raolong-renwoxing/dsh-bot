@@ -74,7 +74,7 @@ async fn wait_for_execution(st: &Arc<BackendState>, id: &str, expected: Approval
 async fn pending_marker(st: &Arc<BackendState>) -> String {
     // Exercise the real risk classifier, then substitute a local test command before any decision.
     st.config.write().await.tools.default_repo_root = st.data_dir.to_string_lossy().into_owned();
-    let outcome = server::handle_master_message(st.clone(), input("git push origin test")).await;
+    let outcome = server::handle_master_message(st.clone(), MasterMessageInput{repo_root:Some(st.data_dir.display().to_string()),..input("git push origin test")}).await;
     assert!(outcome.intercepted);
     st.commit(|s, _| {
         let a = s
@@ -277,11 +277,74 @@ async fn repeated_restart_preserves_completed_work_and_only_live_local_approvals
     );
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn state_lock_readonly_hidden_file_still_allows_durable_commits() {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let dir = std::env::temp_dir().join(format!("chaobot-lock-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("state.lock");
+    let flags = 0x1 | 0x2; // FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .attributes(flags)
+        .open(&path)
+        .unwrap();
+    let st = BackendState::init_at(dir.clone()).await;
+    st.commit(|state, _| {
+        state.task_counter = 345;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(disk(&st).task_counter, 345);
+    assert_eq!(path.metadata().unwrap().file_attributes() & flags, flags);
+    assert!(matches!(
+        std::fs::File::open(&path).unwrap().try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(st);
+    let mut permissions = path.metadata().unwrap().permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn state_lock_retries_before_reading_the_snapshot() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("chaobot-lock-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(dir.join("state.lock"))
+        .unwrap();
+    let (st, ()) = tokio::join!(BackendState::init_at(dir.clone()), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let snapshot = json!({
+            "taskCounter": 456, "tasks": [], "messages": {}, "approvals": {},
+            "routines": [], "activities": [], "daemonLogs": []
+        });
+        std::fs::write(dir.join("state.json"), snapshot.to_string()).unwrap();
+        drop(holder);
+    });
+    st.commit(|_, _| Ok(())).await.unwrap();
+    assert_eq!(disk(&st).task_counter, 456);
+    drop(st);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn corrupt_snapshot_and_second_writer_cannot_overwrite_user_state() {
     let st = fixture().await;
     let id = pending_marker(&st).await;
     let other = BackendState::init_at(st.data_dir.clone()).await;
+    let error = other.commit(|_, _| Ok(())).await.unwrap_err();
+    assert!(error.contains("任务状态锁已被占用"), "{error}");
     assert_eq!(
         decide(&other, &id, "approved").await.status(),
         StatusCode::CONFLICT
@@ -439,7 +502,7 @@ async fn model(st: &BackendState, rounds: Vec<Vec<Value>>) -> Arc<AtomicUsize> {
                     let n = calls.fetch_add(1, Ordering::SeqCst);
                     json!({"content":"", "tool_calls":rounds.get(n).cloned().unwrap_or_default()})
                 };
-                Json(json!({"choices":[{"message":message}]}))
+                Json(json!({"choices":[{"finish_reason":"tool_calls","message":message}]}))
             }
         }),
     );
@@ -478,8 +541,8 @@ async fn multiround_tool_gate_stops_batch_and_keeps_receipts_across_restart() {
     )
     .await;
     let result =
-        server::handle_master_message(st.clone(), input("请根据对话处理接下来的工作")).await;
-    assert!(result.intercepted, "{}", result.reply);
+        server::handle_master_message(st.clone(), input("记住 milestone 这个阶段")).await;
+    assert!(!result.intercepted && result.dispatched_task_ids.is_empty(), "{}", result.reply);
     assert_eq!(count.load(Ordering::SeqCst), 2);
     let st = reopen(st).await;
     let state = disk(&st);
@@ -496,9 +559,8 @@ async fn multiround_tool_gate_stops_batch_and_keeps_receipts_across_restart() {
     assert_eq!(st.memory.stats().await.unwrap().total_entries, 1);
     let receipt = st.memory.recall("milestone", 3, None).await.unwrap();
     assert!(steps[0].summary.contains(&receipt[0].id));
-    assert_eq!(state.approvals.len(), 1);
-    let id = state.approvals.keys().next().unwrap();
-    assert!(decide(&st, id, "rejected").await.status().is_success());
+    assert!(state.approvals.is_empty(), "an invented git push must not become executable");
+    assert!(state.tasks.is_empty());
     assert_eq!(st.memory.stats().await.unwrap().total_entries, 1);
     assert_eq!(count.load(Ordering::SeqCst), 2);
 }
@@ -527,14 +589,15 @@ async fn repeated_mutation_and_round_limit_stop_without_claiming_completion() {
             .len(),
         1
     );
-    let count = model(
-        &st,
-        vec![vec![call("read", "memory_recall", json!({"query":"same"}))]; 5],
-    )
-    .await;
+    // Unique reads exercise the actual upstream iteration budget without
+    // tripping its independent repetition detector.
+    let limit = zc_config::runtime_defaults::MAX_TOOL_ITERATIONS;
+    let count = model(&st, (0..=limit).map(|n| {
+        vec![call(&format!("read-{n}"), "memory_recall", json!({"query":format!("same{n}")}))]
+    }).collect()).await;
     let result = server::handle_master_message(st.clone(), input("回想偏好")).await;
-    assert_eq!(count.load(Ordering::SeqCst), 5);
-    assert!(result.reply.contains("上限") && !result.reply.contains("已执行完毕"));
+    assert_eq!(count.load(Ordering::SeqCst), limit, "{}", result.reply);
+    assert!(result.reply.contains("上限") && !result.reply.contains("已执行完毕"), "{}", result.reply);
 }
 
 #[tokio::test]
@@ -583,6 +646,11 @@ async fn restart_and_review_continue_only_the_new_instruction_in_the_original_se
         a.dispatched_task_id().is_some(),
         b.dispatched_task_id().is_some()
     );
+    let list=receive(&mut ws).await;
+    assert_eq!(list["endpoint"],"session/list");
+    ws.send(frame(json!({"type":"rpc-result","id":list["id"],"ok":true,
+        "value":{"items":[{"sessionId":"session-t-1","cwd":st.data_dir,"running":false}]}
+    }))).await.unwrap();
     let follow = receive(&mut ws).await;
     assert_eq!(follow["endpoint"], "session/follow");
     let prompt = receive(&mut ws).await;
@@ -780,7 +848,7 @@ async fn failed_configuration_stops_dependent_mutations_in_same_batch() {
         .as_ref()
         .unwrap();
     assert_eq!(steps.len(), 1);
-    assert_eq!(steps[0].status, "error");
+    assert_eq!(steps[0].status, "blocked");
 }
 
 #[tokio::test]
@@ -863,7 +931,7 @@ async fn master_high_risk_approval_resolves_named_workspace_instead_of_default_r
 }
 
 #[tokio::test]
-async fn desktop_wecom_send_file_is_rejected_and_wecom_intercepted_turn_keeps_prior_dispatch() {
+async fn desktop_wecom_send_file_is_rejected_and_mixed_mutations_are_atomic() {
     let st = fixture().await;
     let workspace_dir = std::env::temp_dir().join(format!("chaobot-ws-{}", Uuid::new_v4()));
     let note_file = workspace_dir.join("report.txt");
@@ -875,7 +943,7 @@ async fn desktop_wecom_send_file_is_rejected_and_wecom_intercepted_turn_keeps_pr
         &st,
         "desktop",
         "wecom_send_file",
-        &json!({"file_path": note_file.display().to_string()}),
+        &json!({"file_path": note_file.display().to_string()}),None,
     )
     .await;
     assert_eq!(desktop_res.status, "error", "{}", desktop_res.text);
@@ -920,6 +988,12 @@ async fn desktop_wecom_send_file_is_rejected_and_wecom_intercepted_turn_keeps_pr
         ]],
     )
     .await;
+    let probe=tokio::spawn(async move{
+        let req=receive(&mut ws).await;
+        assert_eq!(req["endpoint"],"session/list");
+        ws.send(frame(json!({"type":"rpc-result","id":req["id"],"ok":true,"value":{"items":[]}}))).await.unwrap();
+        assert!(timeout(Duration::from_millis(600),ws.next()).await.is_err());
+    });
     let outcome = server::handle_master_message(
         st.clone(),
         MasterMessageInput {
@@ -932,9 +1006,10 @@ async fn desktop_wecom_send_file_is_rejected_and_wecom_intercepted_turn_keeps_pr
         },
     )
     .await;
-    assert!(outcome.intercepted, "{}", outcome.reply);
-    assert_eq!(outcome.dispatched_task_ids.len(), 1);
-    assert_eq!(outcome.outbound_files, vec![note_file.clone()]);
+    assert!(!outcome.intercepted && outcome.reply.contains("未执行"), "{}", outcome.reply);
+    assert!(outcome.dispatched_task_ids.is_empty() && outcome.outbound_files.is_empty());
+    assert!(disk(&st).tasks.is_empty() && disk(&st).approvals.is_empty());
+    probe.await.unwrap();
     let _ = std::fs::remove_dir_all(&workspace_dir);
 }
 

@@ -477,6 +477,11 @@ pub struct ActivityEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
+    // The desktop timeline stays unified. Model context and follow-ups are private to a conversation.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) master_scopes: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) focus: HashMap<String, super::routing::Focus>,
     /// Only active tool loops. Finished traces move to the corresponding assistant message.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub active_turns: HashMap<String, Vec<ExecutionStep>>,
@@ -600,4 +605,10 @@ pub struct DshOptions {
     pub reasoning_effort: Option<String>,
     pub permission: Option<String>,
     pub agent_teams: Option<bool>,
+}
+
+impl DshOptions {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.reasoning_effort.is_none() && self.permission.is_none() && self.agent_teams.is_none()
+    }
 }

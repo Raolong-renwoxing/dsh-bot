@@ -4,17 +4,11 @@ version = "0.4.0"
 description = "ChaoBot native Windows launcher, tray and local backend"
 authors = ["ChaoBot"]
 edition = "2021"
-default-run = "chaobot-desktop"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:windows-sys", "dep:windows", "dep:embed-resource"]
+desktop = ["dep:windows-sys", "dep:windows"]
 headless = []
-
-[[bin]]
-name = "chaobot-desktop"
-path = "src/main.rs"
-required-features = ["desktop"]
 
 [[bin]]
 name = "chaobot-core"
@@ -24,10 +18,15 @@ required-features = ["headless"]
 [lib]
 name = "chaobot_desktop_lib"
 
-[build-dependencies]
-embed-resource = { version = "3", optional = true }
-
 [dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+# The standalone kernel was split from runtime after the v0.9.1 release.
+zc-kernel = { package = "zeroclaw-kernel", git = "https://github.com/zeroclaw-labs/zeroclaw.git", rev = "21873db6e76ec43ad8bb5e5b5f177b20592e1461", default-features = false }
+zc-api = { package = "zeroclaw-api", git = "https://github.com/zeroclaw-labs/zeroclaw.git", rev = "21873db6e76ec43ad8bb5e5b5f177b20592e1461", default-features = false }
+zc-config = { package = "zeroclaw-config", git = "https://github.com/zeroclaw-labs/zeroclaw.git", rev = "21873db6e76ec43ad8bb5e5b5f177b20592e1461", default-features = false }
+zc-memory = { package = "zeroclaw-memory", git = "https://github.com/zeroclaw-labs/zeroclaw.git", rev = "21873db6e76ec43ad8bb5e5b5f177b20592e1461", default-features = false }
+zc-providers = { package = "zeroclaw-providers", git = "https://github.com/zeroclaw-labs/zeroclaw.git", rev = "21873db6e76ec43ad8bb5e5b5f177b20592e1461", default-features = false }
 zeroclaw-api.workspace = true
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-providers.workspace = true

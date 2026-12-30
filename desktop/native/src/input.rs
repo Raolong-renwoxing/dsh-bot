@@ -1,4 +1,4 @@
-use crate::{editor, feed::Event};
+use crate::{editor, feed::Event, view::Theme};
 use async_channel::Sender;
 use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -32,6 +32,7 @@ struct EditState {
     ime:Cell<bool>,
     ime_end:Cell<Option<std::time::Instant>>,
     ink:Cell<u32>,
+    hint_color:Cell<u32>,
     paper:Cell<u32>,
     hint:std::cell::RefCell<Vec<u16>>,
     brush:Cell<HBRUSH>,
@@ -87,7 +88,7 @@ unsafe extern "system" fn edit_proc(
                 let dc=GetDC(hwnd);
                 if !dc.is_null(){
                     let old=SelectObject(dc,SendMessageW(hwnd,WM_GETFONT,0,0) as _);
-                    SetTextColor(dc, color(((s.ink.get()&0xfefefe)>>1)+((s.paper.get()&0xfefefe)>>1)));
+                    SetTextColor(dc, color(s.hint_color.get()));
                     SetBkMode(dc,TRANSPARENT as i32);
                     let mut area=RECT::default();GetClientRect(hwnd,&mut area);area.left+=2;
                     DrawTextW(dc,hint.as_ptr(),hint.len() as i32,&mut area,DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
@@ -154,7 +155,7 @@ impl Input {
             assert!(!hwnd.is_null(), "无法创建原生编辑框");
             assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA), 0);
             // The boxed sender stays at the same address until the subclass is removed.
-            let state=Box::new(EditState{hwnd,tx,single,ime:Cell::default(),ime_end:Cell::default(),ink:Cell::default(),paper:Cell::default(),brush:Cell::new(null_mut()),layout:Cell::new((false,1)),hint:Default::default()});
+            let state=Box::new(EditState{hwnd,tx,single,ime:Cell::default(),ime_end:Cell::default(),ink:Cell::default(),hint_color:Cell::default(),paper:Cell::default(),brush:Cell::new(null_mut()),layout:Cell::new((false,1)),hint:Default::default()});
             let ptr=(&*state as *const EditState) as usize;
             assert_ne!(SetWindowSubclass(parent,Some(parent_proc),hwnd as usize,ptr),0);
             assert_ne!(
@@ -187,12 +188,12 @@ impl Input {
         }
     }
     pub fn layout(&self)->(bool,i32){self.state.layout.get()}
-    pub fn place(&self, bounds: Bounds<Pixels>, scale: f32, ink:u32,paper:u32,hint:&str) {
+    pub fn place(&self, bounds: Bounds<Pixels>, scale: f32, theme:Theme,paper:u32,hint:&str) {
         let s=&self.state;
         let hint:Vec<_>=hint.encode_utf16().collect();
         unsafe{
-            if s.paper.get()!=paper || s.ink.get()!=ink || *s.hint.borrow()!=hint {
-                s.paper.set(paper);s.ink.set(ink);s.hint.replace(hint);
+            if s.paper.get()!=paper || s.ink.get()!=theme.ink || s.hint_color.get()!=theme.dim || *s.hint.borrow()!=hint {
+                s.paper.set(paper);s.ink.set(theme.ink);s.hint_color.set(theme.dim);s.hint.replace(hint);
                 let prev=s.brush.replace(CreateSolidBrush(color(paper)));
                 if !prev.is_null(){DeleteObject(prev);}
                 InvalidateRect(self.hwnd,null_mut(),1);

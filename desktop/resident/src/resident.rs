@@ -41,48 +41,23 @@ impl Profile {
         Ok(Self { dir, pipe, custom })
     }
 
-    fn spawn(&self, role: &str) -> io::Result<std::process::Child> {
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg(role);
-        self.launch(cmd, &[])
-    }
-
-    fn client(&self, file: &str) -> io::Result<()> {
-        self.client_with(file, &[])
-    }
-
-    fn client_with(&self, file: &str, extra: &[String]) -> io::Result<()> {
-        let path = self.client_path(file);
-        if !path.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("同目录缺少 {file}"),
-            ));
-        }
-        let cmd = Command::new(path);
-        self.launch(cmd, extra).map(|_| ())
-    }
-
-    fn client_path(&self, file: &str) -> PathBuf {
-        std::env::current_exe()
-            .map(|exe| exe.with_file_name(file))
-            .unwrap_or_else(|_| PathBuf::from(file))
-    }
-
     fn main_window(&self, target: Option<&str>) -> io::Result<()> {
         if let Some(id) = target.filter(|id| !id.is_empty()) {
-            self.client_with("chaobot-native.exe", &["--session".into(), id.into()])
+            self.spawn("--chat-window", &["--session", id])?;
         } else {
-            self.client("chaobot-native.exe")
+            self.spawn("--chat-window", &[])?;
         }
+        Ok(())
     }
 
     fn close_window(&self) -> io::Result<()> {
-        self.client_with("chaobot-native.exe", &["--close-window".into()])
+        self.spawn("--chat-window", &["--close-window"]).map(|_| ())
     }
 
-    fn launch(&self, mut cmd: Command, extra: &[String]) -> io::Result<std::process::Child> {
-        cmd.creation_flags(0x08000000)
+    fn spawn(&self, role: &str, extra: &[&str]) -> io::Result<std::process::Child> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(role)
+            .creation_flags(0x08000000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -186,7 +161,13 @@ fn notify(app: &Arc<Host>, notice: backend::notifications::Notice) -> windows::c
 }
 
 fn background(profile: Profile) -> Result<(), String> {
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    // Match ZeroClaw's worker stack for deeply nested Agent/tool futures.
+    // The linker's --stack only applies to the initial thread.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .map_err(|e| e.to_string())?;
     let (server, listener, state, mut feed, summary) = runtime.block_on(async {
         let server = control::listen(&profile.pipe, true).map_err(|e| e.to_string())?;
         let (listener, state) = backend::prepare(Some(profile.dir.clone())).await?;
@@ -275,7 +256,7 @@ async fn handshake(profile: &Profile, request: Request, launch: bool) -> io::Res
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound && launch => {
                 if child.is_none() {
-                    child = Some(profile.spawn("--background")?);
+                    child = Some(profile.spawn("--background", &[])?);
                 }
                 if child.as_mut().unwrap().try_wait()?.is_some() {
                     return Err(io::Error::other(
@@ -342,8 +323,9 @@ fn start() -> Result<(), String> {
     match role {
         Role::Background => background(profile),
         Role::Quick => profile
-            .client("chaobot-quick.exe")
-            .map_err(|e| format!("无法启动 chaobot-quick.exe，请检查同目录文件：{e}")),
+            .spawn("--quick-window", &[])
+            .map(|_| ())
+            .map_err(|e| format!("无法启动快捷输入：{e}")),
         Role::Gpui(session) => profile
             .main_window(session.as_deref())
             .map_err(|e| e.to_string()),

@@ -4,9 +4,7 @@ use std::{
 };
 
 pub fn desktop() -> Result<Command, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name("ChaoBot.exe");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.creation_flags(0x08000000)
         .stdin(Stdio::null())
@@ -30,9 +28,9 @@ pub fn ensure_background() -> Result<(), String> {
     let status = desktop()?
         .arg("--ensure-background")
         .status()
-        .map_err(|_| "请将原生窗口与新版 ChaoBot.exe 放在同一目录。")?;
+        .map_err(|e| format!("无法启动 ChaoBot 后台：{e}"))?;
     if !status.success() {
-        return Err("无法确认同目录后台，请检查旧版本和 8787 端口。".into());
+        return Err("无法连接当前版本的后台，请先从托盘退出旧版 ChaoBot，或检查 8787 端口。".into());
     }
     Ok(())
 }

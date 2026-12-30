@@ -20,13 +20,18 @@ pub struct DshWorkspaceInfo {
     pub id: String,
     pub name: String,
     pub path: String,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     session_ids: Vec<String>,
     #[serde(default, skip_serializing)]
     archived: bool,
 }
 
 impl DshWorkspaceInfo {
+    pub(super) fn owner<'a>(workspaces: &'a [Self], session_id: &str) -> Option<&'a str> {
+        workspaces.iter().find(|w| w.session_ids.iter().any(|id| id == session_id))
+            .map(|w| w.path.as_str())
+    }
+
     pub fn from_path(id: String, name: String, path: String) -> Self {
         Self {
             id,
@@ -47,6 +52,10 @@ struct WorkspaceCache {
 
 impl WorkspaceCache {
     fn apply(&mut self, frame: &Value) {
+        if frame["type"] == "baseline" {
+            self.archived.clear();
+            self.archived_workspaces.clear();
+        }
         let baseline = matches!(frame["type"].as_str(), Some("baseline" | "replace") | None);
         if baseline || frame["type"] == "archived" {
             if let Some(arr) = frame["value"]["archivedSessionIds"]
@@ -77,12 +86,7 @@ impl WorkspaceCache {
     fn visible(&self) -> Vec<DshWorkspaceInfo> {
         self.items
             .iter()
-            .filter(|w| {
-                !w.archived
-                    && !self.archived_workspaces.contains(&w.id)
-                    && (w.session_ids.is_empty()
-                        || w.session_ids.iter().any(|id| !self.archived.contains(id)))
-            })
+            .filter(|w| !w.archived && !self.archived_workspaces.contains(&w.id))
             .cloned()
             .collect()
     }
@@ -98,6 +102,36 @@ impl WorkspaceCache {
         }
         ids
     }
+
+    fn sessions(&self, rows: &Value) -> Vec<DshSessionSummary> {
+        let mut archived = self.archived_ids();
+        for row in activity::session_rows(rows).unwrap_or_default() {
+            if is_archived(row) || is_archived(&row["projections"]["values"]) {
+                if let Some(id) = session_id(row) {
+                    archived.insert(id.to_owned());
+                }
+            }
+        }
+        let mut owners=HashMap::new();
+        for ws in &self.items {
+            for id in &ws.session_ids {
+                if owners.insert(id.as_str(),&ws.path).is_some_and(|prev|!same_path(prev,&ws.path)){
+                    // Contradictory membership cannot authorize a resume.
+                    archived.insert(id.clone());
+                }
+            }
+        }
+        let mut sessions = parse_session_list(rows, usize::MAX);
+        sessions.retain(|s| !archived.contains(&s.id)
+            && !s.parent_session_id.as_ref().is_some_and(|id| archived.contains(id)));
+        for session in &mut sessions {
+            if let Some(&path) = owners.get(session.id.as_str()) {
+                session.workspace_path = Some(path.clone());
+                session.cwd.get_or_insert_with(|| path.clone());
+            }
+        }
+        sessions
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,6 +141,8 @@ pub struct DshSessionSummary {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(default)]
@@ -121,6 +157,12 @@ pub struct DshSessionSummary {
     pub plan_mode: Option<bool>,
     #[serde(default)]
     pub plan_pending: bool,
+}
+
+impl DshSessionSummary {
+    pub fn directory(&self) -> Option<&str> {
+        self.workspace_path.as_deref().or(self.cwd.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +181,8 @@ pub struct DshBridgeStatus {
     pub plugin_path_hint: String,
     pub workspace_count: usize,
     pub workspaces: Vec<DshWorkspaceInfo>,
+    #[serde(default)]
+    pub archived_session_ids: Vec<String>,
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -288,7 +332,11 @@ impl DshDesktopBridge {
     pub async fn status_snapshot(&self, bridge_port: u16, has_token: bool) -> DshBridgeStatus {
         let connected = self.is_connected();
         let info = self.connection_info().await;
-        let workspaces = self.workspaces_snapshot().await;
+        let (workspaces, mut archived_session_ids) = {
+            let cache = self.workspaces_cache.read().await;
+            (cache.visible(), cache.archived_ids().into_iter().collect::<Vec<_>>())
+        };
+        archived_session_ids.sort_unstable();
         let last_error = self.last_error.read().await.clone();
         let dsh_home = resolve_dsh_home();
         let dsh_home_detected = dsh_home.exists();
@@ -329,6 +377,7 @@ impl DshDesktopBridge {
             plugin_path_hint: resolve_bridge_plugin_path_hint(),
             workspace_count: workspaces.len(),
             workspaces,
+            archived_session_ids,
             detail,
             last_error,
         }
@@ -358,6 +407,7 @@ impl DshDesktopBridge {
     ) -> Result<(String, String), String> {
         self.disconnect().await;
         *self.last_error.write().await = None;
+        *self.workspaces_cache.write().await=WorkspaceCache::default();
 
         let bridge_id = self.bridge_seq.fetch_add(1, Ordering::Relaxed);
         let default_home = resolve_dsh_home().to_string_lossy().to_string();
@@ -509,6 +559,8 @@ impl DshDesktopBridge {
                                             }
                                         } else if stream_id == "$workspaces" {
                                             {
+                                                let current=me.session.read().await;
+                                                if !current.as_ref().is_some_and(|s|s.id==bridge_id){continue;}
                                                 let mut guard = me.workspaces_cache.write().await;
                                                 guard.apply(&value);
                                             }
@@ -741,19 +793,39 @@ impl DshDesktopBridge {
         self.follow_streams.lock().unwrap().remove(session_id);
     }
 
-    pub async fn apply_options(&self, id: &str, opts: &crate::backend::models::DshOptions) -> Result<(), String> {
+    pub(super) async fn apply_options(
+        &self,
+        connection: &Connection,
+        id: &str,
+        opts: &crate::backend::models::DshOptions,
+    ) -> Result<(), String> {
         if let (Some(provider), Some(model)) = (&opts.provider, &opts.model) {
             let mut request = json!({"sessionId":id, "provider":provider, "model":model});
             if let Some(effort) = &opts.reasoning_effort {
                 request["reasoningEffort"] = json!(effort);
             }
-            self.call_unary("session/selectModel", json!({"request":request})).await?;
+            self.call_bound(
+                connection,
+                "session/selectModel",
+                json!({"request":request}),
+            )
+            .await?;
         }
         if let Some(enabled) = opts.agent_teams {
-            self.call_unary("agentTeams/setEnabled", json!({"agentId":id,"enabled":enabled})).await?;
+            self.call_bound(
+                connection,
+                "agentTeams/setEnabled",
+                json!({"agentId":id,"enabled":enabled}),
+            )
+            .await?;
         }
         if let Some(preset) = &opts.permission {
-            self.call_unary("permissionPresets/set", json!({"request":{"sessionId":id,"preset":preset}})).await?;
+            self.call_bound(
+                connection,
+                "permissionPresets/set",
+                json!({"request":{"sessionId":id,"preset":preset}}),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -765,11 +837,7 @@ impl DshDesktopBridge {
         if !(val.is_array() || val["sessions"].is_array() || val["items"].is_array()) {
             return Err("DSH 桌面端未返回有效的会话列表".to_string());
         }
-        let archived = self.archived_session_ids().await;
-        let mut sessions = parse_session_list(&val, usize::MAX);
-        sessions.retain(|s| !archived.contains(&s.id)
-            && !s.parent_session_id.as_ref().is_some_and(|id| archived.contains(id)));
-        Ok(sessions)
+        Ok(self.workspaces_cache.read().await.sessions(&val))
     }
 
     pub async fn transcript(&self, id: &str) -> Result<String, String> {
@@ -817,8 +885,9 @@ impl DshDesktopBridge {
             .collect())
     }
 
-    pub async fn session_create(
+    async fn session_create(
         &self,
+        connection: &Connection,
         workspace_id: Option<&str>,
         cwd: Option<&str>,
     ) -> Result<String, String> {
@@ -827,14 +896,15 @@ impl DshDesktopBridge {
         } else if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
             json!({ "cwd": c.trim() })
         } else {
-            json!({})
+            return Err("缺少可验证的目标目录，未创建会话。".into());
         };
         let val = self
-            .call_unary("session/create", json!({ "request": req }))
+            .call_bound(connection, "session/create", json!({ "request": req }))
             .await?;
         val["sessionId"]
             .as_str()
             .or_else(|| val["id"].as_str())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .ok_or_else(|| format!("DSH 桌面端 session/create 未返回 sessionId: {val}"))
     }
@@ -1221,6 +1291,7 @@ pub(super) async fn run_dsh_desktop_turn(
     timeout_secs: u64,
     options: Option<&crate::backend::models::DshOptions>,
     progress: Option<(&super::state::BackendState, &str, &str, Option<&Route>)>,
+    binding: Option<&(u64, super::routing::Focus)>,
 ) -> Result<DshTurnOutcome, String> {
     if !bridge.is_connected() {
         return Err(
@@ -1229,19 +1300,57 @@ pub(super) async fn run_dsh_desktop_turn(
         );
     }
 
-    let connection = bridge.connection().await.ok_or("DSH 桌面端握手尚未完成。")?;
+    let connection = bridge
+        .connection()
+        .await
+        .ok_or("DSH 桌面端握手尚未完成。")?;
     // Match an existing DSH Desktop workspace when possible so DSH Desktop groups the session cleanly.
     let workspaces = bridge.workspaces_snapshot().await;
-    let matched_ws_id = workspaces
+    let mut candidates = workspaces
         .iter()
-        .find(|w| same_path(&w.path, working_dir))
-        .map(|w| w.id.clone());
+        .filter(|w| same_path(&w.path, working_dir));
+    let matched_ws_id = candidates.next().map(|w| w.id.clone());
+    if candidates.next().is_some() {
+        return Err("目标路径对应多个工作区，未执行。".into());
+    }
 
-    let session_id = match existing_session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("dsh_t-"))
-    {
-        Some(existing) => existing.to_string(),
+    if let Some((id, focus)) = binding {
+        let discovered = matched_ws_id.is_none() && focus.workspace.starts_with("cwd:");
+        if *id != connection.id
+            || !same_path(&focus.path, working_dir)
+            || (!discovered && matched_ws_id.as_ref() != Some(&focus.workspace))
+        {
+            return Err("连接或目标目录发生变化，未执行。".into());
+        }
+        if discovered
+            && existing_session_id.is_none()
+            && !bridge
+                .session_activity()
+                .await?
+                .iter()
+                .any(|s| !s.is_subagent && s.directory().is_some_and(|p| same_path(p, working_dir)))
+        {
+            return Err("无法再核验目标路径，未创建会话。".into());
+        }
+    }
+    let session_id = match existing_session_id.map(str::trim) {
+        Some(existing) if existing.is_empty() || existing.starts_with("dsh_t-") => {
+            return Err("无法核验原会话。".into())
+        }
+        Some(existing) => {
+            let list = bridge.session_activity().await?;
+            let mut live = list.iter().filter(|s| s.id == existing && !s.is_subagent);
+            let s = live.next().ok_or("原会话已归档或不存在。")?;
+            if live.next().is_some()
+                || s.active
+                || !(s.directory().is_some_and(|p| same_path(p, working_dir))
+                    || (binding.is_none()
+                        && s.cwd.as_deref().is_some_and(|p| same_path(p, working_dir))))
+            {
+                return Err("原会话忙碌或目录不一致，未执行。".into());
+            }
+            existing.to_string()
+        }
         None => {
             let cwd_arg = if !working_dir.trim().is_empty() && Path::new(working_dir).is_dir() {
                 Some(working_dir)
@@ -1249,12 +1358,17 @@ pub(super) async fn run_dsh_desktop_turn(
                 None
             };
             bridge
-                .session_create(matched_ws_id.as_deref(), cwd_arg)
+                .session_create(&connection, matched_ws_id.as_deref(), cwd_arg)
                 .await?
         }
     };
 
-    if !bridge.active_turns.lock().unwrap().insert(session_id.clone()) {
+    if !bridge
+        .active_turns
+        .lock()
+        .unwrap()
+        .insert(session_id.clone())
+    {
         return Err("该 DSH 会话正在执行另一轮任务，请等待本轮完成。".into());
     }
     let mut turn = ActiveTurn {
@@ -1268,7 +1382,7 @@ pub(super) async fn run_dsh_desktop_turn(
         state.update_dsh_progress(task_id, attempt, &session_id, TaskStatus::Running).await?;
     }
     if let Some(options) = options {
-        bridge.apply_options(&session_id, options).await?;
+        bridge.apply_options(&connection,&session_id, options).await?;
     }
     let mut rx = bridge.subscribe();
     let follow_stream_id = bridge.ensure_follow_session(&session_id).await?;
@@ -2072,6 +2186,7 @@ pub fn parse_session_list(val: &Value, limit: usize) -> Vec<DshSessionSummary> {
                 plan_mode: values["plan"]["active"].as_bool(),
                 plan_pending: values["plan"]["pending"].as_bool().unwrap_or(false),
                 cwd: activity::session_cwd(s).map(str::to_string),
+                workspace_path: None,
                 updated_at,
                 active,
             })
@@ -2119,19 +2234,29 @@ mod tests {
     }
 
     #[test]
-    fn archived_workspace_members_remain_hidden_until_restored() {
+    fn archive_filters_members_without_removing_the_workspace_or_its_order() {
         let mut cache = WorkspaceCache::default();
         cache.apply(&json!({"type":"baseline","value":{
             "archivedSessionIds":["a"],
             "items":[{"workspaceId":"one","path":"p","sessionIds":["a"]},
                      {"workspaceId":"two","path":"q","sessionIds":["b"]}]
         }}));
-        assert_eq!(cache.visible().len(), 1);
-        assert_eq!(cache.visible()[0].id, "two");
+        let rows = json!([{"sessionId":"a"},{"sessionId":"b"},
+            {"sessionId":"child","origin":"subagent","parentSessionId":"a"}]);
+        assert_eq!(cache.visible().len(), 2);
+        assert_eq!(cache.sessions(&rows).len(), 1);
+        assert_eq!(cache.sessions(&rows)[0].directory(), Some("q"));
         cache.apply(&json!({"type":"archived","archivedSessionIds":["a","b"]}));
-        assert!(cache.visible().is_empty());
+        assert_eq!(cache.visible().len(), 2);
+        assert!(cache.sessions(&rows).is_empty());
         cache.apply(&json!({"type":"archived","archivedSessionIds":[]}));
         assert_eq!(cache.visible().len(), 2);
+        assert_eq!(cache.sessions(&rows).len(), 3);
+        assert_eq!(cache.sessions(&rows)[0].directory(), Some("p"));
+        cache.apply(&json!({"type":"archived","archivedSessionIds":["b"]}));
+        cache.apply(&json!({"type":"baseline","value":{"items":[],"archivedSessionIds":[]}}));
+        assert!(cache.archived_ids().is_empty());
+        assert_eq!(cache.sessions(&rows)[1].directory(), None);
         let sessions = parse_session_list(
             &json!([
                 {"sessionId":"a","archived":true},{"sessionId":"b"}

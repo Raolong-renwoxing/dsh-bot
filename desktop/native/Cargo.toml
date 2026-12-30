@@ -6,7 +6,12 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
+chaobot-desktop = { path = "../resident" }
+chaobot-quick = { path = "../quick" }
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform = { version = "=0.3.0", default-features = false }
 serde = { version = "1", features = ["derive"] }

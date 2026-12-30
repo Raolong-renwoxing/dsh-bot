@@ -43,8 +43,7 @@ pub(super) async fn maybe_intercept_high_risk(
         .commit(|state, events| {
             let (target_path, branch_name) = if session_id == "chaobot" {
                 (
-                    repo_root
-                        .unwrap_or(&cfg.tools.default_repo_root)
+                    repo_root.ok_or("审批缺少工作目录。")?
                         .to_string(),
                     None,
                 )

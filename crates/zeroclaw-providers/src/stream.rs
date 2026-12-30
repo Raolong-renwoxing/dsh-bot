@@ -110,6 +110,9 @@ impl Completion {
             }
             self.anthropic(&data)?;
         } else if let Some(choice) = data["choices"].get(0) {
+            ensure!(data["choices"].as_array().is_some_and(|a|a.len()==1) &&
+                choice["index"].as_u64().unwrap_or(0)==0 && choice["delta"]["refusal"].is_null(),
+                "模型返回了多个候选或拒绝执行。");
             self.openai(choice)?;
         }
         if self.calls.is_empty() && before < self.content.len() {
@@ -141,6 +144,7 @@ impl Completion {
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for call in calls {
+                ensure!(call["type"].is_null() || call["type"]=="function","未知的工具调用类型。");
                 let idx = call["index"]
                     .as_u64()
                     .ok_or_else(|| anyhow!("工具调用缺少序号。"))?;
@@ -269,7 +273,7 @@ impl Completion {
             });
         }
         let (clean, thinking) = split_thinking_and_content(&self.content, Some(&self.thinking));
-        let (content, tool_calls) = extract_tool_calls(native, &clean);
+        let (content, tool_calls) = if native.is_empty(){(clean,Vec::new())}else{extract_tool_calls(native, &clean)};
         Ok(ChatResponse {
             content,
             thinking,

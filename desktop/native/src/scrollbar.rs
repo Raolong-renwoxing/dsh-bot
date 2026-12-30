@@ -280,8 +280,8 @@ impl Element for Area {
                     .w(px(4.))
                     .h(px(thumb.height))
                     .rounded_full()
-                    .bg(rgb(t.line))
-                    .hover(move |s| s.w(px(6.)).bg(rgb(t.dim))),
+                    .bg(rgb(t.scroll_thumb()))
+                    .hover(move |s| s.w(px(6.)).bg(rgb(t.accent))),
             )
             .into_any_element();
         rail.prepaint_as_root(

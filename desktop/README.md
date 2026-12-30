@@ -1,15 +1,14 @@
 # 原生桌面构建与验证
 
-在仓库根目录按[构建与启动](../README.md)准备 Windows GNU 工具链。根工作区构建后台，GPUI 和快捷输入各自使用独立的 Cargo.lock。构建脚本从 GPUI 0.3.0 读取 HLSL，在 target 下生成着色器和渲染器源代码副本，应用 [D3D11 补丁](native/gpui-0.3.0.patch)。仓库外的 Cargo 缓存保持原样。
+在仓库根目录按[构建与启动](../README.md)准备 Windows GNU 工具链。`desktop/native` 将 GPUI 主窗口、Win32 快捷输入和常驻后台链接成 `target/ChaoBot.exe`。构建脚本从 GPUI 0.3.0 读取 HLSL，在 target 下生成着色器和渲染器源代码副本，应用 [D3D11 补丁](native/gpui-0.3.0.patch)。仓库外的 Cargo 缓存保持原样。
 
 ```powershell
 .\scripts\build-native.ps1 -Test
 cargo test --locked --workspace --lib
-cargo test --locked --release --manifest-path desktop/quick/Cargo.toml
 cargo build --locked -p chaobot-desktop --no-default-features --features headless --bin chaobot-core
 ```
 
-`-Test` 让 GPUI 单元测试使用与便携包相同的渲染器。依赖已缓存时可加 `-Offline`。只重建 GPUI 可加 `-ChatOnly`，此时输出在 `target/c2/release`，便携包保持原样。
+`-Test` 运行 GPUI 和快捷输入单元测试。依赖已缓存时可加 `-Offline`。加 `-Candidate` 写入 `target/candidate/ChaoBot.exe`，保留原有 EXE。主窗口、快捷输入和托盘各自运行在独立进程中，共用同一份可执行文件。内核版本、兼容边界、回退和隔离验证见 [ZeroClaw Agent](../docs/ZEROCLAW_AGENT.md)。
 
 ## 隔离测试
 
@@ -18,14 +17,20 @@ cargo build --locked -p chaobot-desktop --no-default-features --features headles
 ```powershell
 node scripts/verify-core.mjs
 node scripts/smoke-default-gpui.mjs
+node scripts/smoke-master-agent.mjs
+node scripts/smoke-dsh-workspaces.mjs
 node scripts/smoke-draft-restore.mjs
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-gpui-scrollbars.ps1 -ResizeCycles 3
 $env:CHAOBOT_ROUNDS = '1'
 $env:CHAOBOT_CHECK_REUSE = '1'
-node scripts/verify-core.mjs target/native-bundle/ChaoBot.exe native
+node scripts/verify-core.mjs target/ChaoBot.exe native
 ```
 
 检查项包括历史分页与重连、重复唤起、草稿恢复、托盘回调、窗口缩放、滚动条、命令面板和密钥显隐。其他交互测试位于 `scripts/verify-gpui-*.mjs`，部分脚本会使用剪贴板或写入大体积测试数据。调试截图和测量输出应保存在 target 下。
+
+`smoke-dsh-workspaces.mjs` 用本机模拟桥接验证同名和嵌套目录、归档和恢复、重连和重启。脚本会在隔离窗口展开工具明细，分别拒绝和批准仅输出测试标记的命令，再从输入框向本机模拟模型发送一条消息。截图位于 `target/parity/workspaces-*`，可对照检查流式预览、分段和最终正文。工作区归属以 DSH 的 `sessionIds` 为准，继续会话时保留实际执行目录。
+
+`smoke-master-agent.mjs` 从原生输入框发送 22 轮消息，在本机记录模型请求和 DSH 反向桥接调用。断言包括重启后的上下文、同名目录、切换工作区、归档、断线、截断响应、重连、冲突、错误续接、越权和待审批。预期共 6 次 `session/create` 和 7 次 `session/prompt`。企业微信回调到桥接的对应测试为 `wecom_master_binds_real_callbacks_to_exact_native_sessions`。这些测试使用本地模拟模型和服务，验证渠道、执行边界和真实请求参数。模型能否理解不同措辞仍需用实际配置验收。
 
 ## 真实环境验收
 

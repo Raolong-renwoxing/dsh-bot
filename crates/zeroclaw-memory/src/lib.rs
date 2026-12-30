@@ -238,7 +238,10 @@ impl Memory for SqliteMemory {
         if clean_content.is_empty() {
             return Ok(String::new());
         }
-        let hash = content_hash(clean_key, &clean_content);
+        let hash = match session_id {
+            Some(scope) => content_hash(clean_key, &format!("{scope}\0{clean_content}")),
+            None => content_hash(clean_key, &clean_content),
+        };
         let embedding_bytes = self
             .embedder
             .embed(&format!("{clean_key}\n{clean_content}"))
@@ -294,7 +297,7 @@ impl Memory for SqliteMemory {
                  FROM memories_fts f
                  JOIN memories m ON m.rowid = f.rowid
                  WHERE memories_fts MATCH ?1
-                   AND (?2 IS NULL OR m.session_id IS NULL OR m.session_id = ?2 OR m.category = 'core')
+                   AND (?2 IS NULL OR m.session_id = ?2)
                  ORDER BY rank ASC
                  LIMIT ?3",
             )?;
@@ -324,7 +327,7 @@ impl Memory for SqliteMemory {
                 "SELECT id, key, content, category, updated_at, session_id
                  FROM memories
                  WHERE (content LIKE ?1 OR key LIKE ?1)
-                   AND (?2 IS NULL OR session_id IS NULL OR session_id = ?2 OR category = 'core')
+                   AND (?2 IS NULL OR session_id = ?2)
                  ORDER BY updated_at DESC
                  LIMIT ?3",
             )?;
@@ -350,7 +353,7 @@ impl Memory for SqliteMemory {
                 "SELECT id, key, content, category, updated_at, session_id, embedding
                  FROM memories
                  WHERE embedding IS NOT NULL
-                   AND (?1 IS NULL OR session_id IS NULL OR session_id = ?1 OR category = 'core')
+                   AND (?1 IS NULL OR session_id = ?1)
                  ORDER BY updated_at DESC
                  LIMIT 500",
             )?;
@@ -447,6 +450,22 @@ impl Memory for SqliteMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scoped_memories_do_not_share_content_hashes_or_recall_unowned_entries() {
+        let dir=std::env::temp_dir().join(format!("zc-mem-{}",Uuid::new_v4()));
+        let mem=SqliteMemory::open(&dir.join("brain.db")).unwrap();
+        for scope in [None,Some("Chat/A"),Some("Chat/a")] {
+            mem.store("pref","rods-etl",MemoryCategory::Core,scope).await.unwrap();
+        }
+        assert_eq!(mem.stats().await.unwrap().total_entries,3);
+        for scope in ["Chat/A","Chat/a"] {
+            let hits=mem.recall("rods",5,Some(scope)).await.unwrap();
+            assert_eq!(hits.len(),1);
+            assert_eq!(hits[0].session_id.as_deref(),Some(scope));
+        }
+        assert!(mem.recall("rods",5,Some("desktop")).await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn sqlite_memory_stores_dedups_redacts_and_recalls_fts_and_cjk() {

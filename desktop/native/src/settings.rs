@@ -4,7 +4,7 @@ use crate::{
     view::{Theme, avatar, icon},
 };
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClipboardItem, Context, Div, ElementId, FontWeight,
+    Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, FontWeight,
     SpringAnimation, SpringConfig, Stateful, div, ease_out_quint, prelude::*, px, relative, rgb,
     rgba,
 };
@@ -490,7 +490,7 @@ fn card(t: Theme) -> Div {
         .px(px(16.))
         .py(px(13.))
         .rounded(px(12.))
-        .bg(rgb(t.card))
+        .bg(rgb(t.glass_strong()))
         .border_1()
         .border_color(rgb(t.line))
         .flex_shrink_0()
@@ -512,11 +512,12 @@ fn button(
         .min_w(px(32.))
         .rounded_full()
         .text_size(px(12.))
-        .text_color(rgb(t.muted))
-        .bg(rgb(t.card))
+        .text_color(rgb(t.body()))
+        .bg(rgb(t.paper))
         .border_1()
         .border_color(rgb(t.line))
-        .hover(move |s| s.bg(rgb(t.hover)).text_color(rgb(t.ink)))
+        .hover(move |s| s.bg(rgb(t.hover)).border_color(rgb(t.bubble_border())).text_color(rgb(t.ink)))
+        .active(move |s| s.bg(rgb(t.active)))
         .when(!glyph.is_empty(), |b| b.child(icon(glyph, 14., t.muted)))
         .when(!small, |b| b.child(label))
 }
@@ -536,7 +537,8 @@ fn primary(
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(t.fg))
         .bg(rgb(t.accent))
-        .hover(|s| s.opacity(0.9))
+        .hover(move |s| s.bg(rgb(t.action_hover())))
+        .active(|s| s.opacity(0.84))
         .when(!glyph.is_empty(), |b| b.child(icon(glyph, 14., t.fg)))
         .child(label.into())
 }
@@ -549,14 +551,15 @@ fn switch(id: impl Into<ElementId>, enabled: bool, t: Theme) -> Stateful<Div> {
         .rounded_full()
         .border_1()
         .cursor_pointer()
-        .bg(rgb(if enabled { t.bubble } else { t.hover }))
+        .bg(rgb(if enabled { t.accent } else { t.card }))
         .border_color(rgb(if enabled { t.accent } else { t.line }))
-        .hover(move |s| s.border_color(rgb(t.green)))
+        .hover(move |s| s.border_color(rgb(t.action_hover())))
         .child(
             div()
                 .size(px(18.))
                 .rounded_full()
-                .bg(rgb(if enabled { t.green } else { t.dim }))
+                .bg(rgb(if enabled { t.fg } else { t.muted }))
+                .shadow_sm()
                 .with_spring(
                     "thumb",
                     SpringAnimation::new(TOGGLE_MOTION)
@@ -643,7 +646,7 @@ impl Chat {
                 button(
                     "theme",
                     if dark { "sun" } else { "moon" },
-                    if dark { "浅色护眼" } else { "深色护眼" },
+                    if dark { "全息浅色" } else { "全息深色" },
                     t,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
@@ -660,7 +663,7 @@ impl Chat {
             .border_color(rgb(t.line));
         for (i, (tab, label, glyph)) in TABS.into_iter().enumerate() {
             let selected = i == step;
-            let color = if selected { t.ink } else { t.muted };
+            let color = if selected { t.accent } else { t.muted };
             tabs = tabs.child(
                 row(6.)
                     .id(("settings-tab", i))
@@ -670,8 +673,8 @@ impl Chat {
                     .cursor_pointer()
                     .rounded(px(8.))
                     .text_color(rgb(color))
-                    .when(selected, |d| d.bg(rgb(t.active)))
-                    .hover(move |s| s.bg(rgb(t.hover)))
+                    .when(selected, |d| d.bg(rgb(t.active)).font_weight(FontWeight::MEDIUM))
+                    .when(!selected, |d| d.hover(move |s| s.bg(rgb(t.hover)).text_color(rgb(t.ink))))
                     .child(icon(glyph, 14., color))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -818,7 +821,7 @@ impl Chat {
                     row(8.)
                         .px(px(24.))
                         .py(px(8.))
-                        .bg(rgb(t.card))
+                        .bg(rgb(t.accent_bg()))
                         .child(
                             div()
                                 .id("settings-message")
@@ -840,7 +843,7 @@ impl Chat {
         div()
             .id("settings-overlay")
             .size_full()
-            .bg(rgba(0x00000099))
+            .bg(t.scrim())
             .px(px(12.))
             .flex()
             .items_center()
@@ -875,9 +878,9 @@ impl Chat {
                     .rounded(px(8.))
                     .px(px(12.))
                     .h(px(38.))
-                    .bg(rgb(t.bg))
+                    .bg(rgb(t.paper))
                     .border_1()
-                    .border_color(rgb(t.line))
+                    .border_color(rgb(if self.settings.providers_open { t.accent } else { t.line }))
                     .cursor_pointer()
                     .hover(move |s| s.border_color(rgb(t.accent)))
                     .child(div().flex_1().truncate().child(current.to_string()))
@@ -900,11 +903,11 @@ impl Chat {
                         .px(px(10.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(rgb(t.hover)))
                         .child(label)
                         .when(key == opts.provider, |d| {
-                            d.child(icon("check", 14., t.green))
+                            d.bg(rgb(t.active)).text_color(rgb(t.accent)).child(icon("check", 14., t.accent))
                         })
+                        .when(key != opts.provider, |d| d.hover(move |s| s.bg(rgb(t.hover))))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(opts) = this.settings.options.as_mut() {
                                 opts.provider = key.into();
@@ -1078,8 +1081,11 @@ impl Chat {
                     .child(button(key, "copy", "复制", t).on_click(cx.listener(
                         move |this, _, _, cx| {
                             if !text.is_empty() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                this.status = format!("{title}已复制");
+                                this.status = if crate::selection::copy_text(cx, &text) {
+                                    format!("{title}已复制")
+                                } else {
+                                    "复制失败，请重试".into()
+                                };
                                 cx.notify();
                             }
                         },
@@ -1273,7 +1279,7 @@ impl Chat {
                             .border_1()
                             .border_color(rgb(if checked { t.accent } else { t.dim }))
                             .when(checked, |d| {
-                                d.bg(rgb(t.bubble)).child(icon("check", 14., t.accent))
+                                d.bg(rgb(t.accent)).child(icon("check", 14., t.fg))
                             }),
                     )
                     .child(heading(title, desc, t))
@@ -1295,7 +1301,8 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .border_color(rgb(t.amber))
+                    .bg(rgb(t.amber_bg()))
+                    .border_color(rgb(t.amber_border()))
                     .child(heading(
                         "高风险操作强制二次审批",
                         "常规编码、读代码、跑测试自动执行。下方高风险动作须由你确认放行。",
@@ -1564,7 +1571,7 @@ impl Chat {
                 .child(
                     caption(worker, t.violet)
                         .rounded_full()
-                        .bg(rgb(t.hover))
+                        .bg(rgb(t.accent_bg()))
                         .px(px(8.))
                         .py(px(2.)),
                 )

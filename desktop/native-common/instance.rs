@@ -15,15 +15,20 @@ pub struct Instance {
     pending: std::path::PathBuf,
 }
 
-/// Profile identity: executable path plus the `--data-dir` value wherever it
-/// appears, so `--session` (used when a notification wakes the GPUI window)
-/// never creates a second profile and argument order never matters.
+/// The launcher supplies an internal window role before the normal options.
+pub fn window_args() -> Vec<std::ffi::OsString> {
+    std::env::args_os().skip(2).collect()
+}
+
+/// The window role comes first. Session links reuse the window for that
+/// executable, role and data directory.
 pub fn profile_hash(
     exe: Option<&std::path::Path>,
     args: &[std::ffi::OsString],
 ) -> u64 {
     let mut key = DefaultHasher::new();
     exe.hash(&mut key);
+    args.first().is_some_and(|a| a == "--quick-window").hash(&mut key);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--data-dir" {
@@ -96,9 +101,9 @@ impl Instance {
     }
 
     pub fn acquire() -> Option<Self> {
-        let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         let exe = std::env::current_exe().ok();
-        let key = profile_hash(exe.as_deref(), &args[1.min(args.len())..]);
+        let key = profile_hash(exe.as_deref(), &args);
         let pending = pending_path(key);
         let name: Vec<_> = format!("Local\\ChaoBot-view-{key:016x}")
             .encode_utf16()
@@ -188,8 +193,12 @@ mod tests {
 
     #[test]
     fn profile_hash_finds_data_dir_anywhere_and_ignores_session() {
-        let exe = std::path::Path::new("chaobot-native.exe");
+        let exe = std::path::Path::new("ChaoBot.exe");
         let a = profile_hash(Some(exe), &args(&["--data-dir", "D:\\data"]));
+        let chat = profile_hash(Some(exe), &args(&["--chat-window", "--data-dir", "D:\\data"]));
+        let quick = profile_hash(Some(exe), &args(&["--quick-window", "--data-dir", "D:\\data"]));
+        assert_eq!(a, chat);
+        assert_ne!(chat, quick);
         let b = profile_hash(Some(exe), &args(&["--session", "t-1", "--data-dir", "D:\\data"]));
         let c = profile_hash(Some(exe), &args(&["--data-dir", "D:\\data", "--session", "t-2"]));
         assert_eq!(a, b);

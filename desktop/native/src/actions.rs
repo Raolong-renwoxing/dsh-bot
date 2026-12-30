@@ -11,18 +11,8 @@ pub enum Overlay {
     Search, Field(String,bool),Confirm(String,Command),Options,
 }
 impl Chat {
-    pub fn groups(&self)->Vec<(String,String)>{
-        let mut groups=vec![];
-        let mut add=|name:&str,path:&str|{
-            if !path.is_empty()&&!groups.iter().any(|(_,p):&(String,String)|p.eq_ignore_ascii_case(path)){
-                groups.push((if name.is_empty(){path.rsplit(['\\','/']).next().unwrap_or(path)}else{name}.to_string(),path.into()));
-            }
-        };
-        if let Some(rows)=self.bridge["workspaces"].as_array(){for w in rows{add(field(w,"name"),field(w,"path"));}}
-        for task in self.tasks.iter().filter(|t|!t.archived){add(&task.project_name,&task.repo_root);}
-        for s in &self.sessions {add("",field(s,"cwd"));}
-        add("",field(&self.config["tools"],"defaultRepoRoot"));
-        groups
+    pub fn groups(&self) -> Vec<crate::workspaces::Group<'_>> {
+        crate::workspaces::groups(&self.bridge, &self.tasks, &self.sessions, field(&self.config["tools"], "defaultRepoRoot"))
     }
     pub fn navigate(&mut self,id:&str,workspace:&str,cx:&mut Context<Self>){
         if self.sending||editor::composing(self.input.hwnd){return}
@@ -52,24 +42,32 @@ impl Chat {
         let query=editor::text(self.edit.hwnd).trim().to_lowercase();
         use Command::*;
         let mut items=vec![Choice("快捷切换","whale","ChaoBot 主管家".into(),"自然语言交代任务与追问".into(),Session("chaobot".into(),String::new()))];
+        use crate::workspaces::Row;
         let groups=self.groups();
-        for (name,path) in &groups{
+        for group in &groups {
+            let (name,path)=(&group.name,&group.path);
             items.push(Choice("新建会话","plus",format!("在 {name} 新建会话"),path.clone(),Session(format!("new:{path}"),path.clone())));
         }
-        for (name,path) in &groups{
-            if let Some(task)=self.tasks.iter().find(|t|t.repo_root.eq_ignore_ascii_case(path)&&!t.archived){
-                items.push(Choice("继续最近会话","folder",format!("{name} · {}",task.title),path.clone(),Session(task.id.clone(),path.clone())));
+        for group in &groups {
+            if let Some(task)=group.rows.iter().filter_map(|row|match row{Row::Task(t)=>Some(t),_=>None}).max_by_key(|t|&t.updated_at) {
+                items.push(Choice("继续最近会话","folder",format!("{} · {}",group.name,task.title),group.path.clone(),Session(task.id.clone(),group.path.clone())));
             }
         }
-        for task in &self.tasks {
-            items.push(Choice(if task.archived{"已归档"}else{"已有会话"},"penguin",task.title.clone(),format!("{} · {} · {}",task.id,task.project_name,task.label()),Session(task.id.clone(),task.repo_root.clone())));
+        for group in groups {
+            for row in group.rows {
+                let path=group.path.clone();
+                match row {
+                    Row::Task(task)=>items.push(Choice("已有会话","penguin",task.title.clone(),format!("{} · {} · {}",task.id,group.name,task.label()),Session(task.id.clone(),path))),
+                    Row::Native(s)=>items.push(Choice("DSH 桌面端","penguin",field(s,"title").into(),path.clone(),Session(format!("dsh:{}",field(s,"id")),path))),
+                }
+            }
         }
-        for s in &self.sessions{
-            items.push(Choice("DSH 桌面端","penguin",field(s,"title").into(),field(s,"cwd").into(),Session(format!("dsh:{}",field(s,"id")),field(s,"cwd").into())));
+        for task in self.tasks.iter().filter(|t|t.archived&&!self.dsh_archived(t)) {
+            items.push(Choice("已归档","penguin",task.title.clone(),task.project_name.clone(),Session(task.id.clone(),task.repo_root.clone())));
         }
         for (group,icon,title,subtitle,cmd) in [
             ("设置与外观","settings","打开设置","大模型 / 企业微信 / DSH 桌面端 / 安全审批与诊断",Settings("model")),
-            ("设置与外观","sun",if self.theme.dark(){"切换为暖纸护眼浅色"}else{"切换为暖墨护眼深色"},"切换护眼配色主题",Theme),
+            ("设置与外观",if self.theme.dark(){"sun"}else{"moon"},if self.theme.dark(){"切换为全息浅色"}else{"切换为全息深色"},"切换配色主题",Theme),
             ("设置与外观","sparkles","打开 4 步开箱配置向导","重新检查大模型、企微、DSH 与安全审批",Settings("wizard")),
             ("工作台","panels-top-left","今日总览","任务进度、审批与动态",Today),
             ("工作台","calendar-clock","例行任务","管理巡检与执行记录",Routines),

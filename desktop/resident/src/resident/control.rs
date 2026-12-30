@@ -37,23 +37,9 @@ pub enum Reply {
     Saved,
 }
 
-const WINDOW_PEERS: [&str; 3] = ["chaobot.exe", "chaobot-native.exe", "chaobot-quick.exe"];
-
-/// The control pipe belongs to one distribution directory: the resident
-/// launcher itself plus the sibling GPUI/quick window processes, which
-/// attach for draft snapshots. Any other path is a foreign build.
+/// All roles run from the same executable, including after a user renames it.
 pub fn peer_allowed(peer: &std::path::Path, exe: &std::path::Path) -> bool {
-    if peer == exe {
-        return true;
-    }
-    let name = |p: &std::path::Path| {
-        p.file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
-    };
-    peer.parent() == exe.parent()
-        && WINDOW_PEERS.contains(&name(peer).as_str())
-        && WINDOW_PEERS.contains(&name(exe).as_str())
+    peer == exe
 }
 
 // Never use a successful HTTP probe as evidence that we own the backend.
@@ -160,21 +146,22 @@ mod tests {
     }
 
     #[test]
-    fn peer_allowed_accepts_same_distribution_only() {
+    fn peer_allowed_accepts_same_executable_only() {
         let exe = PathBuf::from("D:\\bundle\\ChaoBot.exe");
         assert!(peer_allowed(&exe, &exe));
-        assert!(peer_allowed(
+        assert!(!peer_allowed(
             &PathBuf::from("D:\\bundle\\chaobot-native.exe"),
             &exe
         ));
-        assert!(peer_allowed(
+        assert!(!peer_allowed(
             &PathBuf::from("D:\\bundle\\chaobot-quick.exe"),
             &exe
         ));
         let gpui = PathBuf::from("D:\\bundle\\chaobot-native.exe");
-        assert!(peer_allowed(&exe, &gpui));
+        assert!(!peer_allowed(&exe, &gpui));
+        assert!(peer_allowed(&gpui, &gpui));
         assert!(!peer_allowed(
-            &PathBuf::from("D:\\other\\chaobot-native.exe"),
+            &PathBuf::from("D:\\other\\ChaoBot.exe"),
             &exe
         ));
         assert!(!peer_allowed(&PathBuf::from("D:\\bundle\\evil.exe"), &exe));

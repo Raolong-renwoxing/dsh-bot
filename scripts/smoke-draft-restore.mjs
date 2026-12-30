@@ -7,12 +7,12 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { exe, testWindows } from "./native-fixture.mjs";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 const helper = join(scriptsDir, "win32-window-helper.ps1");
 const root = resolve("target/parity");
 const iso = join(root, "draft-smoke");
-const bundle = resolve("target/native-bundle");
 const DRAFT = "跨进程草稿验收 abc123";
 
 function ps(...args) {
@@ -20,7 +20,7 @@ function ps(...args) {
     ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", helper, ...args],
     { encoding: "utf8", timeout: 20000 }).trim();
 }
-function spawnExe(exe, args) {
+function spawnExe(args) {
   return spawn(exe, args, { stdio: "ignore", windowsHide: false });
 }
 async function waitFor(fn, timeoutMs, label) {
@@ -47,12 +47,9 @@ async function launchGpui(fromTray = false) {
     execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass",
       "-File", join(scriptsDir, "verify-resident-tray.ps1"), "-ServicePid", String(backend.pid), "-Activate"],
       { timeout: 10000 });
-    pid = await waitFor(() => Number(execFileSync("powershell.exe", ["-NoProfile", "-Command",
-      "Get-Process -Name chaobot-native -ErrorAction SilentlyContinue | Where-Object Path -eq $env:TEST_GPUI_EXE | Select-Object -First 1 -ExpandProperty Id; exit 0"],
-      { env: { ...process.env, TEST_GPUI_EXE: join(bundle, "chaobot-native.exe") }, encoding: "utf8", timeout: 5000 }).trim()),
-    12000, "tray callback opened GPUI");
+    pid = await waitFor(() => testWindows(iso)[0]?.Id, 12000, "tray callback opened GPUI");
   } else {
-    pid = spawnExe(join(bundle, "chaobot-native.exe"), ["--data-dir", iso]).pid;
+    pid = spawnExe(["--chat-window", "--data-dir", iso]).pid;
   }
   const hwnd = await waitFor(() => {
     try {
@@ -71,11 +68,11 @@ async function launchGpui(fromTray = false) {
   return { pid, hwnd, edit };
 }
 async function closeGpui({ pid }) {
-  execFileSync(join(bundle, "ChaoBot.exe"), ["--data-dir", iso, "--close-window"], { timeout: 10000 });
+  execFileSync(exe, ["--data-dir", iso, "--close-window"], { timeout: 10000 });
   await waitFor(() => !pidAlive(pid), 10000, "GPUI exit after WM_CLOSE");
 }
 
-if (await portUp()) throw new Error("8787 busy; refusing to disturb a running ChaoBot");
+if (await portUp() || testWindows(iso).length) throw new Error("ChaoBot already running");
 rmSync(iso, { recursive: true, force: true });
 mkdirSync(join(iso, "dsh-bot"), { recursive: true });
 writeFileSync(join(iso, "dsh-bot/app-config.json"), JSON.stringify({ mcp: { port: 8787, token: "smoke-only" } }));
@@ -89,7 +86,7 @@ writeFileSync(join(iso, "config.json"), JSON.stringify({
 writeFileSync(join(iso, "state.lock"), "");
 
 process.env.DSH_HOME = iso;
-const backend = spawnExe(join(bundle, "ChaoBot.exe"), ["--background", "--data-dir", iso]);
+const backend = spawnExe(["--background", "--data-dir", iso]);
 let first = null, second = null;
 try {
   await waitFor(portUp, 20000, "resident backend on 8787");
@@ -121,19 +118,14 @@ try {
   console.log(JSON.stringify({ step: "failed", message: String(error?.message ?? error) }));
   throw error;
 } finally {
-  for (const w of [second, first]) {
-    if (w) {
-      try { ps("postclose", String(w.hwnd)); } catch {}
-      try { process.kill(w.pid); } catch {}
-    }
-  }
+  try { execFileSync(exe, ["--data-dir", iso, "--close-window"], { timeout: 10000 }); } catch {}
   await new Promise(r => setTimeout(r, 800));
   try {
-    const q = spawnExe(join(bundle, "ChaoBot.exe"), ["--quit", "--data-dir", iso]);
+    const q = spawnExe(["--quit", "--data-dir", iso]);
     await new Promise(res => { q.once("exit", res); setTimeout(res, 8000); });
   } catch {}
   for (let i = 0; i < 20 && await portUp(); i++) await delay(250);
-  if (backend.pid) { try { process.kill(backend.pid); } catch {} }
+  if (backend.exitCode === null && !backend.signalCode) backend.kill();
   console.log(JSON.stringify({ step: "cleanup", portFree: !(await portUp()) }));
   try { rmSync(iso, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); }
   catch (e) { console.log(JSON.stringify({ step: "cleanup-rm-failed", message: String(e?.message ?? e) })); }

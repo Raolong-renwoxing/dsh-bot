@@ -17,8 +17,8 @@ pub struct Message {
     pub session_id:String,
     pub created_at:String,
     pub source:Option<String>,
-    pub thinking:Option<String>,
-    pub steps:Option<Vec<serde_json::Value>>,
+    // The conversation surface only needs the public step metadata.
+    pub steps:Option<Vec<Step>>,
     pub dispatch_task_id:Option<String>,
     pub approval_id:Option<String>,
     pub error_card:Option<serde_json::Value>,
@@ -27,7 +27,45 @@ pub struct Message {
     pub content: String,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all="camelCase")]
+pub struct Step {
+    pub tool: String,
+    pub status: String,
+    pub duration_ms: Option<u64>,
+}
+
+impl Step {
+    pub fn label(&self) -> &'static str {
+        match self.tool.as_str() {
+            "dsh_list_workspaces" => "核对工作区",
+            "dsh_list_sessions" => "查看会话列表",
+            "dsh_read_session" => "读取会话记录",
+            "dsh_list_options" => "查看可用设置",
+            "dsh_configure_session" => "更新会话设置",
+            "dsh_dispatch_or_resume" => "安排任务",
+            _ => "执行操作",
+        }
+    }
+}
+
 impl Message {
+    /// The resident also writes a durable audit message after resolving a card.
+    /// Only fold its generated header if that card is present and agrees.
+    pub fn approval_notice(&self) -> Option<(&str, &'static str, bool)> {
+        if self.role != "assistant" || self.approval_id.is_some() { return None; }
+        let notice=self.content.strip_prefix("审批 ")?;
+        if let Some(id)=notice.strip_suffix(" 已拒绝，未执行命令。") {
+            return Some((id,"rejected",false));
+        }
+        let (id,output)=notice.split_once(" · 命令执行成功。\n\n")?;
+        Some((id,"approved",!matches!(output.trim(),""|"命令已成功执行。")))
+    }
+
+    pub fn is_receipt(&self) -> bool {
+        self.role == "assistant" && self.dispatch_task_id.is_some() && self.id.starts_with("ack-")
+    }
+
     pub fn display(&self, expanded: bool) -> (&str, bool) {
         if expanded || self.content.len() <= 4096 {
             return (&self.content, false);
@@ -91,7 +129,6 @@ pub struct Approval {
     pub execution:Option<String>,
     pub note:Option<String>,
     pub created_at:Option<String>,
-    pub decided_at:Option<String>,
     pub id: String,
     pub status: String,
     #[serde(rename = "taskId")]

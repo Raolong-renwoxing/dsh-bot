@@ -4,7 +4,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 function idleCounters(pid, resident) {
@@ -41,7 +41,8 @@ function idleCounters(pid, resident) {
 
 async function measure(path, kind, round, options, dir, resident) {
   const start = performance.now();
-  const child = spawn(path, ["--data-dir", dir, "--probe"],
+  const args = [kind === "quick" ? "--quick-window" : "--chat-window", "--data-dir", dir, "--probe"];
+  const child = spawn(path, args,
     { ...options, windowsHide: process.env.CHAOBOT_ACTIVE !== "1" });
   let stdout = "", readyMs, paintMs, idle;
   child.stderr.pipe(process.stderr, { end: false });
@@ -62,7 +63,7 @@ async function measure(path, kind, round, options, dir, resident) {
     }
     if (reuse) {
       assert.match(stdout, /^READY /m);
-      const duplicate = spawn(path, ["--data-dir", dir, "--probe"], options);
+      const duplicate = spawn(path, args, options);
       let second = "";
       duplicate.stdout.on("data", b => { second += b; });
       const [status] = await once(duplicate, "exit", { signal: AbortSignal.timeout(5000) });
@@ -130,7 +131,7 @@ export async function verifyNative(bin, options, dir, nonce) {
     const bootstrap = () => fetch("http://127.0.0.1:8787/api/bootstrap?history=recent&sessionId=chaobot",
       { signal: AbortSignal.timeout(1500) }).then(r => r.json()).catch(() => null);
     try {
-      await measure(join(dirname(bin), "chaobot-native.exe"), "native", 1, options, dir);
+      await measure(bin, "native", 1, options, dir);
       const data = await bootstrap();
       assert.ok(data?.messages.chaobot[0].id.startsWith(nonce), "isolated service did not survive GPUI");
     } finally {
@@ -181,7 +182,7 @@ export async function verifyNative(bin, options, dir, nonce) {
     }
     assert.ok(data?.messages.chaobot[0].id.startsWith(nonce));
     if (interactive) {
-      const chat = spawn(join(dirname(bin), "chaobot-native.exe"), ["--data-dir", dir],
+      const chat = spawn(bin, ["--chat-window", "--data-dir", dir],
         { ...options, windowsHide: false, stdio: "inherit" });
       console.log("Isolated chat PID", chat.pid);
       try {
@@ -196,7 +197,7 @@ export async function verifyNative(bin, options, dir, nonce) {
     for (let round = 1; round <= rounds; round++) {
       for (const kind of process.env.CHAOBOT_GPUI_ONLY === "1" ? ["native"] : round % 2 ? ["quick", "native"] : ["native", "quick"]) {
         assert.equal(service.exitCode, null);
-        await measure(join(dirname(bin), "chaobot-" + kind + ".exe"), kind, round, options, dir, service.pid);
+        await measure(bin, kind, round, options, dir, service.pid);
       }
     }
     assert.equal(service.exitCode, null);

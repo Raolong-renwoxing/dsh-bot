@@ -1,4 +1,4 @@
-// Compare two complete, trusted local bundles using separate disposable profiles.
+// Compare two trusted single-file builds using separate disposable profiles.
 // Swap order each batch so both builds experience a similar mix of machine load.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

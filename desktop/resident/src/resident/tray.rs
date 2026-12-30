@@ -78,11 +78,7 @@ fn menu(hwnd: HWND, host: &Host) {
             return;
         }
         AppendMenuW(menu, MF_STRING, 1, w!("打开 ChaoBot 主窗口"));
-        if let Ok(exe) = std::env::current_exe() {
-            if exe.with_file_name("chaobot-quick.exe").is_file() {
-                AppendMenuW(menu, MF_STRING, 4, w!("快捷输入"));
-            }
-        }
+        AppendMenuW(menu, MF_STRING, 4, w!("快捷输入"));
         AppendMenuW(menu, MF_STRING, 2, w!("直达待审批会话"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(menu, MF_STRING, 3, w!("退出 ChaoBot 和后台"));
@@ -105,7 +101,7 @@ fn menu(hwnd: HWND, host: &Host) {
             2 => host.approvals(),
             3 => host.quit(),
             4 => {
-                if let Err(error) = host.profile.client("chaobot-quick.exe") {
+                if let Err(error) = host.profile.spawn("--quick-window", &[]) {
                     eprintln!("无法启动快捷输入：{error}");
                 }
             }

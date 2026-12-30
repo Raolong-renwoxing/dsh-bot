@@ -157,6 +157,7 @@ async fn dispatch(st: &Arc<BackendState>, ws: &mut Socket) -> (Value, Value) {
     let response =
         server::continue_dsh_task(st, "t-1", "next instruction".into(), "desktop", None).await;
     assert!(response.dispatched_task_id().is_some());
+    rpc(ws,"session/list",sessions(st)).await;
     let follow = receive(ws).await;
     assert_eq!(follow["endpoint"], "session/follow");
     let prompt = receive(ws).await;
@@ -440,6 +441,82 @@ async fn manual_followup_is_not_a_native_resume() {
         json!({"type":"turn/end","data":{"turn":5,"reason":{"kind":"completed"}}}),
     ]);
     expect_review(events, "其他请求").await;
+}
+
+#[tokio::test]
+async fn recheck_recovers_a_review_task_without_sending_another_prompt() {
+    let st = reopened_review_task().await;
+    let mut ws = connect(&st, HOME).await;
+    let events = history("chaobot-original", "old work");
+    assert!(control(&st, "t-1", "recheck", Some("original"))
+        .await
+        .status()
+        .is_success());
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+    assert!(!disk(&st)
+        .messages
+        .values()
+        .flatten()
+        .any(|m| m.error_card.is_some() || m.content.contains("待核对")));
+    assert!(!control(&st, "t-1", "recheck", Some("another"))
+        .await
+        .status()
+        .is_success());
+}
+
+async fn reopened_review_task() -> Arc<BackendState> {
+    let st = restarted().await;
+    st.commit(|state, _| {
+        let task = &mut state.tasks[0];
+        task.status = TaskStatus::Failed;
+        task.needs_review = true;
+        task.dsh_receipt.as_mut().unwrap().reconciling = false;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    st
+}
+
+#[tokio::test]
+async fn dsh_in_turn_context_notices_do_not_hide_a_completed_reply() {
+    let st = restarted().await;
+    let mut ws = connect(&st, HOME).await;
+    let mut events = history("chaobot-original", "old work");
+    events.splice(
+        3..3,
+        [
+            json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"ptc-mode"},"content":[{"type":"text","text":"fresh PTC environment"}]}}),
+            json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"time-context","form":"snapshot"},"content":[{"type":"text","text":"time"}]}}),
+            json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"skill-catalog","form":"catalog"},"content":[{"type":"text","text":"skills"}]}}),
+            json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"future-harness-notice"},"content":[{"type":"text","text":"new"}]}}),
+        ],
+    );
+    // Tool receipts cite event sequence numbers; the inserted notices shift them.
+    for event in &mut events {
+        if let Some(seqs) = event["sourceEventSeqs"].as_array_mut() {
+            for seq in seqs {
+                if let Some(value) = seq.as_u64() {
+                    *seq = json!(value + 4);
+                }
+            }
+        }
+    }
+    verify_pages(&mut ws, &st, &events).await;
+    assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn unknown_wakeup_after_a_completed_turn_still_needs_review() {
+    let mut events = history("chaobot-original", "old work");
+    events.extend([
+        json!({"type":"turn/start","data":{"turn":5}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"goal"},"content":[{"type":"text","text":"next goal"}]}}),
+        json!({"type":"assistant/message","surfaceOp":"append","data":{"turn":5,"message":{"content":[{"type":"text","text":"unrelated answer"}]}}}),
+        json!({"type":"turn/end","data":{"turn":5,"reason":{"kind":"completed"}}}),
+    ]);
+    expect_review(events, "无法归属").await;
 }
 
 #[tokio::test]

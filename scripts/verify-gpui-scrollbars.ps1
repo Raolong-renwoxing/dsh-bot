@@ -1,13 +1,13 @@
-# Run with Windows PowerShell 5.1 after building target/native-bundle.
+# Run with Windows PowerShell 5.1 after building target/ChaoBot.exe.
 # All input messages are scoped to the test HWND. No clipboard or real account.
 param(
-    [string]$BundlePath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'target/native-bundle'),
+    [string]$BundlePath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'target'),
     [ValidateRange(0, 30)][int]$ResizeCycles = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $bundle = (Resolve-Path -LiteralPath $BundlePath).Path
-if (Get-Process -Name 'ChaoBot','chaobot-native' -ErrorAction SilentlyContinue) { throw 'ChaoBot is running' }
+if (Get-Process -Name 'ChaoBot' -ErrorAction SilentlyContinue) { throw 'ChaoBot is running' }
 $out = Join-Path $root 'target/parity/scrollbars'
 $data = Join-Path $out ([Guid]::NewGuid().ToString('N'))
 if (Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue) { throw '8787 is busy' }
@@ -112,7 +112,7 @@ function Get-ThumbTop($Name, $X, $Y1, $Y2) {
         $top = -1
         for ($y = [int]($Y1 * $scale); $y -lt $Y2 * $scale; $y++) {
             $color = $frame.GetPixel([int]($X * $scale), $y).ToArgb() -band 0xffffff
-            if ($color -in 0xd5d5cb, 0x898b82) {
+            if ($color -in 0xaca3c1, 0x6539ab) {
                 $run++
                 if ($run -gt $longest) { $longest = $run; $top = $y - $run + 1 }
             } else { $run = 0 }
@@ -130,7 +130,6 @@ function Test-Check($Name, $Ok) {
     Write-Output "PASS $Name"
 }
 $exe = Join-Path $bundle 'ChaoBot.exe'
-$native = Join-Path $bundle 'chaobot-native.exe'
 $profileArgs = '--data-dir "' + $data + '"'
 $backend = Start-Process -FilePath $exe -ArgumentList "--background $profileArgs" -WindowStyle Hidden -PassThru -RedirectStandardError "$data/resident.log"
 $win = $null
@@ -143,7 +142,7 @@ try {
         if ($ready) { break }
     }
     if (!$ready -or $backend.HasExited) { throw "Backend failed: $data" }
-    $win = Start-Process -FilePath $native -ArgumentList $profileArgs -PassThru -RedirectStandardError "$data/window.log"
+    $win = Start-Process -FilePath $exe -ArgumentList "--chat-window $profileArgs" -PassThru -RedirectStandardError "$data/window.log"
     for ($i = 0; $i -lt 60 -and !$win.HasExited; $i++) {
         $win.Refresh()
         $hwnd = $win.MainWindowHandle

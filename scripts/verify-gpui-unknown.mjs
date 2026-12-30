@@ -15,12 +15,12 @@ import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { exe } from "./native-fixture.mjs";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 const helper = join(scriptsDir, "win32-window-helper.ps1");
 const root = resolve("target/parity");
 const iso = join(root, "unknown-fixture");
-const bundle = resolve("target/native-bundle");
 const outDir = join(root, "verify2");
 const TS = "2026-12-28T09:30:00.000Z";
 const results = [];
@@ -101,14 +101,14 @@ writeFileSync(join(iso, "state.json"), JSON.stringify(persisted));
 writeFileSync(join(iso, "state.lock"), "");
 console.log(JSON.stringify({ step: "fixture-written" }));
 
-const backend = spawn(join(bundle, "ChaoBot.exe"), ["--background", "--data-dir", iso],
+const backend = spawn(exe, ["--background", "--data-dir", iso],
   { stdio: "ignore", env: { ...process.env, DSH_HOME: iso } });
 let win = null;
 try {
   await waitFor(portUp, 90000, "backend with big state");
   console.log(JSON.stringify({ step: "backend-up" }));
 
-  const child = spawn(join(bundle, "chaobot-native.exe"), ["--data-dir", iso], { stdio: "ignore", windowsHide: false });
+  const child = spawn(exe, ["--chat-window", "--data-dir", iso], { stdio: "ignore", windowsHide: false });
   const pid = child.pid;
   const hwnd = await waitFor(() => {
     try { const h = Number(ps("mainhwnd", String(pid))); return h > 0 ? h : null; } catch { return null; }
@@ -157,11 +157,11 @@ try {
   if (win) { try { ps("postclose", String(win.hwnd)); } catch {} }
   await delay(1000);
   try {
-    const q = spawn(join(bundle, "ChaoBot.exe"), ["--quit", "--data-dir", iso], { stdio: "ignore" });
+    const q = spawn(exe, ["--quit", "--data-dir", iso], { stdio: "ignore" });
     await new Promise(r => { q.once("exit", r); setTimeout(r, 10000); });
   } catch {}
   for (let i = 0; i < 20 && await portUp(); i++) await delay(300);
-  if (backend.pid) { try { process.kill(backend.pid); } catch {} }
+  if (backend.exitCode === null && !backend.signalCode) backend.kill();
   stub.close();
   console.log(JSON.stringify({ step: "cleanup", portFree: !(await portUp()) }));
   try { rmSync(iso, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }); } catch {}

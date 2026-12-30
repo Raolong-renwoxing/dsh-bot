@@ -46,7 +46,12 @@ pub fn field<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or_default()
 fn transcript_rows(data:&Value)->Vec<(String,String,Vec<crate::history::Block>)>{
     data["messages"].as_array().into_iter().flatten().filter_map(|message|{
         let role=field(message,"role").to_string();
-        let content=field(message,"content").to_string();
+        let raw=field(message,"content");
+        let content=match role.as_str(){
+            "user"=>raw.to_owned(),
+            "assistant"=>crate::history::visible_reply(raw),
+            _=>return None,
+        };
         (!content.is_empty()).then(||{
             let blocks=if role=="user"{Vec::new()}else{crate::history::layout(&content)};
             (role,content,blocks)
@@ -55,6 +60,18 @@ fn transcript_rows(data:&Value)->Vec<(String,String,Vec<crate::history::Block>)>
 }
 
 impl Chat {
+    pub fn refresh_sessions(&mut self) {
+        self.session_request += 1;
+        self.request(&format!("sessions:{}", self.session_request),"GET","/api/dsh/sessions",Value::Null);
+    }
+    pub fn dsh_archived(&self, task:&Task)->bool {
+        task.native_session_id.as_deref().is_some_and(|id|crate::workspaces::archived(&self.bridge,id))
+    }
+    pub fn task_owner(&self, task:&Task)->Option<&str>{
+        let id=task.native_session_id.as_deref()?;
+        crate::workspaces::owner(&self.bridge,id).or_else(||
+            self.sessions.iter().find(|s|s["id"]==id).and_then(|s|s["cwd"].as_str()))
+    }
     pub fn request(&mut self,tag:&str,method:&str,path:&str,body:Value){
         let write=method!="GET";
         if write && self.busy {return;}
@@ -68,7 +85,8 @@ impl Chat {
     pub fn active(&self)->Option<&Task>{self.tasks.iter().find(|t|t.id==self.session)}
     pub fn blocked(&self)->bool{
         self.approvals.values().any(|a|a.task==self.session&&a.status=="pending"&&self.session!="chaobot")||
-        self.active().is_some_and(|t| t.archived||t.needs_review||matches!(t.status.as_str(),"queued"|"running"|"waiting_approval"|"waiting_input"))
+        self.active().is_some_and(|t| t.archived||self.dsh_archived(t)||t.needs_review||matches!(t.status.as_str(),"queued"|"running"|"waiting_approval"|"waiting_input"))
+        || self.session.strip_prefix("dsh:").is_some_and(|id|crate::workspaces::archived(&self.bridge,id))
         ||self.sessions.iter().any(|s|s["active"]==true&&self.session.strip_prefix("dsh:")==s["id"].as_str()&&s["id"].is_string())
     }
     pub fn submit(&mut self,cx:&mut Context<Self>){
@@ -81,11 +99,12 @@ impl Chat {
         let mut route=path("sessions",&id,"messages");
         if id.starts_with("new:")||id.starts_with("dsh:"){
             let native=id.strip_prefix("dsh:");
-            if self.workspace.is_empty(){
+            let target=crate::workspaces::execution_path(&self.sessions,native,&self.workspace);
+            if target.is_empty(){
                 self.send_states.insert(id,SendState::Rejected("缺少目标工作区，请先核对路径".into()));
                 return cx.notify()
             }
-            body=json!({"worker":"dsh","prompt":text,"repoRoot":self.workspace,"isolateWorktree":native.is_none()&&self.config["safety"]["isolateWorktreesByDefault"]!=false});
+            body=json!({"worker":"dsh","prompt":text,"repoRoot":target,"isolateWorktree":native.is_none()&&self.config["safety"]["isolateWorktreesByDefault"]!=false});
             if let Some(native)=native{body["nativeSessionId"]=json!(native);}
             route="/api/tasks".into();
         }else if id!="chaobot" && self.active().is_none(){return;}
@@ -103,6 +122,9 @@ impl Chat {
         cx.notify()
     }
     pub fn response(&mut self,tag:&str,result:Result<Value,String>,cx:&mut Context<Self>){
+        if let Some(seq)=tag.strip_prefix("sessions:") {
+            if seq.parse::<u64>().ok()!=Some(self.session_request) {return;}
+        }
         if tag.starts_with("settings")&&!matches!(self.page,Page::Settings|Page::Routines){return;}
         if tag.starts_with("diff:")||tag.starts_with("transcript:"){
             if tag!=self.detail_tag{return;}
@@ -121,14 +143,22 @@ impl Chat {
         };
         match tag{
             "config"=>{data["tools"]["dshBridgeToken"]=Value::Null;self.config=data;},
-            "sessions"=>{
+            s if s.starts_with("sessions:")=>{
+                if data["ok"]!=true {
+                    if let Some(e)=data["error"].as_str(){self.status=e.into();}
+                    return cx.notify();
+                }
                 self.sessions=data["sessions"].as_array_mut().map(std::mem::take).unwrap_or_default();
                 let archived=data["archivedSessionIds"].as_array();
-                self.sessions.retain(|s|s["id"].is_string()&&!archived.is_some_and(|ids|ids.contains(&s["id"]))&&s["isSubagent"]!=true&&!self.tasks.iter().any(|t|t.native_session_id.as_deref()==s["id"].as_str()));
-                if let Some(e)=data["error"].as_str(){self.status=e.into();}
+                self.sessions.retain(|s|s["id"].is_string()&&!archived.is_some_and(|ids|ids.contains(&s["id"]))&&s["isSubagent"]!=true);
+                if let Some(id)=self.session.strip_prefix("dsh:") {
+                    if let Some(s)=self.sessions.iter().find(|s|s["id"]==id){
+                        self.workspace=s["workspacePath"].as_str().unwrap_or_else(||field(s,"cwd")).to_string();
+                    }
+                }
             }
             "options"=>self.catalog=data,
-            "decision"=>self.status=if data["alreadyResolved"]==true{"审批已由其他端处理"}else{"审批决定已提交，请核对执行结果"}.into(),
+            "decision" if data["alreadyResolved"]==true=>self.status="审批已由其他端处理".into(),
             "control"=>{if data["archived"]==true && data["id"]==self.session{ self.navigate("chaobot","",cx); }}
             s if s.starts_with("settings")=>self.settings_response(s,data,cx),
             s if s.starts_with("diff:")=>{
@@ -141,13 +171,19 @@ impl Chat {
             s if s.starts_with("transcript:")=>{
                 self.detail_loading=false;
                 self.detail_error.clear();
-                self.detail=field(&data,"transcript").into();
+                self.detail=crate::history::visible_reply(field(&data,"transcript"));
                 if data["ok"]==false{
                     self.detail_error=field(&data,"error").into();
                     if self.detail_error.is_empty(){self.detail_error="读取 DSH 会话记录失败".into();}
                 }
                 if data["messages"].is_array(){
                     self.detail_messages=transcript_rows(&data);
+                    if data["messages"].as_array().is_some_and(|items|!items.is_empty()) {
+                        self.detail=self.detail_messages.iter().map(|(role,content,_)|{
+                            let label=if role=="user"{"用户"}else{"DSH"};
+                            format!("**{label}**\n\n{content}")
+                        }).collect::<Vec<_>>().join("\n\n");
+                    }
                 }
             }
             _=>{}
@@ -175,7 +211,8 @@ mod tests {
     fn transcript_rows_keep_literal_user_text_and_render_markdown_for_assistant(){
         let rows=super::transcript_rows(&serde_json::json!({"messages":[
             {"role":"user","content":"- **原样**"},
-            {"role":"assistant","content":"## 标题\n- 项目"},
+            {"role":"assistant","content":"<think>PRIVATE</think>## 标题\n- 项目"},
+            {"role":"tool","content":"PRIVATE"},
             {"role":"system","content":""}
         ]}));
         assert_eq!(rows.len(),2);

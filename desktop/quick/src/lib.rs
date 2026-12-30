@@ -1,5 +1,3 @@
-#![windows_subsystem = "windows"]
-
 #[path = "../../native-common/client.rs"]
 mod client;
 mod delivery;
@@ -174,7 +172,7 @@ impl Drop for Panel {
     }
 }
 
-fn main() {
+pub fn run() {
     let Some(instance) = instance::Instance::acquire() else {
         return;
     };
