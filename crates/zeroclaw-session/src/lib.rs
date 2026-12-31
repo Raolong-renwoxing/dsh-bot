@@ -203,66 +203,53 @@ impl SessionStore {
         Ok(rows.flatten().collect())
     }
 
-    /// Full-text search across historical sessions (FTS5 with CJK LIKE fallback).
+    /// unicode61 treats an unsegmented Chinese sentence as one token. Union
+    /// literal matches with FTS by row id before applying the result limit.
     pub fn search(
         &self,
         query: &str,
         session_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionSearchHit>> {
-        let limit = limit.clamp(1, 20);
-        let tokens: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .take(10)
-            .map(|t| format!("\"{}\"", t.replace('"', "")))
-            .collect();
-
+        let query = query.trim();
+        if query.is_empty() { return Ok(vec![]); }
+        let tokens = query.split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty()).take(10)
+            .map(|t| format!("\"{t}\"")).collect::<Vec<_>>();
+        let fts = if tokens.is_empty() { "\"\"".into() } else { tokens.join(" OR ") };
         let conn = self.conn.lock();
-        let mut hits = Vec::new();
-        if !tokens.is_empty() {
-            let fts = tokens.join(" OR ");
-            let mut stmt = conn.prepare(
-                "SELECT m.session_id, m.role, m.content, m.created_at
-                 FROM session_messages_fts f
-                 JOIN session_messages m ON m.seq = f.rowid
-                 WHERE session_messages_fts MATCH ?1
-                   AND (?2 IS NULL OR m.session_id = ?2)
-                 ORDER BY m.seq DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![fts, session_filter, limit as i64], |r| {
-                Ok(SessionSearchHit {
-                    session_id: r.get(0)?,
-                    role: r.get(1)?,
-                    content: r.get(2)?,
-                    created_at: r.get(3)?,
-                })
-            })?;
-            hits.extend(rows.flatten());
-        }
-        if hits.is_empty() && !query.trim().is_empty() {
-            let pat = format!("%{}%", query.trim());
-            let mut stmt = conn.prepare(
-                "SELECT session_id, role, content, created_at
-                 FROM session_messages
-                 WHERE content LIKE ?1 AND (?2 IS NULL OR session_id = ?2)
-                 ORDER BY seq DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![pat, session_filter, limit as i64], |r| {
-                Ok(SessionSearchHit {
-                    session_id: r.get(0)?,
-                    role: r.get(1)?,
-                    content: r.get(2)?,
-                    created_at: r.get(3)?,
-                })
-            })?;
-            hits.extend(rows.flatten());
-        }
-        Ok(hits)
+        let mut stmt = conn.prepare(
+            "WITH candidates(seq) AS (
+                 SELECT rowid FROM session_messages_fts WHERE session_messages_fts MATCH ?1
+                 UNION
+                 SELECT seq FROM session_messages
+                 WHERE (?2 IS NULL OR session_id = ?2) AND instr(lower(content),lower(?3)) > 0
+             )
+             SELECT m.session_id, m.role, m.content, m.created_at
+             FROM candidates JOIN session_messages m USING(seq)
+             WHERE (?2 IS NULL OR m.session_id = ?2)
+             ORDER BY (instr(lower(content),lower(?3)) > 0) DESC, seq DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![fts, session_filter, query, limit.clamp(1, 20) as i64], |r| {
+            Ok(SessionSearchHit {
+                session_id: r.get(0)?,
+                role: r.get(1)?,
+                content: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+#[test]
+fn chinese_literal_and_token_matches_are_merged_inside_scope() {
+    let db = SessionStore::open_in_memory().unwrap();
+    for (id, scope, text) in [("1","a","继续做中文检索测试"),("2","a","中文检索"),("3","b","中文检索")] {
+        db.append(id, scope, "user", text, None, "now").unwrap();
+    }
+    assert_eq!(db.search("中文检索", Some("a"), 10).unwrap().len(), 2);
+    assert!(db.search("%", Some("a"), 10).unwrap().is_empty());
 }
 
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {

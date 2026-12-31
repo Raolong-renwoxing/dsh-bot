@@ -149,6 +149,7 @@ fn block_gap(block:&crate::history::Block)->f32{
 enum StepStatus {
     Done,
     Running,
+    Pending,
     Unknown,
     Blocked,
     Error,
@@ -159,6 +160,7 @@ impl StepStatus {
         match step.status.as_str() {
             "done" | "ok" => Self::Done,
             "running" => Self::Running,
+            "pending" => Self::Pending,
             "blocked" => Self::Blocked,
             "error" | "failed" => Self::Error,
             _ => Self::Unknown,
@@ -173,6 +175,7 @@ impl StepStatus {
         match self {
             Self::Done => ("circle-check", "已完成", t.green),
             Self::Running => ("loader-circle", "执行中", t.accent),
+            Self::Pending => ("shield-alert", "待确认", t.amber),
             Self::Unknown => ("triangle-alert", "待核对", t.amber),
             Self::Blocked => ("shield-alert", "已拦截", t.amber),
             Self::Error => ("triangle-alert", "有错误", t.red),
@@ -441,6 +444,11 @@ impl Chat{
                 return row.with_animation((ElementId::from("chat-row"),msg.id.clone()),Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
                     |el,delta|el.opacity(0.55+0.45*delta).relative().top(px((1.-delta)*3.))).into_any_element();
             }
+            if msg.content.starts_with("已真实派发给 DSH 桌面端：任务")
+                && msg.steps.as_ref().is_some_and(|steps| steps.iter().any(|s|s.tool=="dsh_dispatch_or_resume" && s.status=="done"))
+                && !msg.content.contains("配置：") && !msg.content.contains("回传文件") {
+                return div().h(px(1.)).into_any_element();
+            }
             let task=msg.dispatch_task_id.as_deref().and_then(|id|chat.tasks.iter().find(|t|t.id==id));
             let approval=msg.approval_id.as_ref().and_then(|id|chat.approvals.get(id));
             if msg.is_receipt() {
@@ -453,16 +461,24 @@ impl Chat{
                         "waiting_approval" if !chat.approvals.values().any(|a|a.task==task.id && a.status=="pending") => ("请在 DSH 确认",t.amber),
                         "waiting_approval" | "waiting_input" => (task.label(),t.amber),
                         "paused" | "queued" | "cancelled" => (task.label(),t.muted),
+                        "failed" => ("执行失败",t.red),
+                        "completed" => ("已完成",t.green),
                         _ => ("已接手",t.muted),
                     };
                     let archived=task.archived||chat.dsh_archived(task);
                     let view=entity.clone();
                     let id=task.id.clone();
-                    let mut line=row().id(("receipt",index)).min_w_0().h(px(32.)).gap(px(8.)).px(px(10.))
-                        .rounded(px(10.)).bg(rgb(t.card))
+                    let header=row().w_full().gap(px(8.)).items_center()
                         .child(dot(if archived{t.dim}else{color}))
                         .child(label(if archived{"已归档"}else{status},12.,if archived{t.muted}else{color}).flex_shrink_0())
-                        .child(label(task.title.clone(),12.5,t.body()).truncate());
+                        .child(label(task.project_name.clone(),12.,t.muted).min_w_0().flex_1().truncate())
+                        .child(label(task.id.clone(),11.5,t.dim));
+                    let mut line=row().id(("receipt",index)).min_w_0().flex_1().gap(px(10.)).px(px(14.)).py(px(12.))
+                        .rounded(px(12.)).border_1().border_color(rgb(t.line)).bg(rgb(t.card))
+                        .child(col().min_w_0().flex_1().gap(px(6.)).child(header)
+                            .child(label(task.title.clone(),13.5,t.ink).truncate())
+                            .when(!archived && matches!(task.status.as_str(),"running"|"waiting_input"|"waiting_approval"|"failed"),
+                                |c| c.child(label(task.last_output_preview.clone(),12.,t.muted).truncate())));
                     if !archived {
                         line=line.cursor_pointer().hover(move |s|s.bg(rgb(t.hover)))
                             .child(icon("chevron-right",12.,t.dim))
@@ -474,7 +490,12 @@ impl Chat{
                 }
                 return receipt.child(label(clock(&msg.created_at),11.5,t.dim).flex_shrink_0()).into_any_element();
             }
-            let mut body=col().min_w_0().flex_1();
+            // Consecutive virtual rows share the same bubble and rounded ends.
+            let mut body=col().min_w_0().flex_1()
+                .when(approval.is_none() && msg.error_card.is_none(), |b| b
+                    .max_w(relative(0.91)).px(px(15.)).bg(rgb(t.card))
+                    .when(part==0,|b|b.pt(px(11.)).rounded_tl(px(6.)).rounded_tr(px(16.)))
+                    .when(last,|b|b.pb(px(8.)).rounded_bl(px(16.)).rounded_br(px(16.))));
             if part==0{
                 let mut byline=row().gap(px(8.)).items_center().mb(px(5.))
                     .child(label(if worker{"DSH 桌面端"}else{"ChaoBot"},13.,t.ink).font_weight(FontWeight::SEMIBOLD))

@@ -29,7 +29,7 @@ struct Projection {
     // Only IDs, routing information and attempt IDs survive event delivery.
     pending: HashMap<String, (String, String)>,
     running: HashSet<String>,
-    completed: HashMap<String, String>,
+    milestones: HashMap<String, (String, TaskStatus)>,
 }
 
 impl Projection {
@@ -67,14 +67,24 @@ impl Projection {
         } else {
             self.running.remove(&task.id);
         }
-        if task.status != TaskStatus::Completed {
-            self.completed.remove(&task.id);
+        if task.archived
+            || task.status == TaskStatus::WaitingApproval && task.attempt_id.starts_with("apr-")
+            || !matches!(
+                task.status,
+                TaskStatus::Completed
+                    | TaskStatus::Failed
+                    | TaskStatus::WaitingApproval
+                    | TaskStatus::WaitingInput
+            )
+        {
+            self.milestones.remove(&task.id);
             return false;
         }
-        self.completed
-            .insert(task.id.clone(), task.attempt_id.clone())
+        let mark = (task.attempt_id.clone(), task.status);
+        self.milestones
+            .insert(task.id.clone(), mark.clone())
             .as_ref()
-            != Some(&task.attempt_id)
+            != Some(&mark)
     }
 
     fn snapshot(state: &PersistedState, previous: Option<&Self>) -> (Self, Vec<Notice>) {
@@ -88,9 +98,10 @@ impl Projection {
         }
         for task in &state.tasks {
             if current.task(task)
-                && previous.is_some_and(|p| p.completed.get(&task.id) != Some(&task.attempt_id))
+                && previous
+                    .is_some_and(|p| p.milestones.get(&task.id) != current.milestones.get(&task.id))
             {
-                notices.push(Notice::completion(task));
+                notices.push(Notice::milestone(task));
             }
         }
         (current, notices)
@@ -106,9 +117,16 @@ impl Notice {
         }
     }
 
-    fn completion(task: &WorkerTask) -> Self {
+    fn milestone(task: &WorkerTask) -> Self {
+        let label = match task.status {
+            _ if task.needs_review => "结果待核对",
+            TaskStatus::Failed => "执行失败",
+            TaskStatus::WaitingInput => "等待回答",
+            TaskStatus::WaitingApproval => "等待 DSH 审批",
+            _ => "已完成",
+        };
         Self {
-            title: format!("ChaoBot 任务 {} 已完成", task.id),
+            title: format!("ChaoBot 任务 {} {label}", task.id),
             body: task.title.clone(),
             session: task.id.clone(),
         }
@@ -141,7 +159,7 @@ impl Feed {
                 Ok(WsServerEvent::TaskUpdated { task }) => self
                     .current
                     .task(&task)
-                    .then(|| Notice::completion(&task))
+                    .then(|| Notice::milestone(&task))
                     .into_iter()
                     .collect::<Vec<_>>(),
                 Ok(

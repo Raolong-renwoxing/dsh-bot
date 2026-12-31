@@ -83,7 +83,11 @@ impl PersistedState {
         if message.session_id == "chaobot" {
             let mut scope = super::routing::scope();
             if let Some(id) = &message.dispatch_task_id {
-                scope = self.master_scopes.entry(id.clone()).or_insert(scope).clone();
+                scope = self
+                    .master_scopes
+                    .entry(id.clone())
+                    .or_insert(scope)
+                    .clone();
             }
             self.master_scopes.insert(message.id.clone(), scope);
         }
@@ -137,17 +141,25 @@ impl PersistedState {
     pub(super) fn recover_interrupted(&mut self) -> bool {
         let mut notices = Vec::new();
         let mut recovering = false;
+        let mut interrupted = Vec::new();
         for approval in self.approvals.values_mut() {
             if approval.execution == Some(ApprovalExecution::Running) {
                 approval.execution = Some(ApprovalExecution::Unknown);
-                notices.push(ChatMessage::assistant(
-                    &approval.task_id,
-                    format!(
+                interrupted.push(approval.clone());
+                notices.push((
+                    Some(approval.id.clone()),
+                    ChatMessage::assistant(
+                        &approval.task_id,
+                        format!(
                         "审批 {} 已同意，应用在执行期间重启。结果未知，请核对工作区，未重新执行。",
                         approval.id
                     ),
+                    ),
                 ));
             }
+        }
+        for a in interrupted {
+            self.mobile_approval(&a);
         }
         for task in &mut self.tasks {
             if task.worker != WorkerKind::Dsh || !task.active() {
@@ -176,15 +188,18 @@ impl PersistedState {
                 format!("任务 `{}` · {}", task.id, task.last_output_preview),
             );
             notice.dispatch_task_id = Some(task.id.clone());
-            notices.push(notice);
+            notices.push((Some(task.id.clone()), notice));
         }
         for routine in self.routines.iter_mut().filter(|r| r.running) {
             routine.running = false;
             routine.last_status = "warning".into();
             routine.last_summary = "应用重启，执行结果待核对。未自动重试。".into();
-            notices.push(ChatMessage::assistant(
-                "chaobot",
-                format!("{} · {}", routine.name, routine.last_summary),
+            notices.push((
+                None,
+                ChatMessage::assistant(
+                    "chaobot",
+                    format!("{} · {}", routine.name, routine.last_summary),
+                ),
             ));
         }
         for (id, mut steps) in std::mem::take(&mut self.active_turns) {
@@ -197,7 +212,7 @@ impl PersistedState {
                 ),
             );
             msg.steps = Some(steps);
-            notices.push(msg);
+            notices.push((Some(id), msg));
         }
         if notices.is_empty() {
             return recovering;
@@ -206,12 +221,19 @@ impl PersistedState {
             "WARN chaobot::recovery — 已记录 {} 条中断通知，未重放任务",
             notices.len()
         ));
-        for msg in notices {
+        let mut events = Vec::new();
+        for (owner, msg) in notices {
+            if let Some(scope) = owner.and_then(|id| self.master_scopes.get(&id)) {
+                self.master_scopes.insert(msg.id.clone(), scope.clone());
+            }
+            let message = std::sync::Arc::new(msg);
             self.messages
-                .entry(msg.session_id.clone())
+                .entry(message.session_id.clone())
                 .or_default()
-                .push(msg.into());
+                .push(message.clone());
+            events.push(WsServerEvent::MessageAdded { message });
         }
+        self.mobile_events(&events, None);
         true
     }
 }
@@ -226,7 +248,7 @@ fn mark_unknown(steps: &mut [ExecutionStep]) {
 pub(super) fn step_summary(steps: &[ExecutionStep]) -> String {
     steps
         .iter()
-        .map(|s| format!("{} · {}", s.tool, s.summary))
+        .map(|s| s.summary.as_str())
         .collect::<Vec<_>>()
         .join("；")
 }

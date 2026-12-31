@@ -46,6 +46,7 @@ pub(crate) struct Targets {
     ambiguous: bool,
     session_named: bool,
     resume_ref: Option<ResumeRef>,
+    task_status: Option<Value>,
 }
 
 // A literal reference in the user's instruction can corroborate a model's
@@ -125,6 +126,11 @@ fn mentions(text: &str, w: &DshWorkspaceInfo) -> bool {
         })
 }
 
+pub(super) enum Authorization {
+    Execute,
+    Confirm(Focus),
+}
+
 impl Targets {
     pub(super) async fn load(st: &BackendState, text: &str) -> Self {
         let mut connection = st.dsh_bridge.connection().await.map(|c| c.id);
@@ -157,7 +163,12 @@ impl Targets {
                     f.session = state
                         .tasks
                         .iter()
-                        .find(|t| t.id == *id && !t.archived && !t.needs_review)
+                        .find(|t| {
+                            t.id == *id
+                                && !t.archived
+                                && !t.needs_review
+                                && state.master_scopes.get(id) == Some(&key)
+                        })
                         .and_then(|t| t.native_session_id.clone());
                 }
             }
@@ -210,6 +221,11 @@ impl Targets {
         {
             next = None;
         }
+        let task_status = next.as_ref().and_then(|f| f.task.as_ref())
+            .filter(|id| state.master_scopes.get(*id)==Some(&key))
+            .and_then(|id| state.tasks.iter().find(|t| &t.id==id && !t.archived))
+            .map(|t|json!({"id":t.id,"status":t.status,"review_required":t.needs_review,
+                "updated":t.updated_at,"summary":t.last_output_preview.chars().take(240).collect::<String>()}));
         let named = selected.is_some();
         let session_named = session.is_some();
         Self {
@@ -221,6 +237,7 @@ impl Targets {
             ambiguous,
             session_named,
             resume_ref,
+            task_status,
         }
     }
 
@@ -237,11 +254,16 @@ impl Targets {
             .map(|s| (&s.id, &s.title, s.directory(), s.active))
             .collect::<Vec<_>>();
         json!({"connected":self.connection.is_some(),"workspaces_id_name_path":spaces,
-            "sessions_id_title_directory_running":sessions,"focus":self.next,"ambiguous":self.ambiguous,
+            "sessions_id_title_directory_running":sessions,"focus":self.next,"current_task":self.task_status,"ambiguous":self.ambiguous,
             "resume_user_instruction":self.resume_ref.as_ref().map(|r| &r.body)}).to_string()
     }
 
-    pub(super) fn authorize(&self, text: &str, name: &str, args: &Value) -> Result<(), String> {
+    pub(super) fn authorize(
+        &self,
+        text: &str,
+        name: &str,
+        args: &Value,
+    ) -> Result<Authorization, String> {
         let reject = "未执行。请明确指定工作目录和新建任务，或指定要继续的会话及指令。";
         if self.connection.is_none() {
             return Err("未执行。当前无法核验 DSH 连接或会话列表，请恢复连接后重试。".into());
@@ -363,7 +385,23 @@ impl Targets {
                 .filter(|s| !s.is_empty())
                 .ok_or(reject)?;
             let source = self.resume_ref.as_ref().map_or(text, |r| r.body.as_str());
-            if prompt.trim_end_matches(['。', '！']).is_empty()
+            let full_body = self
+                .resume_ref
+                .as_ref()
+                .map(|r| r.body.as_str())
+                .or_else(|| {
+                    routing::options(args)
+                        .is_empty()
+                        .then(|| {
+                            text.split_once(['，', ',', '：', '\n'])
+                                .map(|(_, s)| s.trim())
+                        })
+                        .flatten()
+                });
+            if full_body.is_some_and(|body| {
+                prompt != text
+                    && body.trim_end_matches(['。', '！']) != prompt.trim_end_matches(['。', '！'])
+            }) || prompt.trim_end_matches(['。', '！']).is_empty()
                 || !source
                     .trim_end_matches(['。', '！'])
                     .ends_with(prompt.trim_end_matches(['。', '！']))
@@ -371,6 +409,24 @@ impl Targets {
                 return Err(
                     "未派单。工具给出的任务正文与本次指令不一致，请提供要转达的原文。".into(),
                 );
+            }
+            // ZeroClaw can propose a task in natural language without a
+            // dispatch verb. It may only quote the complete input and may not
+            // add options, delivery or change an explicitly requested mode.
+            if prompt == text
+                && self.resume_ref.is_none()
+                && !["新建", "创建", "新开", "换一个", "继续", "续接", "续跑"]
+                    .iter()
+                    .any(|s| text.contains(s))
+                && routing::options(args).is_empty()
+                && args["deliver_files_to_wecom"] != true
+                && matches!(assess_input(text), RiskAssessment::Routine)
+            {
+                let mut target = f.clone();
+                if !resume {
+                    target.session = None;
+                }
+                return Ok(Authorization::Confirm(target));
             }
             if resume && self.resume_ref.is_none() {
                 if !self.session_named
@@ -454,7 +510,7 @@ impl Targets {
         if args["deliver_files_to_wecom"] == true && !routing::wants_wecom_file_delivery(text) {
             return Err(reject.into());
         }
-        Ok(())
+        Ok(Authorization::Execute)
     }
 
     pub(super) async fn verify(&self, st: &BackendState) -> Result<(&Focus, u64), String> {
@@ -533,18 +589,22 @@ pub(super) async fn dispatch_command(
     let selected = explicit_workspace(&list, text, input.repo_root.as_deref());
     let Some(w) = selected else {
         remember(st, None).await;
-        let choices = list
-            .iter()
-            .enumerate()
-            .map(|(i, w)| format!("{}. {} · {}", i + 1, w.name, w.path))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut reply =
-            clarify_dispatch(st, format!("还未派单。请确认目标工作目录。\n{choices}")).await;
-        if input.repo_root.is_none() {
-            reply.workspace_choices = list;
-        }
-        return reply;
+        let note = if input.repo_root.is_none() {
+            let choices = list.iter().map(Focus::workspace).collect();
+            confirm::offer(
+                st,
+                text.into(),
+                choices,
+                input.dsh_options.clone(),
+                false,
+                input.source == "wecom" && routing::wants_wecom_file_delivery(text),
+            )
+            .await
+            .unwrap_or_else(|e| e)
+        } else {
+            "工作目录与本次请求不一致，未派单。".into()
+        };
+        return clarify_dispatch(st, note).await;
     };
     match spawn_worker_task(
         st.clone(),
@@ -557,6 +617,7 @@ pub(super) async fn dispatch_command(
         input.dsh_options.clone(),
         input.source == "wecom" && routing::wants_wecom_file_delivery(text),
         Some((conn.id, Focus::workspace(w))),
+        None,
     )
     .await
     {

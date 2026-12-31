@@ -159,6 +159,7 @@ pub async fn probe_wecom(bot: &str, secret: &str) -> ConnectivityTestResult {
 }
 
 struct Incoming {
+    typed: bool,
     sender: String,
     req: String,
     id: String,
@@ -175,6 +176,9 @@ fn incoming(frame: &Value, cfg: &StoredWeComConfig) -> Option<Incoming> {
     let user = body["from"]["userid"].as_str()?.trim();
     let allowed = cfg.allowed_user_id.trim();
     if user.is_empty() || !matches!(allowed, "" | "*") && user != allowed {
+        return None;
+    }
+    if !matches!(body["chattype"].as_str(), Some("single" | "group")) {
         return None;
     }
     let chat = if body["chattype"] == "group" {
@@ -195,6 +199,7 @@ fn incoming(frame: &Value, cfg: &StoredWeComConfig) -> Option<Incoming> {
         return None;
     }
     Some(Incoming {
+        typed: body["msgtype"] == "text",
         sender: user.into(),
         req: req.into(),
         id: body["msgid"]
@@ -421,19 +426,15 @@ pub(super) struct ConversationState {
     // Retain destination and unacknowledged chunks across socket reconnects.
     deliveries: HashMap<String, Delivery>,
     file_uploads: VecDeque<FileUploadJob>,
+    // Per-revision retry state prevents an unacknowledged push from
+    // blocking unrelated approvals or newer results.
+    notices: HashMap<String, (String, Instant, u8)>,
 }
 
 #[derive(Default)]
 struct ChatContext {
     recent: Option<(String, usize)>,
-    pending: Option<WorkspaceChoice>,
     inbox: Arc<std::sync::Mutex<Inbox>>,
-}
-
-struct WorkspaceChoice {
-    created: Instant,
-    prompt: String,
-    choices: Vec<super::dsh_bridge::DshWorkspaceInfo>,
 }
 
 struct Delivery {
@@ -448,6 +449,7 @@ struct Delivery {
     attempts: u8,
     blocker: Option<String>,
     files_queued: bool,
+    shared: bool,
 }
 
 impl Delivery {
@@ -464,6 +466,7 @@ impl Delivery {
             attempts: 0,
             blocker: None,
             files_queued: false,
+            shared: false,
         }
     }
 
@@ -611,8 +614,52 @@ impl ConversationState {
         Ok(())
     }
 
+    async fn notify_owner(
+        &mut self,
+        st: &BackendState,
+        cfg: &StoredWeComConfig,
+        ws: &mut Socket,
+    ) -> Result<()> {
+        let Some(scope) = cfg.shared_scope() else { return Ok(()) };
+        let state = st.state.read().await;
+        self.notices.retain(|id, (key, _, _)| {
+            state.mobile_outbox.get(key).is_some_and(|n| &n.id == id)
+        });
+        let ready = state.mobile_outbox.iter().filter(|(key, n)| {
+            if n.scope != scope { return false; }
+            // The live DSH question includes its own reply instructions.
+            // After reconnect without the route, the persisted fallback applies.
+            if let Some((task, _)) = key.split_once(':') {
+                if self.deliveries.get(task).is_some_and(|d| d.question.is_some())
+                    && state.tasks.iter().any(|t| t.id == task && t.status == TaskStatus::WaitingInput)
+                {
+                    return false;
+                }
+            }
+            self.notices.get(&n.id).is_none_or(|(_,at,attempts)| {
+                *attempts < 3 && at.elapsed() >= Duration::from_secs(30 * u64::from(*attempts))
+            })
+        }).min_by_key(|(key, n)| (self.notices.contains_key(&n.id), !key.starts_with("apr-")));
+        let Some((key, notice)) = ready else {return Ok(())};
+        let key = key.clone();
+        let notice = notice.clone();
+        drop(state);
+        if st.config.read().await.wecom != *cfg {return Ok(())}
+        let frame = json!({"cmd":"aibot_send_msg","headers":{"req_id":notice.id},
+            "body":{"chatid":cfg.allowed_user_id.trim(),"chat_type":1,
+                "msgtype":"markdown","markdown":{"content":notice.body}}});
+        send(ws,frame).await?;
+        let attempts = self.notices.get(&notice.id).map_or(1, |(_,_,count)| count + 1);
+        self.notices.insert(notice.id,(key,Instant::now(),attempts));
+        if attempts == 3 {
+            st.push_log("WARN 企业微信通知已尝试三次，未确认的提醒保留到重连。").await;
+        }
+        Ok(())
+    }
+
     async fn flush(&mut self, st: &BackendState, ws: &mut Socket) -> Result<()> {
         let mut failed = Vec::new();
+        let mut finished = Vec::new();
         let mut newly_queued_files: Vec<FileUploadRequest> = Vec::new();
         for (key, delivery) in &mut self.deliveries {
             let task = delivery.task_id.clone();
@@ -659,7 +706,7 @@ impl ConversationState {
                     .and_then(|messages| task_replies(messages, &task, delivery.first_message).next())
                 {
                     delivery.blocker = None;
-                    delivery.queue(reply);
+                    if !delivery.shared { delivery.queue(reply); }
                     if !delivery.files_queued {
                         if let Some(active) = state.tasks.iter().find(|t| t.id == task) {
                             if active.deliver_files_to_wecom && !active.output_files.is_empty() {
@@ -674,6 +721,7 @@ impl ConversationState {
                             }
                         }
                     }
+                    if delivery.shared { finished.push(key.clone()); continue; }
                 } else if let Some(active) = state.tasks.iter().find(|t| t.id == task) {
                     if let Some((code, prompt)) = question.filter(|_| active.status == TaskStatus::WaitingInput) {
                         if delivery.question.as_ref() != Some(&code) {
@@ -682,7 +730,8 @@ impl ConversationState {
                             delivery.queue(&prompt);
                         }
                     } else if active.status != TaskStatus::WaitingInput || delivery.route.is_none() || active.reconciling() {
-                        delivery.queue_status(&task, active.status, &active.updated_at);
+                        if !delivery.shared { delivery.queue_status(&task, active.status, &active.updated_at); }
+                        else if !active.active() { finished.push(key.clone()); }
                     }
                 }
             }
@@ -690,6 +739,7 @@ impl ConversationState {
                 send(ws, frame).await?;
             }
         }
+        for key in finished { self.deliveries.remove(&key); }
         for key in failed {
             let Some(Delivery { task_id: task, .. }) = self.deliveries.remove(&key) else {
                 continue;
@@ -737,31 +787,98 @@ fn result_page(mut text: &str, page: usize) -> String {
     }
 }
 
+async fn mobile_decision(st: &Arc<BackendState>, msg: &Incoming) -> Option<String> {
+    let text = msg.content.as_str();
+    let list = matches!(text,"审批"|"待审批");
+    let (approve,code) = if list { (false,"") }
+        else if let Some(c) = text.strip_prefix("批准 ") { (true,c) }
+        else if let Some(c) = text.strip_prefix("拒绝 ") { (false,c) }
+        else if matches!(text,"批准"|"同意"|"拒绝") { (false,"") }
+        else {return None};
+    let scope = super::routing::scope();
+    if !msg.typed || msg.chat_type != 1 || !scope.starts_with("master/paired/") {
+        return Some("审批仅支持已绑定的企微私聊文字回复，或在电脑端操作。".into());
+    }
+    let state = st.state.read().await;
+    let mut cards = state.mobile_cards.iter().filter(|(id,card)| {
+        state.approvals.get(*id).is_some_and(|a| a.status=="pending" && card.matches(a))
+    });
+    if list {
+        let mut body = String::new();
+        for (_,card) in cards {
+            let part = card.render();
+            if body.len()+part.len()>18000 {body.push_str("还有更多，请在电脑端查看。");break}
+            body.push_str(&part);
+            body.push_str("\n\n");
+        }
+        return Some(if body.is_empty() {"暂无可在手机处理的审批。".into()} else {body});
+    }
+    let Some((id,_)) = cards.find(|(_,card)|card.code==code) else {
+        return Some("没有匹配的待审批单。请回复「待审批」核对完整命令和确认码。".into());
+    };
+    let id = id.clone();
+    drop(state);
+    Some(match super::approval::decide(st.clone(),id,approve,Some("企微私聊".into()),Some(code)).await {
+        Ok(true) => "该审批已处理，未重复执行。".into(),
+        Ok(false) if approve => "已批准，执行结束后会通知你。".into(),
+        Ok(false) => "已拒绝，未执行。".into(),
+        Err(e) => e,
+    })
+}
+
+// Shortcuts used to bypass the desktop timeline entirely. Keep both sides
+// of a paired status/result exchange with the same owner as model turns.
 async fn answer(
     st: Arc<BackendState>,
     msg: &Incoming,
     context: &mut ChatContext,
 ) -> (String, Vec<String>, Vec<PathBuf>) {
+    let shared = super::routing::scope().starts_with("master/paired/");
+    let shortcut = status_request(&msg.content) || matches!(msg.content.as_str(),"结果"|"查看结果"|"任务结果")
+        || msg.content.strip_prefix("结果 ").is_some_and(|s|s.trim().parse::<usize>().is_ok())
+        || msg.content.starts_with("继续：") || msg.content.starts_with("继续:");
+    if !shared || !shortcut {
+        return answer_inner(st,msg,context).await;
+    }
+    let mut user = ChatMessage::assistant("chaobot",msg.content.clone());
+    user.id = format!("u-{}",Uuid::new_v4().simple());
+    user.role = "user".into();
+    user.source = Some("wecom".into());
+    if let Err(e) = st.save_message(user).await {
+        return (e,vec![],vec![]);
+    }
+    let result = answer_inner(st.clone(),msg,context).await;
+    st.append_message(ChatMessage::assistant("chaobot",result.0.clone())).await;
+    result
+}
+
+fn status_request(text: &str) -> bool {
+    matches!(text.trim_end_matches(['?', '？']),
+        "进度" | "查看进度" | "任务进度" | "进度如何" | "怎么样了" | "完成了吗")
+}
+
+async fn answer_inner(
+    st: Arc<BackendState>,
+    msg: &Incoming,
+    context: &mut ChatContext,
+) -> (String, Vec<String>, Vec<PathBuf>) {
+    if let Some(reply) = mobile_decision(&st,msg).await {
+        return (reply,vec![],vec![]);
+    }
+    if !msg.typed && (msg.content.starts_with("确认 ") || msg.content.starts_with("工作区 ") ||
+        msg.content.bytes().all(|c| c.is_ascii_digit())) {
+        return ("请用文字核对并确认。".into(), vec![], vec![]);
+    }
     if msg.content.is_empty() {
         return ("请发送文字消息。".into(), Vec::new(), Vec::new());
     }
     if matches!(msg.content.as_str(), "帮助" | "怎么派单" | "DSH 帮助") {
         return ("派单：在 demo 工作区补单测\n进度 — 查看最近任务\n结果 — 取回最近一次回复\n继续：列出测试结果 — 在原会话追问".into(), Vec::new(), Vec::new());
     }
-    let status_query = matches!(
-        msg.content.trim_end_matches(['?', '？']),
-        "进度" | "查看进度" | "任务进度" | "进度如何" | "怎么样了" | "完成了吗"
-    );
-    let mut content = msg.content.clone();
-    let workspace_number = content.strip_prefix("工作区 ").map(str::trim)
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
-    if let Some(number) = workspace_number {
-        if context.pending.is_none() {
-            return ("当前没有需要选择的工作区。".into(), Vec::new(), vec![]);
-        }
-        content = number.to_owned();
-    } else {
-        let action = context.inbox.lock().unwrap().respond(&content, status_query, context.pending.is_some());
+    let status_query = status_request(&msg.content);
+    let has_choice = st.state.read().await.pending_dispatches.contains_key(&super::routing::scope());
+    if !msg.content.starts_with("工作区 ") && !msg.content.starts_with("确认 ") {
+        let action = context.inbox.lock().unwrap().respond(&msg.content, status_query, has_choice);
         if let Some(action) = action {
             let reply = match action {
                 Response::Text(hint) => hint,
@@ -794,42 +911,6 @@ async fn answer(
             return (reply, Vec::new(), vec![]);
         }
     }
-    let mut repo_root = None;
-    if let Some(pending) = context.pending.take_if(|_| !status_query) {
-        if matches!(content.as_str(), "取消" | "算了" | "不用了") {
-            let _ = st.commit(|state,_| { state.focus.remove(&super::routing::scope()); Ok(()) }).await;
-            return ("已取消，本次没有派单。".into(), Vec::new(), Vec::new());
-        }
-        if content.chars().all(|c| c.is_ascii_digit()) {
-            if pending.created.elapsed() > Duration::from_secs(300) {
-                return ("工作区选择已过期，请重新发送任务。".into(), Vec::new(), Vec::new());
-            }
-            let index = content.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
-            let Some(selected) = index.and_then(|i| pending.choices.get(i)) else {
-                context.pending = Some(pending);
-                return (
-                    "编号不在列表里，请回复列表中的编号或「取消」。".into(),
-                    Vec::new(),
-                    Vec::new(),
-                );
-            };
-            let cached = st.dsh_bridge.workspaces_snapshot().await;
-            let mut still_valid = cached
-                .iter()
-                .any(|w| w.id == selected.id && w.path == selected.path);
-            if !still_valid {
-                let (all, _) = super::server::effective_workspaces(&st).await;
-                still_valid = all
-                    .iter()
-                    .any(|w| w.id == selected.id && w.path == selected.path);
-            }
-            if !still_valid {
-                return ("工作区已变更，未派单。请重新发送任务。".into(), Vec::new(), Vec::new());
-            }
-            content = pending.prompt;
-            repo_root = Some(selected.path.clone());
-        }
-    }
     let followup = msg
         .content
         .strip_prefix("继续：")
@@ -843,11 +924,13 @@ async fn answer(
     };
     let outcome = if status_query || result_query.is_some() || followup.is_some() {
         let scope = super::routing::scope();
-        let recent_target = st.state.read().await.focus.get(&scope)
-            .and_then(|f|f.task.clone()).map(|id| {
+        let snapshot = st.state.read().await;
+        let recent_target = snapshot.focus.get(&scope)
+            .and_then(|f| f.task.clone()).filter(|id| snapshot.master_scopes.get(id)==Some(&scope)).map(|id| {
                 let first=context.recent.as_ref().filter(|(last,_)|last==&id).map_or(0,|(_,n)|*n);
                 (id,first)
             });
+        drop(snapshot);
         if let Some(prompt) = followup {
             if super::routing::non_execution(prompt) {
                 return ("未续接。请明确要发送到原会话的指令。".into(),Vec::new(),vec![]);
@@ -918,24 +1001,17 @@ async fn answer(
         handle_master_message(
             st,
             MasterMessageInput {
-                content,
+                content: msg.content.clone(),
                 source: "wecom",
-                force_dispatch: repo_root.is_some(),
-                repo_root,
+                force_dispatch: false,
+                repo_root: None,
                 dsh_options: None,
                 worker: None,
             },
         )
         .await
     };
-    if !outcome.workspace_choices.is_empty() {
-        context.pending = Some(WorkspaceChoice {
-            created: Instant::now(),
-            prompt: msg.content.clone(),
-            choices: outcome.workspace_choices,
-        });
-    }
-    if outcome.intercepted {
+    if outcome.intercepted && !super::routing::scope().starts_with("master/paired/") {
         return (
             format!(
                 "{}\n请在 ChaoBot 桌面端查看审批卡片，企业微信回复不会放行。",
@@ -945,8 +1021,8 @@ async fn answer(
             outcome.outbound_files,
         );
     }
-    let mut reply = outcome.reply;
-    if !outcome.dispatched_task_ids.is_empty() && followup.is_none() {
+    let mut reply = if outcome.intercepted && outcome.reply.contains("apr-") { "已暂停。请核对审批单后再决定。".into() } else { outcome.reply };
+    if !outcome.dispatched_task_ids.is_empty() && followup.is_none() && !super::routing::scope().starts_with("master/paired/") {
         reply.push_str("\n发「进度」查状态，「结果」取回回复，「继续：问题」接着聊。");
     }
     (reply, outcome.dispatched_task_ids, outcome.outbound_files)
@@ -964,6 +1040,7 @@ pub(super) async fn listen(
     cfg: &StoredWeComConfig,
     conversation: &mut ConversationState,
 ) -> Result<()> {
+    conversation.notices.clear();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
     let mut last_received = Instant::now();
@@ -973,8 +1050,9 @@ pub(super) async fn listen(
     let mut pending: HashMap<String, tokio::sync::oneshot::Sender<()>> = HashMap::new();
     loop {
         tokio::select! {
-            _ = delivery_tick.tick(), if !conversation.deliveries.is_empty() || !conversation.file_uploads.is_empty() => {
+            _ = delivery_tick.tick(), if cfg.share_desktop || !conversation.deliveries.is_empty() || !conversation.file_uploads.is_empty() => {
                 conversation.flush(&st, &mut ws).await?;
+                conversation.notify_owner(&st,cfg,&mut ws).await?;
             }
             _ = heartbeat.tick() => {
                 if last_received.elapsed() > Duration::from_secs(75) { return Err("心跳超时"); }
@@ -1012,6 +1090,14 @@ pub(super) async fn listen(
                 }
                 if !handled_upload && frame["errcode"] == 0 {
                     if let Some(req) = frame["headers"]["req_id"].as_str() {
+                        if let Some((key,_,_)) = conversation.notices.remove(req) {
+                            st.commit(|s,_| {
+                                if s.mobile_outbox.get(&key).is_some_and(|notice|notice.id==req) {
+                                    s.mobile_outbox.remove(&key);
+                                }
+                                Ok(())
+                            }).await.map_err(|_| "通知回执保存失败")?;
+                        }
                         conversation.acknowledge(req);
                     }
                 }
@@ -1039,12 +1125,19 @@ pub(super) async fn listen(
                 let (tx, ack) = tokio::sync::oneshot::channel();
                 pending.insert(msg.req.clone(), tx);
                 let key = (msg.chat_type, msg.chat_id.clone(), msg.sender.clone());
-                let scope = format!("master/wecom/{}", json!([cfg.bot_id, msg.chat_type, msg.chat_id, msg.sender]));
+                let paired = cfg.shared_scope().filter(|_| msg.chat_type == 1);
+                let shared_lock = paired.as_ref().map(|_| st.desktop_turn.clone());
+                let scope = paired.unwrap_or_else(|| format!("master/wecom/{}", json!([cfg.bot_id, msg.chat_type, msg.chat_id, msg.sender])));
                 let lock = conversation.chats.entry(key).or_default().clone();
                 let state = st.clone();
                 let opening = response(&msg.req, &stream, "正在处理…", false);
                 conversation.jobs.spawn(async move {
                     let mut context = lock.lock().await;
+                    let shared = shared_lock.is_some();
+                    let _turn = match shared_lock {
+                        Some(lock) => Some(lock.lock_owned().await),
+                        None => None,
+                    };
                     let first = state.state.read().await.messages.get("chaobot").map_or(0, Vec::len);
                     let route = Route { inbox: context.inbox.clone(), message: msg.id.clone() };
                     let ((reply, tasks, files), _) = tokio::join!(
@@ -1057,6 +1150,7 @@ pub(super) async fn listen(
                             context.recent = Some((id.clone(), first));
                             let mut delivery = Delivery::new(&msg, id.clone(), first);
                             delivery.route = Some(route.clone());
+                            delivery.shared = shared;
                             (id, delivery)
                         })
                         .collect();

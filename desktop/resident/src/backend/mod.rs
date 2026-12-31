@@ -3,6 +3,7 @@ pub mod dsh_bridge;
 mod dsh_receipts;
 mod execution;
 mod history;
+mod mobile;
 pub mod llm;
 pub mod models;
 #[cfg(any(feature = "desktop", test))]

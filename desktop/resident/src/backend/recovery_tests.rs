@@ -9,6 +9,26 @@ use axum::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroclaw_api::Memory as _;
 
+#[tokio::test]
+async fn damaged_config_uses_valid_backup_and_preserves_it_on_save() {
+    let st = fixture().await;
+    let mut cfg = st.config.read().await.clone();
+    cfg.model.api_key = "test-key".into();
+    cfg.wecom.enabled = true;
+    st.save_config_atomic(cfg.clone()).await.unwrap();
+    cfg.model.api_key = "second".into();
+    st.save_config_atomic(cfg).await.unwrap();
+    std::fs::write(st.config_path(), b"{").unwrap();
+    let st = reopen(st).await;
+    let cfg = st.config.read().await.clone();
+    assert_eq!(cfg.model.api_key, "test-key");
+    assert!(!cfg.wecom.enabled);
+    st.save_config_atomic(cfg).await.unwrap();
+    let old: Value = serde_json::from_slice(&std::fs::read(st.config_backup_path()).unwrap()).unwrap();
+    assert_eq!(old["model"]["apiKey"], "test-key");
+    assert_eq!(old["wecom"]["enabled"], true);
+}
+
 fn input(text: &str) -> MasterMessageInput {
     MasterMessageInput {
         content: text.into(),

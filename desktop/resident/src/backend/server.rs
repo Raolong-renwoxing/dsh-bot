@@ -13,6 +13,8 @@ use crate::backend::risk::{assess_input, RiskAssessment};
 use super::routing::{self, Command, Focus};
 #[path="targets.rs"]
 mod targets;
+#[path="confirm.rs"]
+mod confirm;
 pub(super) use targets::Targets;
 use targets::{remember,dispatch_command};
 use crate::backend::state::BackendState;
@@ -477,6 +479,9 @@ async fn put_config(
     };
     let next_bridge_token = payload.tools.dsh_bridge_token.trim().to_string();
 
+    if payload.wecom.share_desktop && matches!(payload.wecom.allowed_user_id.trim(), "" | "*") {
+        return Json(json!({"ok":false,"message":"跨端共享需要指定唯一的企微 UserID。"}));
+    }
     let next_cfg = StoredConfig {
         is_configured: true,
         model: StoredModelConfig {
@@ -487,6 +492,7 @@ async fn put_config(
         },
         wecom: StoredWeComConfig {
             enabled: payload.wecom.enabled,
+            share_desktop: payload.wecom.share_desktop,
             bot_id: payload.wecom.bot_id.trim().to_owned(),
             secret: next_wecom_secret,
             allowed_user_id: match payload.wecom.allowed_user_id.trim() {
@@ -652,7 +658,6 @@ pub(super) struct MasterMessageOutcome {
     pub intercepted: bool,
     pub dispatched_task_ids: Vec<String>,
     pub task: Option<WorkerTask>,
-    pub workspace_choices: Vec<DshWorkspaceInfo>,
     pub outbound_files: Vec<std::path::PathBuf>,
 }
 
@@ -668,7 +673,6 @@ impl MasterMessageOutcome {
             intercepted: false,
             dispatched_task_ids: Vec::new(),
             task: None,
-            workspace_choices: Vec::new(),
             outbound_files: Vec::new(),
         }
     }
@@ -688,7 +692,7 @@ pub(super) async fn handle_master_message(
             .try_with(Clone::clone)
             .unwrap_or_else(|_| "master/wecom".into())
     } else {
-        routing::scope()
+        st.config.read().await.wecom.desktop_scope()
     };
     routing::CONVERSATION
         .scope(key, async {
@@ -744,6 +748,11 @@ async fn run_master_message(
     if input.worker == Some(WorkerKind::Codex) {
         return clarify_dispatch(&st, "还未派单。当前只支持 DSH。".into()).await;
     }
+    match confirm::answer(&st, &input).await {
+        Ok(Some(outcome)) => return outcome,
+        Err(note) => return clarify_dispatch(&st, note).await,
+        Ok(None) => {}
+    }
     if matches!(command, Some(Command::Cancel)) {
         remember(&st, None).await;
         return clarify_dispatch(&st, "已取消待确认的请求，未发起新任务。".into()).await;
@@ -789,7 +798,6 @@ async fn run_master_message(
                         intercepted: true,
                         dispatched_task_ids: Vec::new(),
                         task: None,
-                        workspace_choices: Vec::new(),
                         outbound_files: Vec::new(),
                     };
                 }
@@ -892,7 +900,6 @@ async fn run_master_message(
                         intercepted: reply.intercepted,
                         dispatched_task_ids: reply.dispatched_task_ids,
                         task: None,
-                        workspace_choices: Vec::new(),
                         outbound_files: reply.outbound_files,
                     }
                 }
@@ -956,18 +963,21 @@ pub(super) async fn post_session_message(
             dsh_options: body.dsh_options,
         };
         let guard = st.desktop_turn.clone().lock_owned().await;
-        let id = match accept_master_message(&st, &input).await {
+        let scope = st.config.read().await.wecom.desktop_scope();
+        let id = match routing::CONVERSATION.scope(scope.clone(), accept_master_message(&st, &input)).await {
             Ok(id) => id,
             Err(err) => return Json(json!({"ok":false, "message":err})),
         };
         tokio::spawn(async move {
             let _guard = guard;
-            run_master_message(st, input, id, body.stream).await
+            routing::CONVERSATION.scope(scope, run_master_message(st, input, id, body.stream)).await
         });
         return Json(json!({ "ok": true }));
     }
 
-    let result = continue_dsh_task(&st, &session_id, content, "desktop", body.dsh_options).await;
+    let scope = st.config.read().await.wecom.desktop_scope();
+    let result = routing::CONVERSATION.scope(scope,
+        continue_dsh_task(&st, &session_id, content, "desktop", body.dsh_options)).await;
     Json(json!({
         "ok": !result.dispatched_task_ids.is_empty() || result.intercepted,
         "intercepted": result.intercepted,
@@ -1013,6 +1023,11 @@ pub(super) async fn continue_dsh_task(
     if let Err(err) = task.check_start() {
         return reject(err).await;
     }
+    if source == "desktop" && st.state.read().await.master_scopes.get(session_id)
+        .is_some_and(|owner|owner.starts_with("master/paired/") && owner != &routing::scope())
+    {
+        return reject("此任务属于另一个绑定的私聊，请在原账号继续。".into()).await;
+    }
     if task.status == TaskStatus::Paused && !task.attempt_id.starts_with("apr-") {
         return reject(format!(
             "任务 {} 尚未结束，未重复派单。{}",
@@ -1022,10 +1037,13 @@ pub(super) async fn continue_dsh_task(
     }
     let mut binding = None;
     if source == "wecom" {
-        let focus = st.state.read().await.focus.get(&routing::scope()).cloned();
+        let scope = routing::scope();
+        let state = st.state.read().await;
+        let focus = state.focus.get(&scope).filter(|_| state.master_scopes.get(session_id)==Some(&scope)).cloned();
+        drop(state);
         let conn = st.dsh_bridge.connection().await;
         if let (Some(f), Some(c)) = (focus, conn) {
-            if f.task.as_deref() == Some(session_id)
+            if f.task.as_deref() == Some(session_id) && f.session.as_ref().is_none_or(|s| Some(s)==task.native_session_id.as_ref())
                 && super::dsh_bridge::same_path(&f.path, &task.repo_root)
             {
                 binding = Some((c.id, f));
@@ -1065,12 +1083,14 @@ pub(super) async fn continue_dsh_task(
             intercepted: true,
             dispatched_task_ids: Vec::new(),
             task: None,
-            workspace_choices: vec![],
             outbound_files: vec![],
         };
     }
     let deliver_files =
         source == "wecom" && crate::backend::routing::wants_wecom_file_delivery(&content);
+    if deliver_files && cfg.wecom.shared_scope().is_some_and(|s|s != routing::scope()) {
+        return reject("请在已绑定的企微私聊中请求文件。".into()).await;
+    }
     let polished = polish_dsh_prompt(&content, Some(&task.title), deliver_files);
     let previous = task.attempt_id.clone();
     task.begin_attempt();
@@ -1105,7 +1125,6 @@ pub(super) async fn continue_dsh_task(
         intercepted: false,
         dispatched_task_ids: vec![session_id.to_owned()],
         task: Some(task),
-        workspace_choices: vec![],
         outbound_files: vec![],
     }
 }
@@ -1224,6 +1243,21 @@ pub(super) async fn effective_workspaces(
         .unwrap_or((st.dsh_bridge.workspaces_snapshot().await, vec![]))
 }
 
+// Native ids can also be supplied directly by the model, bypassing task ids.
+// Filter the catalogue before both prompting and resolving an explicit read.
+async fn visible_sessions(st: &BackendState) -> Result<Vec<DshSessionSummary>,String> {
+    let mut list = st.dsh_bridge.session_activity().await?;
+    let scope = routing::scope();
+    let state = st.state.read().await;
+    list.retain(|s| {
+        !state.tasks.iter().any(|task| {
+            task.native_session_id.as_ref().is_some_and(|id| id == &s.id || Some(id)==s.parent_session_id.as_ref())
+                && state.master_scopes.get(&task.id).is_some_and(|owner|owner != &scope)
+        })
+    });
+    Ok(list)
+}
+
 async fn live_workspaces(
     st: &BackendState,
 ) -> Result<(Vec<DshWorkspaceInfo>, Vec<DshSessionSummary>), String> {
@@ -1235,7 +1269,7 @@ async fn live_workspaces(
         .collect();
 
     let mut sessions =
-        tokio::time::timeout(Duration::from_secs(4), st.dsh_bridge.session_activity())
+        tokio::time::timeout(Duration::from_secs(4), visible_sessions(st))
             .await
             .map_err(|_| "核验 DSH 会话超时。")??
             .into_iter()
@@ -1419,7 +1453,7 @@ async fn build_running_sessions_reply(st: &Arc<BackendState>, workspace_hint: Op
     let synced_workspaces = st.dsh_bridge.workspaces_snapshot().await;
     let matched_ws = hint.and_then(|h| match_workspace(&synced_workspaces, h));
 
-    match tokio::time::timeout(Duration::from_secs(6), st.dsh_bridge.session_activity()).await {
+    match tokio::time::timeout(Duration::from_secs(6), visible_sessions(st)).await {
         Ok(Ok(all_sessions)) => {
             let main_pool: Vec<&DshSessionSummary> = all_sessions
                 .iter()
@@ -1683,8 +1717,15 @@ pub(super) async fn execute_supervisor_tool(
         let Some((targets, user)) = turn else {
             return ToolExecOutcome::error("缺少本轮用户授权。".into());
         };
-        if let Err(e) = targets.authorize(user, name, args) {
-            return ToolExecOutcome::error(e);
+        match targets.authorize(user, name, args) {
+            Ok(targets::Authorization::Confirm(target)) => {
+                return match confirm::offer(st, user.to_owned(), vec![target], None, true, false).await {
+                    Ok(text) => ToolExecOutcome { summary: "等待确认".into(), status: "pending", ..ToolExecOutcome::text(text) },
+                    Err(e) => ToolExecOutcome::error(e),
+                };
+            }
+            Err(e) => return ToolExecOutcome::error(e),
+            Ok(targets::Authorization::Execute) => {}
         }
         match targets.verify(st).await {
             Ok(v) => Some(v),
@@ -1800,6 +1841,7 @@ pub(super) async fn execute_supervisor_tool(
                 resolved_opts,
                 deliver_files,
                 Some((bridge, focus.clone())),
+                None,
             )
             .await
             {
@@ -1831,6 +1873,9 @@ pub(super) async fn execute_supervisor_tool(
         "wecom_send_file" => {
             if source != "wecom" {
                 return ToolExecOutcome::error("仅在企业微信对话中支持回传文件。".into());
+            }
+            if st.config.read().await.wecom.shared_scope().is_some_and(|s|s != routing::scope()) {
+                return ToolExecOutcome::error("请在已绑定的企微私聊中请求文件。".into());
             }
             let Some(fp) = opt_str("file_path") else {
                 return ToolExecOutcome::error("缺少 file_path 参数。".into());
@@ -2031,7 +2076,7 @@ async fn build_workspaces_reply(st: &Arc<BackendState>) -> String {
         }
         out.push('\n');
     }
-    out.push_str("直接在对话里说目录名或任务内容即可指挥 DSH（未指定目录时默认使用默认工作目录）。");
+    out.push_str("直接在对话里说目录名或任务内容即可指挥 DSH（目标不明确时会先向你确认）。");
     out
 }
 
@@ -2040,7 +2085,7 @@ async fn build_dsh_status_reply(st: &Arc<BackendState>) -> String {
     if status.connected {
         let running_count = tokio::time::timeout(
             Duration::from_secs(4),
-            st.dsh_bridge.session_activity(),
+            visible_sessions(st),
         )
         .await
         .ok()
@@ -2362,7 +2407,9 @@ pub(super) async fn post_dispatch_task(
         .isolate_worktree
         .unwrap_or(cfg.safety.isolate_worktrees_by_default);
 
-    let task = spawn_worker_task(
+    let _guard = st.desktop_turn.clone().lock_owned().await;
+    let scope = st.config.read().await.wecom.desktop_scope();
+    let task = routing::CONVERSATION.scope(scope,spawn_worker_task(
         st,
         body.worker.unwrap_or_default(),
         body.prompt,
@@ -2373,7 +2420,8 @@ pub(super) async fn post_dispatch_task(
         body.dsh_options,
         false,
         None,
-    )
+        None,
+    ))
     .await;
     match task {
         Ok(task) => Json(task).into_response(),
@@ -2401,7 +2449,11 @@ async fn spawn_worker_task(
     options: Option<DshOptions>,
     deliver_files_to_wecom: bool,
     binding: Option<(u64, Focus)>,
+    confirmation: Option<&str>,
 ) -> Result<WorkerTask, String> {
+    if deliver_files_to_wecom && st.config.read().await.wecom.shared_scope().is_some_and(|s|s != routing::scope()) {
+        return Err("请在已绑定的企微私聊中请求文件。".into());
+    }
     let bound_session = native_session_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -2531,9 +2583,29 @@ async fn spawn_worker_task(
         approval_id: None,
         error_card: None,
     };
+    let scope = routing::scope();
+    let mut focus = binding.as_ref().map(|(_,f)|f.clone());
+    if focus.is_none() && scope.starts_with("master/paired/") {
+        let spaces = st.dsh_bridge.workspaces_snapshot().await;
+        focus = match_workspace(&spaces,&task.repo_root).map(Focus::workspace);
+    }
     st.commit(|state, events| {
         state.check_session(bound_session.as_deref(), "")?;
-        if let Some((_, f)) = &binding {
+        if bound_session.is_some() && state.tasks.iter().any(|t| {
+            t.native_session_id == bound_session && state.master_scopes.get(&t.id)
+                .is_some_and(|owner| owner != &scope && (owner.starts_with("master/paired/") || scope.starts_with("master/paired/")))
+        }) {
+            return Err("会话属于另一个对话，未续接。".into());
+        }
+        if let Some(code) = confirmation {
+            // Consume the exact offer and create its task in a single durable commit.
+            if !state.pending_dispatches.get(&scope).is_some_and(|p|
+                p.code == code && (0..300).contains(&Utc::now().timestamp().saturating_sub(p.created))) {
+                return Err("确认已处理或过期，未重复派单。".into());
+            }
+            state.pending_dispatches.remove(&scope);
+        }
+        if let Some(f) = &focus {
             state.focus.insert(
                 routing::scope(),
                 Focus {
@@ -2615,14 +2687,13 @@ pub(super) async fn finish_worker(
     }
     let (message, activity, report) = match res {
         Ok(out) => {
+            // DSH may return a separate private trace. Never persist that
+            // field in the chat, the search index or the phone outbox.
+            drop(out.thinking);
             let (diff_summary, diff_patch) = collect_git_diff(&task.working_dir).await;
             let detected_files = extract_output_files(&out.reply, &task.working_dir, &st.data_dir);
             let clean_reply = strip_dsh_action_cards(&out.reply);
-            let final_reply = if clean_reply.is_empty() {
-                out.reply.clone()
-            } else {
-                clean_reply
-            };
+            let final_reply = super::llm::public_reply(&clean_reply);
             task.native_session_id = Some(out.session_id.clone());
             task.status = TaskStatus::Completed;
             task.error_message = None;
@@ -2648,7 +2719,7 @@ pub(super) async fn finish_worker(
                 role: "assistant".into(),
                 source: None,
                 content: final_reply.clone(),
-                thinking: out.thinking,
+                thinking: None,
                 created_at: Utc::now().to_rfc3339(),
                 streaming: None,
                 steps: Some(vec![ExecutionStep {
@@ -2971,7 +3042,7 @@ pub(super) async fn post_approval_decision(
                 .into_response()
         }
     };
-    match super::approval::decide(st, id, approved, body.note).await {
+    match super::approval::decide(st, id, approved, body.note, None).await {
         Ok(already) => Json(json!({"ok":true,"alreadyResolved":already})).into_response(),
         Err(err) => conflict(err),
     }

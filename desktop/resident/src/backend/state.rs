@@ -21,6 +21,7 @@ pub struct BackendState {
     pub data_dir: PathBuf,
     pub started_at: Instant,
     pub config: RwLock<StoredConfig>,
+    config_warning: RwLock<Option<&'static str>>,
     pub state: Arc<RwLock<PersistedState>>,
     pub memory: SqliteMemory,
     pub(super) memory_durable: bool,
@@ -120,7 +121,22 @@ impl BackendState {
     pub(super) async fn init_at(data_dir: PathBuf) -> Arc<Self> {
         let mut writer = acquire_writer(&data_dir).await;
 
-        let mut cfg = load_json::<StoredConfig>(&data_dir.join("config.json")).unwrap_or_default();
+        let primary = data_dir.join("config.json");
+        let backup = data_dir.join("config.prev.json");
+        let mut warning = None;
+        let mut cfg = load_json::<StoredConfig>(&primary).unwrap_or_else(|| {
+            if let Some(mut previous) = load_json::<StoredConfig>(&backup) {
+                // A previous account or allowlist may have been revoked since this backup.
+                previous.wecom.enabled = false;
+                warning = Some("主配置不可用，已读取上一份配置。请核对企业微信账号和权限后重新启用并保存。");
+                previous
+            } else {
+                if primary.exists() || backup.exists() {
+                    warning = Some("配置文件无法读取，使用临时默认值。原文件尚未覆盖，请检查后重新配置。");
+                }
+                StoredConfig::default()
+            }
+        });
         cfg.tools.default_worker = WorkerKind::Dsh;
         if cfg.tools.dsh_bridge_port == 0 {
             let (port, token) = read_dsh_bridge_file_config();
@@ -140,6 +156,9 @@ impl BackendState {
                     default_initial_state(&cfg)
                 }),
         };
+        if let Some(detail) = warning {
+            persisted.daemon_logs.push(format!("WARN chaobot::config — {detail}"));
+        }
         if writer.is_ok() && persisted.recover_interrupted() {
             if let Err(e) = write_snapshot(&path, &persisted) {
                 writer = Err(format!("恢复状态写入失败，已暂停执行：{e}"));
@@ -191,6 +210,7 @@ impl BackendState {
             data_dir,
             started_at: Instant::now(),
             config: RwLock::new(cfg),
+            config_warning: RwLock::new(warning),
             state: Arc::new(RwLock::new(persisted)),
             memory,
             memory_durable,
@@ -302,32 +322,19 @@ impl BackendState {
     }
 
     pub async fn save_config_atomic(&self, next: StoredConfig) -> Result<(), String> {
-        let cfg_path = self.config_path();
-        let backup_path = self.config_backup_path();
-        let tmp_path = self.data_dir.join("config.tmp.json");
-
-        if cfg_path.exists() {
-            let _ = tokio::fs::copy(&cfg_path, &backup_path).await;
-        }
-
-        let serialized =
-            serde_json::to_string_pretty(&next).map_err(|e| format!("序列化配置失败：{e}"))?;
-        tokio::fs::write(&tmp_path, &serialized)
-            .await
-            .map_err(|e| format!("写入临时配置失败：{e}"))?;
-
-        if let Err(e) = tokio::fs::rename(&tmp_path, &cfg_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            if backup_path.exists() {
-                let _ = tokio::fs::copy(&backup_path, &cfg_path).await;
-            }
-            return Err(format!("配置生效失败并已自动回滚：{e}"));
-        }
-
+        let _writer = self.writer.clone()?;
         let mut config = self.config.write().await;
+        let path = self.config_path();
+        // Keep the last *valid* backup. Never replace a good file with a failed write.
+        if let Some(old) = load_json::<StoredConfig>(&path) {
+            write_snapshot(&self.config_backup_path(), &old)
+                .map_err(|e| format!("备份配置失败，未更改配置：{e}"))?;
+        }
+        write_snapshot(&path, &next).map_err(|e| format!("配置保存失败：{e}"))?;
         let reconnect = config.wecom != next.wecom;
         *config = next;
         drop(config);
+        *self.config_warning.write().await = None;
         if reconnect {
             self.wecom_changed.notify_one();
         }
@@ -347,6 +354,7 @@ impl BackendState {
         let mut next = guard.clone();
         let mut events = Vec::new();
         let result = edit(&mut next, &mut events)?;
+        next.mobile_events(&events, Some(&guard));
         let path = self.state_path();
         let index = self.session_store.clone();
         let tx = self.events_tx.clone();
@@ -409,6 +417,7 @@ impl BackendState {
         let dsh_status = self.build_dsh_bridge_status().await;
         let model_lat = *self.model_latency_ms.read().await;
         let wecom_lat = *self.wecom_latency_ms.read().await;
+        let warning = *self.config_warning.read().await;
 
         let services = vec![
             HealthServiceItem {
@@ -448,7 +457,9 @@ impl BackendState {
             HealthServiceItem {
                 id: "wecom".into(),
                 label: "企业微信".into(),
-                state: if !cfg.wecom.enabled {
+                state: if warning.is_some() {
+                    "warning".into()
+                } else if !cfg.wecom.enabled {
                     "online".into()
                 } else if wecom_lat.is_none() {
                     "warning".into()
@@ -456,7 +467,9 @@ impl BackendState {
                     "online".into()
                 },
                 latency_ms: wecom_lat,
-                detail: if !cfg.wecom.enabled {
+                detail: if let Some(warning) = warning {
+                    warning.into()
+                } else if !cfg.wecom.enabled {
                     "未启用（仅桌面端使用）".into()
                 } else if cfg.wecom.secret.trim().is_empty() || cfg.wecom.bot_id.trim().is_empty() {
                     "请补全 Bot ID 和 Secret ID".into()
@@ -527,7 +540,7 @@ fn index_message(store: &SessionStore, state: &PersistedState, m: &ChatMessage) 
         .map_err(|e| format!("消息 {} 未写入会话索引：{e}", m.id))
 }
 
-fn write_snapshot(path: &std::path::Path, state: &PersistedState) -> std::io::Result<()> {
+fn write_snapshot(path: &Path, state: &impl serde::Serialize) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp.json");
     let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     serde_json::to_writer(&mut file, state)?;
@@ -600,6 +613,9 @@ fn default_initial_state(cfg: &StoredConfig) -> PersistedState {
     }];
 
     PersistedState {
+        mobile_cards: HashMap::new(),
+        mobile_outbox: HashMap::new(),
+        pending_dispatches: HashMap::new(),
         master_scopes: HashMap::new(),
         focus: HashMap::new(),
         active_turns: HashMap::new(),

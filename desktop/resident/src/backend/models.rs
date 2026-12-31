@@ -130,6 +130,8 @@ pub struct StoredWeComConfig {
     pub secret: String,
     #[serde(default)]
     pub allowed_user_id: String,
+    #[serde(default)]
+    pub share_desktop: bool,
 }
 
 fn default_bridge_port() -> u16 {
@@ -193,6 +195,7 @@ impl Default for StoredConfig {
                 bot_id: String::new(),
                 secret: String::new(),
                 allowed_user_id: "*".into(),
+                share_desktop: false,
             },
             tools: ToolsConfig {
                 default_worker: WorkerKind::Dsh,
@@ -237,6 +240,8 @@ pub struct MaskedWeComConfig {
     pub masked_secret: String,
     #[serde(default)]
     pub allowed_user_id: String,
+    #[serde(default)]
+    pub share_desktop: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +271,7 @@ impl StoredConfig {
                 has_secret: !self.wecom.secret.trim().is_empty(),
                 masked_secret: mask_secret(&self.wecom.secret),
                 allowed_user_id: self.wecom.allowed_user_id.clone(),
+                share_desktop: self.wecom.share_desktop,
             },
             tools: self.tools.clone(),
             safety: self.safety.clone(),
@@ -304,6 +310,8 @@ pub struct WeComUpdateInput {
     pub secret: Option<String>,
     #[serde(default)]
     pub allowed_user_id: String,
+    #[serde(default)]
+    pub share_desktop: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -477,6 +485,12 @@ pub struct ActivityEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) mobile_cards: HashMap<String, super::mobile::Card>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) mobile_outbox: HashMap<String, super::mobile::Notice>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) pending_dispatches: HashMap<String, super::routing::PendingDispatch>,
     // The desktop timeline stays unified. Model context and follow-ups are private to a conversation.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) master_scopes: HashMap<String, String>,

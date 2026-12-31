@@ -99,6 +99,7 @@ struct Options {
     masked_key: String,
     has_secret: bool,
     wecom: bool,
+    share_desktop: bool,
     approval: bool,
     isolate: bool,
     risks: Vec<String>,
@@ -129,6 +130,7 @@ fn read_config(data: &Value) -> Option<(Options, Fields)> {
         masked_key: model["maskedApiKey"].as_str()?.to_string(),
         has_secret: wecom["hasSecret"].as_bool()?,
         wecom: wecom["enabled"].as_bool()?,
+        share_desktop: wecom["shareDesktop"].as_bool().unwrap_or(false),
         approval: safety["requireHighRiskApproval"].as_bool()?,
         isolate: safety["isolateWorktreesByDefault"].as_bool()?,
         risks: serde_json::from_value(safety["highRiskActions"].clone()).ok()?,
@@ -194,6 +196,12 @@ impl Options {
             payload["secret"] = json!(secret);
         }
         if !testing {
+            if self.share_desktop {
+                if value(fields, "cfg.user", "*") == "*" {
+                    return Err("跨端共享需要填写你自己的企微 UserID，不能允许所有人");
+                }
+                payload["shareDesktop"] = json!(true);
+            }
             payload["enabled"] = json!(self.wecom);
             payload["allowedUserId"] = json!(value(fields, "cfg.user", "*"));
         }
@@ -1011,6 +1019,20 @@ impl Chat {
                 false,
                 cx,
             ))
+            .child(card(t).flex().items_center().gap(px(12.))
+                .child(switch("wecom-share", opts.share_desktop, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(o) = this.settings.options.as_mut() {
+                            o.share_desktop = !o.share_desktop;
+                        }
+                        cx.notify();
+                    },
+                )))
+                .child(heading(
+                    "与我的企微私聊共享主对话",
+                    "仅填写本人的 UserID。启用后新对话、记忆和任务同步，可在手机审批本机命令并接收提醒。群聊保持独立。",
+                    t,
+                )))
     }
 
     fn tools_tab(&self, cx: &mut Context<Self>) -> Div {

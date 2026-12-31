@@ -78,14 +78,18 @@ impl Block {
     }
 }
 
-const THINKING_OPEN: [&str; 6] = ["<think>", "<thinking>", "<thought>", "<|thought|>", "<|think|>", "<reasoning>"];
-const THINKING_CLOSE: [&str; 6] = [
+const THINKING_OPEN: [&str; 10] = ["<think>", "<thinking>", "<thought>", "<|thought|>", "<|think|>", "<reasoning>", "<analysis>", "<tool_call>", "<tool_calls>", "<function_call>"];
+const THINKING_CLOSE: [&str; 10] = [
     "</think>",
     "</thinking>",
     "</thought>",
     "</|thought|>",
     "</|think|>",
     "</reasoning>",
+    "</analysis>",
+    "</tool_call>",
+    "</tool_calls>",
+    "</function_call>",
 ];
 
 fn thinking_tag(lower: &str, at: usize) -> Option<(bool, usize)> {

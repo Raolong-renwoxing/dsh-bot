@@ -63,10 +63,7 @@ impl Journal {
             if self.mutations.iter().any(|old| {
                 old.id == call.id || (old.name == call.name && old.arguments == call.arguments)
             }) {
-                self.terminal = Some(format!(
-                    "检测到重复的 {} 调用，已停止本轮并保留已有结果。",
-                    call.name
-                ));
+                self.terminal = Some("已停止重复操作，保留本轮已有结果。".into());
                 return Ok(());
             }
             if !self.mutations.is_empty() {
@@ -126,7 +123,7 @@ impl Journal {
             };
             format!("{notice}\n\n{}", step_summary(&self.steps))
         } else {
-            result.map_err(|e| e.to_string())?
+            super::super::public_reply(&result.map_err(|e| e.to_string())?)
         };
         Ok(LlmReply {
             content,

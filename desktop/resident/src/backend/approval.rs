@@ -34,6 +34,12 @@ pub(super) async fn maybe_intercept_high_risk(
         return None;
     }
 
+    if command_preview.is_empty() || command_preview.contains(['\0', '\r', '\n']) {
+        let note = "已停止。请提供一条完整的单行命令和目标目录，再核对审批单。";
+        st.append_message(ChatMessage::assistant(session_id, note.into()))
+            .await;
+        return Some(note.into());
+    }
     let id = format!("apr-{}", Uuid::new_v4().simple());
     let reply = format!(
         "检测到高风险操作 **{}**，已暂停。请在 ChaoBot 桌面端核对审批单 `{id}` 的命令和目录。",
@@ -42,11 +48,7 @@ pub(super) async fn maybe_intercept_high_risk(
     let result = st
         .commit(|state, events| {
             let (target_path, branch_name) = if session_id == "chaobot" {
-                (
-                    repo_root.ok_or("审批缺少工作目录。")?
-                        .to_string(),
-                    None,
-                )
+                (repo_root.ok_or("审批缺少工作目录。")?.to_string(), None)
             } else {
                 let native = state
                     .tasks
@@ -85,6 +87,10 @@ pub(super) async fn maybe_intercept_high_risk(
                 created_at: Utc::now().to_rfc3339(),
                 execution: None,
             };
+            let scope = super::routing::scope();
+            if session_id == "chaobot" || state.master_scopes.get(session_id) == Some(&scope) {
+                state.master_scopes.insert(id.clone(), scope);
+            }
             state.approvals.insert(id.clone(), approval.clone());
             events.push(WsServerEvent::ApprovalRequested { approval });
             if let Some(msg) = request {
@@ -108,11 +114,30 @@ pub(super) async fn decide(
     id: String,
     approved: bool,
     note: Option<String>,
+    phone_code: Option<&str>,
 ) -> Result<bool, String> {
+    // Keep the live account stable until the durable claim has committed.
+    let account = if phone_code.is_some() {
+        Some(st.config.read().await)
+    } else {
+        None
+    };
     let result = st
         .commit(|state, events| {
             let (apr_task_id, apr_target_path) = {
                 let apr = state.approvals.get(&id).ok_or("未找到对应的审批记录")?;
+                if let Some(code) = phone_code {
+                    if account.as_ref().and_then(|c| c.wecom.shared_scope())
+                        != Some(super::routing::scope())
+                        || !state
+                            .mobile_cards
+                            .get(&id)
+                            .is_some_and(|c| c.code == code && c.matches(apr))
+                        || state.master_scopes.get(&id) != Some(&super::routing::scope())
+                    {
+                        return Err("审批单已变化或不可用，请在电脑端重新核对。".into());
+                    }
+                }
                 if apr.status != "pending" || apr.execution.is_some() {
                     return Ok(None);
                 }
@@ -170,22 +195,35 @@ pub(super) async fn decide(
                 approval: approval.clone(),
             });
             if !approved {
-                state.record_message(
-                    ChatMessage::assistant(
-                        &approval.task_id,
-                        format!("审批 {} 已拒绝，未执行命令。", approval.id),
-                    ),
-                    events,
+                let msg = ChatMessage::assistant(
+                    &approval.task_id,
+                    format!("审批 {} 已拒绝，未执行命令。", approval.id),
                 );
+                let scope = state
+                    .master_scopes
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| "master/legacy-approval".into());
+                super::routing::CONVERSATION
+                    .sync_scope(scope, || state.record_message(msg, events));
             }
             Ok(Some(approval))
         })
         .await?;
+    drop(account);
     let Some(approval) = result else {
         return Ok(true);
     };
     if approved {
-        tokio::spawn(execute_approval(st, approval));
+        let scope = st
+            .state
+            .read()
+            .await
+            .master_scopes
+            .get(&approval.id)
+            .cloned()
+            .unwrap_or_else(|| "master/legacy-approval".into());
+        tokio::spawn(super::routing::CONVERSATION.scope(scope, execute_approval(st, approval)));
     }
     Ok(false)
 }

@@ -22,7 +22,7 @@
 
 ## 一轮消息如何运行
 
-1. GPUI 通过本机 API 进入 `run_master_message`。企微回调在机器人、聊天类型、聊天 ID 和发送人共同确定的作用域内进入同一入口。显式控制命令、取消和高风险命令的前置拦截仍在宿主内。
+1. GPUI 通过本机 API 进入 `run_master_message`。默认企微回调按机器人、聊天类型、聊天 ID 和发送人隔离。开启 `wecom.shareDesktop` 且白名单是单一 UserID 时，仅该成员的私聊与桌面共用由机器人和成员确定的新作用域。两端的主对话串行受理，任务在后台执行。显式控制命令、取消和高风险命令的前置拦截仍在宿主内。
 2. [agent.rs](../desktop/resident/src/backend/llm/agent.rs) 按当前作用域装配上游 `Agent`。用 `trim_to_recent_turns` 按整轮裁剪历史，再用 `seed_history` 恢复。当前输入只传给 [Agent::turn](https://github.com/zeroclaw-labs/zeroclaw/blob/21873db6e76ec43ad8bb5e5b5f177b20592e1461/crates/zeroclaw-kernel/src/agent/agent.rs#L4959)。它驱动 [上游工具循环](https://github.com/zeroclaw-labs/zeroclaw/blob/21873db6e76ec43ad8bb5e5b5f177b20592e1461/crates/zeroclaw-kernel/src/agent/turn/mod.rs)、原生调度、重复检测和默认 10 次迭代预算。没有旧五轮循环或失败后切回第二套 Agent。
 3. 上游 `ReliableModelProvider` 管理模型调用。[传输适配](../desktop/resident/src/backend/llm/agent/provider.rs) 复用本地 OpenAI 兼容及 Anthropic HTTP 协议、SSE 和完整性校验。上游结构化响应不保留原始结束原因，宿主在转换前校验工具 ID、JSON 和完成标志。桌面增量在 HTTP 接收时过滤，模型推理不进入主对话的回执或历史。部分流、拒绝和不完整调用不得借重试触发写入。
 4. 使用上游 `ScopedToolRegistry` 的 `SuppliedOnly` 模式、`SecurityPolicy` 白名单及非交互式 `ApprovalManager`。只准进入十个业务适配器，未注册通用 Shell、文件工具、浏览器、MCP、外设或子 Agent。禁止文本解析派单。[业务工具](../desktop/resident/src/backend/llm/agent/tools.rs) 再比对原生调用和本轮输入，保留目标核对、连接世代、审批、去重和原子步骤记录。只有显式要求才能写记忆。每轮最多一次写入，外部写操作不能混入批量调用。查询返回上游继续判断。派单、配置、文件发送或拦截使用实际回执结束，不再向外发起模型调用。
@@ -32,6 +32,14 @@
 ### 用会话简称续接
 
 在当前聊天明确了工作区后，可以说“把触发远程那个会话续上，让他汇报下仓库最近有哪些改动”。[目标校验](../desktop/resident/src/backend/targets.rs) 从任务正文前的指令中取出用户给出的标题片段，在该工作区内核对唯一的会话。只有 Agent 提出原生续接调用，并且工作区、会话 ID、任务正文和权限校验都通过，才会安排任务。派发前再次读取列表，防止查询期间出现重名、归档、改名或忙碌。没有工作区焦点时无法仅凭简称续接。读取会话本身不改变目标，也不允许改为新建。
+
+## 跨端确认和投递
+
+[派单确认](../desktop/resident/src/backend/confirm.rs)将本轮原文、目录、会话、配置和有效期存入 `state.json`。确认时重新核对目标，创建任务与消费确认码在同一次写入中完成。
+
+[手机审批与通知](../desktop/resident/src/backend/mobile.rs)仅为绑定身份生成单独的审批码。核对当前绑定、快照全文与审批单后，通过原有审批事务领取执行权。无法完整呈现的命令须在电脑核对。重启时不会重放执行中的命令。关键提醒随状态落盘，每条独立等待企微回执，每次连接最多尝试三次。回执丢失可能导致重复提醒，重发通知不会重新执行任务。文件上传和 DSH 实时问答仍依赖原连接或进程。
+
+配置损坏或丢失时尝试读取 `config.prev.json`，暂时停用企微。请核对机器人、成员与共享选项后再保存。写入配置时仅备份可解析的主文件。
 
 ## 升级及回退
 

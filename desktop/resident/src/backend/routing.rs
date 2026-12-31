@@ -18,6 +18,34 @@ pub(super) struct Focus {
     pub task: Option<String>,
 }
 
+// Explicit opt-in only. Changing the bot or member starts a separate history.
+impl super::models::StoredWeComConfig {
+    pub(super) fn shared_scope(&self) -> Option<String> {
+        let user = self.allowed_user_id.trim();
+        (self.enabled
+            && self.share_desktop
+            && !self.bot_id.trim().is_empty()
+            && !matches!(user, "" | "*"))
+        .then(|| format!("master/paired/{}", serde_json::json!([self.bot_id, user])))
+    }
+
+    pub(super) fn desktop_scope(&self) -> String {
+        self.shared_scope()
+            .unwrap_or_else(|| "master/desktop".into())
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct PendingDispatch {
+    pub code: String,
+    pub created: i64,
+    pub prompt: String,
+    pub options: Option<super::models::DshOptions>,
+    pub choices: Vec<Focus>,
+    pub proposal: bool,
+    pub deliver_files: bool,
+}
+
 pub enum Command<'a> {
     Workspaces,
     Sessions(Option<&'a str>, bool),

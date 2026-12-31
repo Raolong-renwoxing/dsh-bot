@@ -114,6 +114,17 @@ fn build_fts_query(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn chinese_substring_is_not_lost_when_fts_also_matches() {
+    let db = SqliteMemory::open_in_memory().unwrap();
+    for (scope, text) in [("a","修复配置恢复边界"), ("a","配置恢复"), ("b","配置恢复")] {
+        db.store("item", text, MemoryCategory::Core, Some(scope)).await.unwrap();
+    }
+    assert_eq!(db.recall("配置恢复", 8, Some("a")).await.unwrap().len(), 2);
+    assert!(db.recall("_", 8, Some("a")).await.unwrap().is_empty());
+}
+
 #[derive(Clone)]
 pub struct SqliteMemory {
     conn: Arc<Mutex<Connection>>,
@@ -285,12 +296,12 @@ impl Memory for SqliteMemory {
         let limit = limit.clamp(1, 32);
         let q_vec = self.embedder.embed(query).await.ok().flatten();
         let fts_query = build_fts_query(query);
-        let like_pattern = format!("%{}%", query.trim());
+        let literal = query.trim();
 
         let conn = self.conn.lock();
         let mut by_id: HashMap<String, (MemoryEntry, Option<f32>, Option<f32>)> = HashMap::new();
 
-        // 1) FTS5 keyword search (with LIKE fallback for CJK substring queries)
+        // 1) FTS5 keyword search plus literal matches even if another row matched FTS
         if let Some(ref fts) = fts_query {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.key, m.content, m.category, m.updated_at, m.session_id, bm25(memories_fts) AS rank
@@ -322,16 +333,16 @@ impl Memory for SqliteMemory {
             }
         }
 
-        if by_id.is_empty() && !query.trim().is_empty() {
+        if !literal.is_empty() {
             let mut stmt = conn.prepare(
                 "SELECT id, key, content, category, updated_at, session_id
                  FROM memories
-                 WHERE (content LIKE ?1 OR key LIKE ?1)
+                 WHERE (instr(lower(content),lower(?1)) > 0 OR instr(lower(key),lower(?1)) > 0)
                    AND (?2 IS NULL OR session_id = ?2)
                  ORDER BY updated_at DESC
                  LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![like_pattern, session_id, (limit * 2) as i64], |row| {
+            let rows = stmt.query_map(params![literal, session_id, (limit * 2) as i64], |row| {
                 Ok(MemoryEntry {
                     id: row.get(0)?,
                     key: row.get(1)?,
@@ -343,7 +354,7 @@ impl Memory for SqliteMemory {
                 })
             })?;
             for entry in rows.flatten() {
-                by_id.insert(entry.id.clone(), (entry, None, Some(0.6)));
+                by_id.insert(entry.id.clone(), (entry, None, Some(1.0)));
             }
         }
 
@@ -412,6 +423,7 @@ impl Memory for SqliteMemory {
                 .unwrap_or(0.0)
                 .partial_cmp(&a.score.unwrap_or(0.0))
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
         });
         results.truncate(limit);
         Ok(results)

@@ -23,14 +23,15 @@ pub fn assess_input(input: &str) -> RiskAssessment {
         || lower.contains("推送分支")
         || lower.contains("强推")
     {
-        let reason = if lower.contains("--force") || lower.contains(" -f") || lower.contains("强推") {
+        let reason = if lower.contains("--force") || lower.contains(" -f") || lower.contains("强推")
+        {
             "强制推送到远端仓库可能覆盖他人提交"
         } else if lower.contains("--delete") {
             "推送将删除远端分支或标签"
         } else {
             "将本地提交推送到远端仓库"
         };
-        let cmd = extract_command(trimmed, "git push");
+        let cmd = extract_command(trimmed);
         return RiskAssessment::HighRisk {
             category: HighRiskCategory::GitPush,
             command_preview: cmd,
@@ -46,7 +47,7 @@ pub fn assess_input(input: &str) -> RiskAssessment {
     {
         return RiskAssessment::HighRisk {
             category: HighRiskCategory::MergeBranchOrPr,
-            command_preview: extract_command(trimmed, "git merge"),
+            command_preview: extract_command(trimmed),
             reason: "合并分支或 Pull Request 会变更目标分支历史".into(),
         };
     }
@@ -58,7 +59,7 @@ pub fn assess_input(input: &str) -> RiskAssessment {
     {
         return RiskAssessment::HighRisk {
             category: HighRiskCategory::DeleteBranchOrTag,
-            command_preview: extract_command(trimmed, "git branch -D"),
+            command_preview: extract_command(trimmed),
             reason: "删除 Git 分支或标签，操作不可逆".into(),
         };
     }
@@ -69,17 +70,23 @@ pub fn assess_input(input: &str) -> RiskAssessment {
     {
         return RiskAssessment::HighRisk {
             category: HighRiskCategory::DestructiveGitReset,
-            command_preview: extract_command(trimmed, "git reset --hard"),
+            command_preview: extract_command(trimmed),
             reason: "该 Git 操作会丢弃未提交改动或删除未跟踪文件".into(),
         };
     }
 
-    if contains_token_pair(&lower, "git", "rm")
-        || has_leading_or_chained_cmd(&lower, &["rm", "del", "erase", "rmdir", "rd", "remove-item"])
-    {
+    let delete = has_leading_or_chained_cmd(
+        &lower,
+        &["rm", "del", "erase", "rmdir", "rd", "remove-item"],
+    );
+    if delete || contains_token_pair(&lower, "git", "rm") {
         return RiskAssessment::HighRisk {
             category: HighRiskCategory::DeleteFiles,
-            command_preview: trimmed.to_string(),
+            command_preview: if delete {
+                trimmed.to_owned()
+            } else {
+                extract_command(trimmed)
+            },
             reason: "删除工作区中的文件或目录，可能造成数据丢失".into(),
         };
     }
@@ -87,14 +94,25 @@ pub fn assess_input(input: &str) -> RiskAssessment {
     RiskAssessment::Routine
 }
 
-fn extract_command(raw: &str, fallback: &str) -> String {
-    if raw.starts_with("git ") || raw.starts_with("gh ") || raw.starts_with("rm ") {
-        raw.to_string()
-    } else if let Some(idx) = raw.to_ascii_lowercase().find("git ") {
-        raw[idx..].trim().to_string()
-    } else {
-        fallback.to_string()
+// A risk description is not permission to synthesize a shell command.
+fn extract_command(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    for (at, _) in lower.match_indices('g') {
+        let command = &lower[at..];
+        if ["git ", "git.exe ", "gh ", "gh.exe "]
+            .iter()
+            .any(|p| command.starts_with(p))
+            && (at == 0
+                || lower[..at]
+                    .trim_end()
+                    .ends_with(['，', '。', '：', '；', ':'])
+                || lower[..at].trim_end().ends_with("执行")
+                || lower[..at].trim_end().ends_with("运行"))
+        {
+            return raw[at..].to_owned();
+        }
     }
+    String::new()
 }
 
 fn contains_token_pair(lower: &str, first: &str, second: &str) -> bool {
@@ -134,11 +152,14 @@ fn command_after_chinese_separator_requires_approval() {
             } if command_preview == "git push origin fixture-only"
         ));
     }
-    assert_eq!(assess_input("比较 mygit push 和 git pushdown"), RiskAssessment::Routine);
+    assert_eq!(
+        assess_input("比较 mygit push 和 git pushdown"),
+        RiskAssessment::Routine
+    );
 }
 
 fn has_leading_or_chained_cmd(lower: &str, names: &[&str]) -> bool {
-    for segment in lower.split([';', '|', '&']) {
+    for segment in lower.split([';', '|', '&', '，', '：', '；', '\n']) {
         let first = segment
             .trim()
             .split_whitespace()

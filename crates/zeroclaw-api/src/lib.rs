@@ -202,6 +202,8 @@ pub fn split_thinking_and_content(
     const TAG_PAIRS: &[(&str, &str)] = &[
         ("<think>", "</think>"),
         ("<thinking>", "</thinking>"),
+        ("<reasoning>", "</reasoning>"),
+        ("<analysis>", "</analysis>"),
         ("<thought>", "</thought>"),
         ("<|thought|>", "<|/thought|>"),
         ("<|think|>", "<|/think|>"),
