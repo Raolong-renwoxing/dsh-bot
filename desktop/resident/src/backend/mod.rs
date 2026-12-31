@@ -31,9 +31,23 @@ pub(crate) async fn prepare(
 #[cfg(feature = "headless")]
 pub async fn run(data_dir: Option<std::path::PathBuf>) -> Result<(), String> {
     let (listener, state) = prepare(data_dir).await?;
-    server::start_loopback_server(listener, state)
-        .await
-        .map_err(|e| e.to_string())
+    let server = server::start_loopback_server(listener, state);
+    // The bundled app owns both ends of a private pipe. Announce readiness
+    // only after reserving the loopback port, and exit when the app exits.
+    if std::env::var_os("CHAOBOT_APP_PIPE").is_some() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = tx.send(());
+        });
+        println!("CHAOBOT_READY");
+        tokio::select! {
+            _ = rx => Ok(()),
+            result = server => result.map_err(|e| e.to_string()),
+        }
+    } else {
+        server.await.map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

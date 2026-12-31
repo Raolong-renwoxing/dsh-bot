@@ -1,12 +1,23 @@
 # ChaoBot
 
-ChaoBot 是 Windows 原生桌面助手。GPUI 主窗口和 Win32 快捷输入共用本机 Rust 服务，支持任务会话、审批、例行任务、企业微信和 DSH Desktop 桥接。关闭主窗口后，后台仍可接收消息和跟踪任务。
+ChaoBot 是 Windows 和 macOS 桌面助手。两个平台使用相同的 Rust 后台、ZeroClaw 主控、企业微信和 DSH Desktop 桥接。
+
+## 下载安装
+
+从 [GitHub Releases](https://github.com/Raolong-renwoxing/dsh-bot/releases) 选择对应平台的文件，无需安装 Rust 或 Node.js。
+
+- Windows x64 下载 `ChaoBot.exe`，双击运行。关闭窗口后可从托盘恢复。
+- macOS 13 及以上下载 `ChaoBot-macOS-universal.zip`，解压后将 `ChaoBot.app` 拖到「应用程序」，双击打开。支持 Apple 芯片和 Intel。应用使用本地签名，尚未经过 Apple 公证，系统可能限制首次启动。退出应用会一同关闭本机后台。
+
+首次使用请进入设置配置模型。需要派单时，在 DSH Desktop 中启用同批发布的桥接插件。Mac 原生窗口提供主对话、最近 100 条消息、任务状态、审批与连接设置。Windows 保留 GPUI 主窗口、托盘和快捷输入。
 
 [下一步开发计划](docs/DEVELOPMENT_PLAN.md)列出了例行任务自动执行的开发顺序和逐项验收标准。
 
 ## 构建与启动
 
-使用 Windows x64、PowerShell、Git、Rust GNU 工具链、MinGW-w64 和系统 D3DCompiler_47。确保 `gcc`、`windres` 在 PATH 中。在仓库根目录运行以下命令。
+macOS 开发机需安装 Xcode 和 Rust，运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin` 和 `bash scripts/build-macos.sh` 生成通用应用压缩包。
+
+Windows 构建使用 Windows x64、PowerShell、Git、Rust GNU 工具链、MinGW-w64 和系统 D3DCompiler_47。确保 `gcc`、`windres` 在 PATH 中。在仓库根目录运行以下命令。
 
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal

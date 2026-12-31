@@ -1,4 +1,4 @@
-name: ChaoBot Windows
+name: ChaoBot Desktop
 
 on:
   push:
@@ -9,10 +9,14 @@ permissions:
   contents: read
 
 jobs:
-  package:
+  windows:
+    name: Windows x64
     runs-on: windows-latest
     env:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+      RUST_MIN_STACK: '16777216'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
     steps:
       - uses: actions/checkout@v4
       - name: Prepare Rust and MinGW
@@ -28,26 +32,60 @@ jobs:
       - name: Test backend and build ChaoBot.exe
         shell: pwsh
         run: |
+          $env:DSH_HOME = Join-Path $env:RUNNER_TEMP 'dsh-test'
+          $env:GIT_CEILING_DIRECTORIES = $env:RUNNER_TEMP
           cargo test --locked --workspace --lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./scripts/build-native.ps1 -Test
+          $version = (Get-Item target/ChaoBot.exe).VersionInfo.ProductVersion
+          if (!$version -or ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$version" -ne $env:GITHUB_REF_NAME)) {
+            throw "Windows version mismatch: $version"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: ChaoBot-windows-x64
           path: target/ChaoBot.exe
           if-no-files-found: error
 
+  macos:
+    name: macOS Universal (Apple Silicon + Intel)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust targets
+        run: |
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build and verify ChaoBot.app
+        run: bash scripts/build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChaoBot-macOS-universal
+          path: target/ChaoBot-macOS-universal.zip
+          if-no-files-found: error
+
   release:
-    if: github.event_name == 'push'
-    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: ChaoBot-windows-x64
-      - name: Publish tagged build
+          pattern: ChaoBot-*
+          path: target/release-assets
+          merge-multiple: true
+      - name: Package matching DSH bridge
+        run: npm pack ./packages/dsh-desktop-bridge --offline --ignore-scripts --pack-destination target/release-assets
+      - name: Publish both desktop builds
+        working-directory: target/release-assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" ChaoBot.exe --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          assets=(ChaoBot.exe ChaoBot-macOS-universal.zip dsh-bot-desktop-bridge-*.tgz)
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes "Windows x64 下载 ChaoBot.exe 后双击启动。macOS 13 及以上下载 ChaoBot-macOS-universal.zip，解压后打开 ChaoBot.app，兼容 Apple 芯片和 Intel。Mac 版本为本地签名，未经过 Apple 公证，首次打开可能受到系统限制。DSH 桥接插件为可选组件。"

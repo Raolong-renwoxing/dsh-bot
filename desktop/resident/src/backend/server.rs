@@ -57,7 +57,10 @@ pub(crate) async fn start_loopback_server(
         });
     }
 
-    let app = Router::new()
+    let app = Router::new();
+    #[cfg(feature = "headless")]
+    let app = app.route("/api/chat", get(chat_snapshot));
+    let app = app
         .route("/api/health", get(get_health))
         .route("/api/bootstrap", get(get_bootstrap))
         .route("/api/config", get(get_config))
@@ -252,6 +255,40 @@ pub(super) async fn loopback_cors_middleware(
 
 async fn get_health(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
     Json(st.build_health().await)
+}
+
+// Compact view for the bundled macOS client. Keep routing, receipt semantics
+// and hidden tool output on the same side of the boundary as the Windows UI.
+#[cfg(feature = "headless")]
+async fn chat_snapshot(State(st): State<Arc<BackendState>>) -> Json<Value> {
+    let scope = st.config.read().await.wecom.desktop_scope();
+    let connected = st.dsh_bridge.is_connected();
+    let state = st.state.read().await;
+    let mut messages = state.recent_master(&scope)
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+        .take(100)
+        .map(|m| {
+            let text = if m.role == "assistant" {
+                super::llm::public_reply(&m.content)
+            } else {
+                m.content.clone()
+            };
+            json!({"id":m.id, "role":m.role, "content":text, "task":m.dispatch_task_id})
+        }).collect::<Vec<_>>();
+    messages.reverse();
+    let tasks = state.tasks.iter()
+        .filter(|t| !t.archived && state.master_scopes.get(&t.id) == Some(&scope))
+        .take(40)
+        .map(|t| {
+            let ds = t.display_state();
+            json!({"id":t.id, "project":t.project_name, "label":ds.label, "next":ds.next_step,
+                "review":t.needs_review, "attempt":t.attempt_id, "status":ds.code})
+        }).collect::<Vec<_>>();
+    let approvals = state.approvals.values()
+        .filter(|a| a.status == "pending" && state.master_scopes.get(&a.id) == Some(&scope))
+        .collect::<Vec<_>>();
+    Json(json!({"messages":messages,"tasks":tasks,"approvals":approvals,
+        "connected":connected,"writable":st.writable()}))
 }
 
 async fn get_bootstrap(
