@@ -1,6 +1,6 @@
 [package]
 name = "chaobot-desktop"
-version = "0.4.0"
+version = "0.5.0"
 description = "ChaoBot native Windows launcher, tray and local backend"
 authors = ["ChaoBot"]
 edition = "2021"
