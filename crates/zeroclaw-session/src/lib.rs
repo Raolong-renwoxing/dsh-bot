@@ -1,15 +1,15 @@
 //! Trimmed ZeroClaw session engine:
-//! 1. SQLite FTS5 session transcript store + full-text search across historical sessions.
+//! 1. SQLite session transcript store + keyword search across historical sessions.
 //! 2. Whole-turn history trimming (never splits a user/assistant turn in half).
 //! 3. Turn-end rolling summary compaction (reusing ZeroClaw's structured summary slot).
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use std::path::Path;
 use std::sync::Arc;
-use zeroclaw_api::{estimate_tokens, ChatMessage, ChatRequest, ModelProvider};
+use zeroclaw_api::{estimate_tokens, search_terms, ChatMessage, ChatRequest, ModelProvider};
 
 pub const SUMMARY_OPEN: &str = "<conversation-summary>";
 pub const SUMMARY_CLOSE: &str = "</conversation-summary>";
@@ -94,6 +94,8 @@ impl SessionStore {
              );
              CREATE INDEX IF NOT EXISTS idx_session_messages_sid_seq
                  ON session_messages(session_id, seq);
+             -- Search no longer reads this index. Keep it in sync for older builds
+             -- that may reopen the same database after a rollback.
              CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
                  session_id,
                  content,
@@ -203,65 +205,45 @@ impl SessionStore {
         Ok(rows.flatten().collect())
     }
 
-    /// Full-text search across historical sessions (FTS5 with CJK LIKE fallback).
+    /// Search historical sessions. Messages matching the most query terms come
+    /// first, then the newest.
     pub fn search(
         &self,
         query: &str,
         session_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionSearchHit>> {
-        let limit = limit.clamp(1, 20);
-        let tokens: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .take(10)
-            .map(|t| format!("\"{}\"", t.replace('"', "")))
-            .collect();
+        let terms = search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hits = (0..terms.len())
+            .map(|i| format!("(instr(lower(content), ?{}) > 0)", i + 3))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let limit = limit.clamp(1, 20) as i64;
+        let mut values: Vec<&dyn ToSql> = vec![&session_filter, &limit];
+        values.extend(terms.iter().map(|term| term as &dyn ToSql));
 
         let conn = self.conn.lock();
-        let mut hits = Vec::new();
-        if !tokens.is_empty() {
-            let fts = tokens.join(" OR ");
-            let mut stmt = conn.prepare(
-                "SELECT m.session_id, m.role, m.content, m.created_at
-                 FROM session_messages_fts f
-                 JOIN session_messages m ON m.seq = f.rowid
-                 WHERE session_messages_fts MATCH ?1
-                   AND (?2 IS NULL OR m.session_id = ?2)
-                 ORDER BY m.seq DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![fts, session_filter, limit as i64], |r| {
-                Ok(SessionSearchHit {
-                    session_id: r.get(0)?,
-                    role: r.get(1)?,
-                    content: r.get(2)?,
-                    created_at: r.get(3)?,
-                })
-            })?;
-            hits.extend(rows.flatten());
-        }
-        if hits.is_empty() && !query.trim().is_empty() {
-            let pat = format!("%{}%", query.trim());
-            let mut stmt = conn.prepare(
-                "SELECT session_id, role, content, created_at
+        let mut stmt = conn.prepare(&format!(
+            "SELECT session_id, role, content, created_at FROM (
+                 SELECT seq, session_id, role, content, created_at, {hits} AS hits
                  FROM session_messages
-                 WHERE content LIKE ?1 AND (?2 IS NULL OR session_id = ?2)
-                 ORDER BY seq DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![pat, session_filter, limit as i64], |r| {
-                Ok(SessionSearchHit {
-                    session_id: r.get(0)?,
-                    role: r.get(1)?,
-                    content: r.get(2)?,
-                    created_at: r.get(3)?,
-                })
-            })?;
-            hits.extend(rows.flatten());
-        }
-        Ok(hits)
+                 WHERE ?1 IS NULL OR session_id = ?1)
+             WHERE hits > 0
+             ORDER BY hits DESC, seq DESC
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(values.as_slice(), |r| {
+            Ok(SessionSearchHit {
+                session_id: r.get(0)?,
+                role: r.get(1)?,
+                content: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.flatten().collect())
     }
 }
 
@@ -523,6 +505,8 @@ mod tests {
 
         let hits = store.search("体育比赛方案", Some("chaobot"), 5).unwrap();
         assert!(!hits.is_empty());
+        let hits = store.search("上次的体育比赛怎么样了", Some("chaobot"), 5).unwrap();
+        assert!(hits.iter().all(|hit| hit.content.contains("体育比赛")) && !hits.is_empty());
 
         let outcome = maybe_compact_session(&store, &MockSummarizer, "chaobot", 100, 80).await;
         assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));

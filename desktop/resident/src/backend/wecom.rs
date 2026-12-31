@@ -746,7 +746,7 @@ async fn answer(
         return ("请发送文字消息。".into(), Vec::new(), Vec::new());
     }
     if matches!(msg.content.as_str(), "帮助" | "怎么派单" | "DSH 帮助") {
-        return ("派单：在 demo 工作区补单测\n进度 — 查看最近任务\n结果 — 取回最近一次回复\n继续：列出测试结果 — 在原会话追问".into(), Vec::new(), Vec::new());
+        return ("派单：在 demo 工作区补单测\n确认 — 派发刚才列出的任务，「取消」放弃\n进度 — 查看最近任务\n结果 — 取回最近一次回复\n继续：列出测试结果 — 在原会话追问".into(), Vec::new(), Vec::new());
     }
     let status_query = matches!(
         msg.content.trim_end_matches(['?', '？']),
@@ -761,7 +761,17 @@ async fn answer(
         }
         content = number.to_owned();
     } else {
-        let action = context.inbox.lock().unwrap().respond(&content, status_query, context.pending.is_some());
+        // A reply to a pending dispatch must not be taken as the answer to a DSH question.
+        let decides = super::server::confirm::pending(&st)
+            && matches!(
+                super::routing::command(&content),
+                Some(super::routing::Command::Confirm | super::routing::Command::Cancel)
+            );
+        let action = if decides {
+            None
+        } else {
+            context.inbox.lock().unwrap().respond(&content, status_query, context.pending.is_some())
+        };
         if let Some(action) = action {
             let reply = match action {
                 Response::Text(hint) => hint,
@@ -849,14 +859,11 @@ async fn answer(
                 (id,first)
             });
         if let Some(prompt) = followup {
-            if super::routing::non_execution(prompt) {
-                return ("未续接。请明确要发送到原会话的指令。".into(),Vec::new(),vec![]);
-            }
             if prompt.is_empty() {
                 return ("请在「继续：」后面写上要追问的内容。".into(), Vec::new(), Vec::new());
             }
             if let Some((id, _)) = recent_target {
-                super::server::continue_dsh_task(&st, &id, prompt.to_owned(), "wecom", None).await
+                super::server::confirm::propose_follow_up(&st, &id, prompt.to_owned()).await
             } else {
                 return ("当前聊天还没有你的 DSH 任务，请先指定工作区发起任务。".into(), Vec::new(), vec![]);
             }
@@ -946,7 +953,7 @@ async fn answer(
         );
     }
     let mut reply = outcome.reply;
-    if !outcome.dispatched_task_ids.is_empty() && followup.is_none() {
+    if !outcome.dispatched_task_ids.is_empty() {
         reply.push_str("\n发「进度」查状态，「结果」取回回复，「继续：问题」接着聊。");
     }
     (reply, outcome.dispatched_task_ids, outcome.outbound_files)

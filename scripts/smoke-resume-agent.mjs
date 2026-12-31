@@ -149,14 +149,16 @@ async function send(text){
 try {
   await launch(manual);
   if(manual){
-    console.log('MANUAL',list,original);
+    console.log('MANUAL',list,original,'确认');
     await until(()=>history().filter(m=>m.role==='assistant'&&!m.dispatchTaskId).length>=2 &&
-      state().tasks.every(t=>t.status==='completed'),'GPUI composer',160);
+      state().tasks.length===1 && state().tasks[0].status==='completed','GPUI composer',160);
   } else {
     await send(list);await send(original);
+    assert.deepEqual(calls,[],'nothing is sent before the confirmation');
+    await send('确认');
   }
   const inputs=history().filter(m=>m.role==='user').map(m=>m.content);
-  assert.deepEqual(inputs,[list,original]);
+  assert.deepEqual(inputs,[list,original,'确认']);
   assert.deepEqual(reads,[target]);
   assert.deepEqual(calls,[[target,body]],history().at(-1).content);
   assert.deepEqual(history().find(m=>m.steps?.length===2).steps.map(s=>s.status),['done','done']);
@@ -183,7 +185,7 @@ try {
   for(const text of ['请帮我把触发远程那个会话续上，'+body,'继续触发远程那个会话，'+body,
     '在 ChaoBot 把触发远程那个会话续上，'+body,original]){
     const before=calls.length;
-    await send(text);
+    await send(text);await send('确认');
     assert.equal(calls.length,before+1,history().at(-1).content);
     assert.deepEqual(calls.at(-1),[target,body]);
   }

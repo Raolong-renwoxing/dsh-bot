@@ -31,6 +31,22 @@ async fn fixture() -> Arc<BackendState> {
     st
 }
 
+/// Every dispatch from a chat waits for this reply.
+async fn confirm(st: &Arc<BackendState>, source: &'static str) -> server::MasterMessageOutcome {
+    server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: "确认".into(),
+            source,
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await
+}
+
 fn native_call(name:&str,args:Value)->Json<Value>{
     Json(json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
         {"id":"call-native","type":"function","function":{"name":name,"arguments":args.to_string()}}
@@ -503,13 +519,14 @@ async fn run_wecom_dispatch(scenario: QuestionScenario) {
     for (id, text, expected) in [
         ("choose", "派单：补单测", "demo-ws"),
         ("invalid", "0", "编号不在列表里"),
+        ("select", "1", "回复「确认」"),
     ] {
         let body = wecom_reply(&mut wecom_ws, id, "alice", "single", text).await;
         assert!(body.contains(expected), "{body}");
         assert!(st.state.read().await.tasks.is_empty());
     }
 
-    let ack_text = wecom_reply(&mut wecom_ws, "d1", "alice", "single", "1").await;
+    let ack_text = wecom_reply(&mut wecom_ws, "d1", "alice", "single", "确认").await;
     assert!(ack_text.contains("demo-ws") && ack_text.contains("t-101"));
 
     if scenario != QuestionScenario::None {
@@ -556,7 +573,8 @@ async fn run_wecom_dispatch(scenario: QuestionScenario) {
         ("d2", "group", "进度", "还没有你的 DSH 任务"),
         ("d3", "single", "进度", "已完成"),
         ("result", "single", "结果", "单测已补全"),
-        ("d4", "single", "继续：列出测试结果", "已续接"),
+        ("d4", "single", "继续：列出测试结果", "回复「确认」"),
+        ("d5", "single", "确认", "已续接"),
     ] {
         let body = wecom_reply(&mut wecom_ws, id, "alice", chat, text).await;
         assert!(body.contains(expected), "{body}");
@@ -1235,6 +1253,9 @@ async fn wecom_resumes_existing_dsh_session_by_title_with_agent_context() {
         },
     )
     .await;
+    assert!(outcome.dispatched_task_id().is_none(), "{}", outcome.reply);
+    assert!(outcome.reply.contains("续接「调研本周末体育比赛」"), "{}", outcome.reply);
+    let outcome = confirm(&st, "wecom").await;
     assert!(outcome.dispatched_task_id().is_some(), "{}", outcome.reply);
     assert!(outcome.reply.contains("续接原会话"), "{}", outcome.reply);
     let task_id = outcome.dispatched_task_id().unwrap().to_string();
@@ -1468,6 +1489,9 @@ async fn conversational_dsh_options_query_and_dispatch_apply_options() {
         },
     )
     .await;
+    assert!(dispatch.dispatched_task_id().is_none(), "{}", dispatch.reply);
+    assert!(dispatch.reply.contains("auto/gpt-6-luna"), "{}", dispatch.reply);
+    let dispatch = confirm(&st, "wecom").await;
     assert!(dispatch.dispatched_task_id().is_some(), "{}", dispatch.reply);
     assert!(dispatch.reply.contains("auto/gpt-6-luna"), "{}", dispatch.reply);
     assert!(dispatch.reply.contains("workspace-write"), "{}", dispatch.reply);
@@ -1787,7 +1811,10 @@ async fn wecom_polishes_prompt_strips_action_card_and_uploads_file_natively() {
     let opening = receive(&mut wecom_ws).await;
     wecom_ws.send(frame(json!({"headers": opening["headers"], "errcode": 0}))).await.unwrap();
     let ack_stream = receive(&mut wecom_ws).await;
-    assert!(ack_stream["body"]["stream"]["content"].as_str().unwrap().contains("完成后自动回传文件"),"{ack_stream}");
+    let draft = ack_stream["body"]["stream"]["content"].as_str().unwrap();
+    assert!(draft.contains("把产出文件发到当前企业微信会话") && !draft.contains("执行约定"), "{draft}");
+    let ack = wecom_reply(&mut wecom_ws, "file-ok", "alice", "single", "确认").await;
+    assert!(ack.contains("完成后自动回传文件"), "{ack}");
 
     let mut saw_markdown = false;
     let mut saw_init = false;
@@ -2198,6 +2225,8 @@ async fn supervisor_chat_tool_loop_configures_and_dispatches_dsh_on_followup() {
         },
     )
     .await;
+    assert!(outcome.dispatched_task_id().is_none(), "{}", outcome.reply);
+    let outcome = confirm(&st, "wecom").await;
     assert!(outcome.dispatched_task_id().is_some(), "{}", outcome.reply);
     assert!(outcome.reply.contains("workbuddy-ai/hy4.1-flash"), "{}", outcome.reply);
     dsh_mock.await.unwrap();
@@ -2473,7 +2502,8 @@ async fn wecom_timed_question_cancel_race_and_multi_question_batch() {
         .await
         .unwrap();
 
-    let ack = wecom_reply(&mut wecom_ws, "t-dispatch", "alice", "single", "派单：在 timed-ws 核对发布方案").await;
+    wecom_reply(&mut wecom_ws, "t-draft", "alice", "single", "派单：在 timed-ws 核对发布方案").await;
+    let ack = wecom_reply(&mut wecom_ws, "t-dispatch", "alice", "single", "确认").await;
     assert!(ack.contains("t-101"), "{ack}");
 
     let q1_push = timeout(Duration::from_secs(4), receive_alice_push(&mut wecom_ws))
@@ -2651,7 +2681,8 @@ async fn wecom_dsh_reconnect_invalidates_pending_question_without_redispatch() {
         .await
         .unwrap();
 
-    let ack = wecom_reply(&mut wecom_ws, "rc-dispatch", "alice", "single", "派单：在 reconnect-ws 验证断线重连").await;
+    wecom_reply(&mut wecom_ws, "rc-draft", "alice", "single", "派单：在 reconnect-ws 验证断线重连").await;
+    let ack = wecom_reply(&mut wecom_ws, "rc-dispatch", "alice", "single", "确认").await;
     assert!(ack.contains("t-101"), "{ack}");
     let q_push = timeout(Duration::from_secs(4), receive_alice_push(&mut wecom_ws))
         .await

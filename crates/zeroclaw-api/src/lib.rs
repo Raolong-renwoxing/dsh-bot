@@ -287,6 +287,42 @@ pub fn sanitize_session_key(raw: &str) -> String {
     }
 }
 
+/// Characters that carry no topic. A pair containing one only adds noise.
+const CJK_FUNCTION_CHARS: &str = "的了是在我你他她它们这那吗呢吧啊么什哪怎";
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+}
+
+/// Split a query into the substrings to look for in stored text (ASCII lowercase).
+/// SQLite's unicode61 tokenizer keeps an unbroken Chinese sentence as one token,
+/// so Chinese runs become two-character terms instead.
+pub fn search_terms(query: &str) -> Vec<String> {
+    let lower = query.to_ascii_lowercase();
+    let (mut topical, mut other) = (Vec::new(), Vec::new());
+    for word in lower.split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<char> = word.chars().collect();
+        for run in chars.chunk_by(|a, b| is_cjk(*a) == is_cjk(*b)) {
+            if run.len() == 1 {
+                other.push(run.iter().collect::<String>());
+            } else if is_cjk(run[0]) {
+                for pair in run.windows(2) {
+                    let noise = pair.iter().any(|c| CJK_FUNCTION_CHARS.contains(*c));
+                    let list = if noise { &mut other } else { &mut topical };
+                    list.push(pair.iter().collect());
+                }
+            } else {
+                topical.push(run.iter().collect());
+            }
+        }
+    }
+    let mut terms = if topical.is_empty() { other } else { topical };
+    let mut seen = std::collections::HashSet::new();
+    terms.retain(|term| seen.insert(term.clone()));
+    terms.truncate(24);
+    terms
+}
+
 /// Rough token estimate (~1.5 chars per token for CJK, ~4 chars for ASCII).
 pub fn estimate_tokens(text: &str) -> usize {
     let mut ascii = 0usize;

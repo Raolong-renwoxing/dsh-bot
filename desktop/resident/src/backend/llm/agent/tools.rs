@@ -30,7 +30,6 @@ pub(super) struct Journal {
     steps: Vec<ExecutionStep>,
     native: Vec<ToolCall>,
     mutations: Vec<ToolCall>,
-    dispatched_task_ids: Vec<String>,
     outbound_files: Vec<PathBuf>,
     intercepted: bool,
     pub terminal: Option<String>,
@@ -132,7 +131,6 @@ impl Journal {
             content,
             intercepted: self.intercepted,
             thinking: None,
-            dispatched_task_ids: std::mem::take(&mut self.dispatched_task_ids),
             outbound_files: std::mem::take(&mut self.outbound_files),
         })
     }
@@ -199,9 +197,6 @@ impl Tool for BusinessTool {
         step.summary = result.summary;
         step.status = result.status.into();
         step.duration_ms = started.elapsed().as_millis() as u64;
-        if let Some(id) = result.dispatched_task_id {
-            j.dispatched_task_ids.push(id);
-        }
         if let Some(path) = result.outbound_file {
             j.outbound_files.push(path);
         }

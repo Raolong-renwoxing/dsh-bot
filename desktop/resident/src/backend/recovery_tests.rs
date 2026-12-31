@@ -361,6 +361,36 @@ async fn corrupt_snapshot_and_second_writer_cannot_overwrite_user_state() {
 }
 
 #[tokio::test]
+async fn damaged_config_restores_the_backup_and_never_overwrites_it() {
+    let st = fixture().await;
+    let dir = st.data_dir.clone();
+    drop(st);
+    let mut good = crate::backend::models::StoredConfig::default();
+    good.model.model_name = "from-backup".into();
+    let good = serde_json::to_vec(&good).unwrap();
+    let broken = br#"{"model":{"apiKey":"private-key""#;
+    std::fs::write(dir.join("config.prev.json"), &good).unwrap();
+    std::fs::write(dir.join("config.json"), broken).unwrap();
+
+    let st = BackendState::init_at(dir.clone()).await;
+    assert_eq!(st.config.read().await.model.model_name, "from-backup");
+    assert_eq!(std::fs::read(dir.join("config.json")).unwrap(), good);
+    assert_eq!(std::fs::read(dir.join("config.damaged.json")).unwrap(), broken);
+    let notice = st.state.read().await.messages["chaobot"][0].content.clone();
+    assert!(notice.contains("已恢复为上一份备份") && !notice.contains("private-key"), "{notice}");
+
+    // Even if the live file is damaged again, saving keeps the good backup.
+    std::fs::write(dir.join("config.json"), broken).unwrap();
+    let mut next = st.config.read().await.clone();
+    next.model.model_name = "saved".into();
+    st.save_config_atomic(next).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("config.prev.json")).unwrap(), good);
+    let st = reopen(st).await;
+    assert_eq!(st.config.read().await.model.model_name, "saved");
+    assert!(!st.state.read().await.messages.contains_key("chaobot"));
+}
+
+#[tokio::test]
 async fn wecom_replayed_callback_after_restart_cannot_start_another_turn() {
     let st = fixture().await;
     let count = Arc::new(AtomicUsize::new(0));
@@ -807,6 +837,18 @@ async fn browser_origin_checked_before_reading_state_or_making_a_decision() {
             .unwrap()
             .status();
         assert_eq!(status.as_u16(), 403, "{path} must reject browser origin");
+    }
+    // The dedicated bridge port must apply the same check as the main one.
+    let bridge = serve(server::bridge_router(fixture().await)).await;
+    for path in ["/bridge", "/health"] {
+        for (origin, rejected) in [(Some("http://evil.example.invalid"), true), (None, false)] {
+            let mut req = client.get(format!("http://{bridge}{path}"));
+            if let Some(origin) = origin {
+                req = req.header("origin", origin);
+            }
+            let status = req.send().await.unwrap().status().as_u16();
+            assert_eq!(status == 403, rejected, "{path} {origin:?}");
+        }
     }
     let bridge_without_origin = client
         .get(format!("http://{addr}/bridge"))

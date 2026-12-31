@@ -120,6 +120,11 @@ try{
     const before=state().messages.chaobot.length;
     ps('settext',edit,text);ps('postkey',edit,'','13');
     await until(()=>state().messages.chaobot.slice(before).some(m=>m.role!=='user'&&!m.dispatchTaskId),'answer '+i);
+    if(state().messages.chaobot.slice(before).some(m=>m.content.includes('回复「确认」'))){
+      const sent=calls.length;
+      ps('settext',edit,'确认');ps('postkey',edit,'','13');
+      await until(()=>calls.length>sent,'confirm '+i);
+    }
     await until(()=>state().tasks.every(t=>!['running','queued'].includes(t.status)),'tasks '+i);
     console.log(i,state().messages.chaobot.at(-1).content.slice(0,76),JSON.stringify(calls));
   }

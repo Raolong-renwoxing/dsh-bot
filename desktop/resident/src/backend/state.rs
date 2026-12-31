@@ -26,6 +26,8 @@ pub struct BackendState {
     pub(super) memory_durable: bool,
     pub session_store: Arc<SessionStore>,
     pub(super) desktop_turn: Arc<tokio::sync::Mutex<()>>,
+    /// Dispatches waiting for the user's confirmation, by conversation.
+    pub(super) pending_dispatch: std::sync::Mutex<HashMap<String, super::server::confirm::Draft>>,
     pub tool_scans: RwLock<Vec<ToolScanItem>>,
     pub dsh_bridge: Arc<DshDesktopBridge>,
     pub model_latency_ms: RwLock<Option<u64>>,
@@ -120,7 +122,7 @@ impl BackendState {
     pub(super) async fn init_at(data_dir: PathBuf) -> Arc<Self> {
         let mut writer = acquire_writer(&data_dir).await;
 
-        let mut cfg = load_json::<StoredConfig>(&data_dir.join("config.json")).unwrap_or_default();
+        let (mut cfg, config_notice) = load_config(&data_dir, writer.is_ok());
         cfg.tools.default_worker = WorkerKind::Dsh;
         if cfg.tools.dsh_bridge_port == 0 {
             let (port, token) = read_dsh_bridge_file_config();
@@ -140,6 +142,16 @@ impl BackendState {
                     default_initial_state(&cfg)
                 }),
         };
+        if let Some(notice) = config_notice {
+            persisted
+                .daemon_logs
+                .push(format!("WARN chaobot::config — {notice}"));
+            persisted
+                .messages
+                .entry("chaobot".into())
+                .or_default()
+                .push(ChatMessage::assistant("chaobot", notice).into());
+        }
         if writer.is_ok() && persisted.recover_interrupted() {
             if let Err(e) = write_snapshot(&path, &persisted) {
                 writer = Err(format!("恢复状态写入失败，已暂停执行：{e}"));
@@ -196,6 +208,7 @@ impl BackendState {
             memory_durable,
             session_store: Arc::new(session_store),
             desktop_turn: Default::default(),
+            pending_dispatch: Default::default(),
             tool_scans: RwLock::new(scans),
             dsh_bridge,
             model_latency_ms: RwLock::new(None),
@@ -306,7 +319,8 @@ impl BackendState {
         let backup_path = self.config_backup_path();
         let tmp_path = self.data_dir.join("config.tmp.json");
 
-        if cfg_path.exists() {
+        // Never replace a good backup with a file that cannot be read back.
+        if load_json::<StoredConfig>(&cfg_path).is_some() {
             let _ = tokio::fs::copy(&cfg_path, &backup_path).await;
         }
 
@@ -543,6 +557,36 @@ pub(crate) fn resolve_data_dir() -> PathBuf {
         return base.home_dir().join(".chaobot");
     }
     PathBuf::from(".chaobot")
+}
+
+/// A damaged file falls back to the previous settings and tells the user. The
+/// damaged copy is kept so a hand edit can still be recovered.
+fn load_config(dir: &Path, writable: bool) -> (StoredConfig, Option<String>) {
+    let path = dir.join("config.json");
+    let reason = match fs::read(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return (StoredConfig::default(), None),
+        Err(e) => e.to_string(),
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(cfg) => return (cfg, None),
+            // The full error can quote a key or secret from the file.
+            Err(e) => format!("第 {} 行无法识别", e.line()),
+        },
+    };
+    if writable {
+        let _ = fs::copy(&path, dir.join("config.damaged.json"));
+    }
+    let backup = dir.join("config.prev.json");
+    if let Some(cfg) = load_json(&backup) {
+        if writable {
+            let _ = fs::copy(&backup, &path);
+        }
+        return (cfg, Some(format!(
+            "设置文件 config.json 读取失败（{reason}），已恢复为上一份备份。最近一次修改可能丢失，请到设置中核对。原文件保留为 config.damaged.json。"
+        )));
+    }
+    (StoredConfig::default(), Some(format!(
+        "设置文件 config.json 读取失败（{reason}），也没有可用的备份，当前使用默认设置。请到设置中重新填写。原文件保留为 config.damaged.json。"
+    )))
 }
 
 fn load_json<T: serde::de::DeserializeOwned>(path: &PathBuf) -> Option<T> {

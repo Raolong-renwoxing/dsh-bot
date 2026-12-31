@@ -117,7 +117,10 @@ async fn resume_by_visible_title_fragment_after_listing_and_reading() {
         "no workspace focus"
     );
     assert!(send("看下chaobot下的会话").await.reply.contains("触发远程"));
-    let result = send(ask).await;
+    let draft = send(ask).await;
+    assert!(draft.dispatched_task_id().is_none() && writes.try_recv().is_err());
+    assert!(draft.reply.contains("续接「触发远程 GitHub Action」"), "{}", draft.reply);
+    let result = send("确认").await;
     assert!(result.dispatched_task_id().is_some(), "{}", result.reply);
     let prompt = timeout(Duration::from_secs(4), writes.recv())
         .await
@@ -135,6 +138,72 @@ async fn resume_by_visible_title_fragment_after_listing_and_reading() {
     assert_eq!(st.state.read().await.tasks.len(), 1);
     assert!(writes.try_recv().is_err() && !worker.is_finished());
     worker.abort();
+}
+
+#[tokio::test]
+async fn nothing_reaches_dsh_until_the_same_chat_confirms_once() {
+    let st = fixture().await;
+    let root = st.data_dir.join("demo");
+    std::fs::create_dir_all(&root).unwrap();
+    let addr = serve(
+        Router::new()
+            .route("/bridge", get(server::ws_dsh_bridge))
+            .with_state(st.clone()),
+    )
+    .await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}/bridge")).await.unwrap();
+    ws.send(frame(json!({"type":"hello","clientId":"confirm-test"})))
+        .await
+        .unwrap();
+    ws.send(frame(json!({"type":"stream-item","streamId":"$workspaces","value":{
+        "type":"baseline","value":{"items":[{"workspaceId":"ws-demo","title":"demo","path":root}]}}})))
+        .await
+        .unwrap();
+    wait_for_workspace(&st, 1).await;
+    let send = |text: &str, source: &'static str| {
+        server::handle_master_message(
+            st.clone(),
+            MasterMessageInput {
+                content: text.into(),
+                source,
+                repo_root: None,
+                force_dispatch: false,
+                dsh_options: None,
+                worker: None,
+            },
+        )
+    };
+    let task = "派单：在 demo 给取消按钮补单测，不要改 `src`";
+    let missing = "没有待确认的派单";
+    assert!(send("确认", "desktop").await.reply.contains(missing));
+
+    let draft = send(task, "desktop").await.reply;
+    assert!(draft.contains(&root.display().to_string()) && draft.contains(task), "{draft}");
+    // Another conversation cannot confirm it.
+    assert!(send("确认", "wecom").await.reply.contains(missing));
+    // A newer message or an explicit cancellation invalidates it.
+    for text in ["你好", "取消"] {
+        send(task, "desktop").await;
+        send(text, "desktop").await;
+        assert!(send("确认", "desktop").await.reply.contains(missing), "{text}");
+    }
+    assert!(timeout(Duration::from_millis(150), ws.next()).await.is_err());
+    assert!(st.state.read().await.tasks.is_empty());
+
+    send(task, "desktop").await;
+    let (a, b) = tokio::join!(send("确认", "desktop"), send("确认", "desktop"));
+    assert_ne!(a.dispatched_task_id().is_some(), b.dispatched_task_id().is_some());
+    let create = receive(&mut ws).await;
+    assert_eq!(create["endpoint"], "session/create");
+    assert_eq!(create["args"]["request"]["workspaceId"], "ws-demo");
+    ws.send(frame(json!({"type":"rpc-result","id":create["id"],"ok":true,"value":{"sessionId":"s-1"}})))
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut ws).await["endpoint"], "session/follow");
+    let prompt = receive(&mut ws).await;
+    assert_eq!(prompt["endpoint"], "session/prompt");
+    assert_eq!(prompt["args"]["request"]["content"][0]["text"], task);
+    assert_eq!(st.state.read().await.tasks.len(), 1);
 }
 
 #[tokio::test]
@@ -351,15 +420,19 @@ async fn exercise_wecom(exe: Option<std::path::PathBuf>) {
         "你在这个目录 新建一个会话任务，去看看最近代码有没有更新",
         "目录 rods-etl 新建一个会话任务，去看看最近代码有没有更新",
         "继续原会话，检查测试结果",
+        "让 rods-etl 给取消按钮补单测",
     ]
     .iter()
     .enumerate()
     {
-        let reply = wecom_reply(&mut ws, &format!("task-{n}"), "alice", "single", text).await;
+        let draft = wecom_reply(&mut ws, &format!("task-{n}"), "alice", "single", text).await;
+        assert!(draft.contains("回复「确认」") && writes.try_recv().is_err(), "{draft}");
+        let reply = wecom_reply(&mut ws, &format!("ok-{n}"), "alice", "single", "确认").await;
         assert!(reply.contains("已真实派发"), "{reply}");
         let done = receive_alice_push(&mut ws).await;
         assert!(done.contains("检查完成"), "{done}");
-        if n < 2 {
+        let session = ["new-1", "new-2", "new-2", "new-3"][n];
+        if n != 2 {
             assert_eq!(
                 writes.try_recv().unwrap(),
                 json!(["create",{"workspaceId":"ws-rods"}])
@@ -369,7 +442,7 @@ async fn exercise_wecom(exe: Option<std::path::PathBuf>) {
             writes.try_recv().unwrap(),
             json!([
                 "prompt",
-                if n == 0 { "new-1" } else { "new-2" },
+                session,
                 text.split('，').next_back().unwrap()
             ])
         );
@@ -397,7 +470,7 @@ async fn exercise_wecom(exe: Option<std::path::PathBuf>) {
             text,
         )
         .await;
-        assert!(!reply.contains("已真实派发"), "{reply}");
+        assert!(!reply.contains("已真实派发") && !reply.contains("回复「确认」"), "{reply}");
         if n == 1 {
             assert!(reply.contains("请明确指定工作目录"), "{reply}");
             if exe.is_some() {
@@ -407,7 +480,7 @@ async fn exercise_wecom(exe: Option<std::path::PathBuf>) {
     }
     let persisted: crate::backend::models::PersistedState =
         serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
-    assert_eq!(persisted.tasks.len(), 3);
+    assert_eq!(persisted.tasks.len(), 4);
     assert!(persisted
         .tasks
         .iter()
@@ -425,7 +498,7 @@ async fn exercise_wecom(exe: Option<std::path::PathBuf>) {
         client.abort();
     }
     if let Some(mut process) = process {
-        println!("PASS EXE WeCom Alice/Bob, two creates + one resume, ten rejected or cancelled, isolated data {}", dir.display());
+        println!("PASS EXE WeCom Alice/Bob, three creates + one resume, ten rejected or cancelled, isolated data {}", dir.display());
         tokio::process::Command::new(exe.unwrap())
             .arg("--quit")
             .arg("--data-dir")

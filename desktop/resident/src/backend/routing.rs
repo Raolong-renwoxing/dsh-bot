@@ -25,11 +25,18 @@ pub enum Command<'a> {
     Options,
     Transcript(&'a str),
     Dispatch,
+    Confirm,
     Cancel,
 }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.trim();
+    if matches!(
+        text.trim_end_matches(['。', '！', '!']),
+        "确认" | "确认派单" | "确认派发" | "/confirm"
+    ) {
+        return Some(Command::Confirm);
+    }
     match text {
         "取消" | "算了" | "不用了" | "/cancel" => Some(Command::Cancel),
         "/workspaces" | "工作区列表" | "当前有哪些工作目录？" => {
@@ -121,6 +128,31 @@ pub fn non_execution(text: &str) -> bool {
         .any(|v| head.contains(v))
 }
 
+/// Whether the user refuses the dispatch itself. `directive` is the text without
+/// workspace names. Every dispatch still waits for a confirmation, so limits and
+/// quotations inside the task ("不要改测试") do not count as a refusal.
+pub fn declined(text: &str, directive: &str) -> bool {
+    let lead = |text: &str| {
+        let mut rest = text.trim().to_owned();
+        for prefix in ["请", "你", "在", "到"] {
+            if let Some(tail) = rest.strip_prefix(prefix) {
+                rest = tail.trim_start().to_owned();
+            }
+        }
+        rest
+    };
+    let head = lead(directive);
+    let refuses = [
+        "不要", "不用", "不必", "不执行", "不创建", "不新建", "不继续", "不派", "请勿", "先别",
+        "先不", "禁止", "无需", "do not ", "don't ",
+    ]
+    .iter()
+    .any(|p| head.starts_with(p))
+        || head.starts_with('别') && !["别名", "别的"].iter().any(|p| head.starts_with(p));
+    // "取消 demo 的任务" is a refusal. "在 demo 给取消按钮加单测" is work.
+    refuses || ["取消", "停止", "暂停"].iter().any(|p| lead(text).starts_with(p))
+}
+
 pub fn options(args: &serde_json::Value) -> DshOptions {
     let field = |name: &str| args[name].as_str().map(str::to_owned);
     DshOptions {
@@ -176,5 +208,26 @@ mod tests {
             assert!(command(text).is_none(), "{text}");
         }
         assert!(matches!(command("派单：整理清单"), Some(Command::Dispatch)));
+        assert!(matches!(command("确认。"), Some(Command::Confirm)));
+        assert!(command("确认一下测试结果").is_none());
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_dispatch_itself_counts_as_declined() {
+        for (text, expected) in [
+            ("不要在 demo 新建会话，检查测试", true),
+            ("请不要在 demo 新建会话", true),
+            ("在 demo 先别跑测试", true),
+            ("你别在 demo 新建会话", true),
+            ("取消 demo 的任务", true),
+            ("在 demo 给取消按钮加单测", false),
+            ("demo 取消按钮加单测", false),
+            ("demo 新建任务，不要改测试，只修 bug", false),
+            ("在 demo 修复 “登录失败” 的提示", false),
+            ("demo 检查服务停止后会不会丢数据", false),
+            ("demo 别名解析有问题，修一下", false),
+        ] {
+            assert_eq!(declined(text, &text.replace("demo", " ")), expected, "{text}");
+        }
     }
 }

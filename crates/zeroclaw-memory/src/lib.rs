@@ -1,5 +1,5 @@
 //! Trimmed ZeroClaw memory engine:
-//! - SQLite FTS5 keyword search (works out of the box with zero API cost)
+//! - Keyword search that also matches Chinese text (works out of the box with zero API cost)
 //! - Optional semantic vector cosine similarity hybrid merge (reusing ZeroClaw vector fusion)
 //! - Exponential time decay (Core memories are evergreen, conversation memories decay with 7d half-life)
 //! - Content hash deduplication, secret redaction, and token-budgeted prompt injection.
@@ -9,15 +9,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use regex::Regex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, ToSql};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 use zeroclaw_api::{
-    estimate_tokens, EmbeddingProvider, Memory, MemoryCategory, MemoryEntry, MemoryStats,
-    NoopEmbedding,
+    estimate_tokens, search_terms, EmbeddingProvider, Memory, MemoryCategory, MemoryEntry,
+    MemoryStats, NoopEmbedding,
 };
 
 pub const DEFAULT_HALF_LIFE_DAYS: f64 = 7.0;
@@ -99,21 +99,6 @@ fn content_hash(key: &str, content: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn build_fts_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .take(12)
-        .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" OR "))
-    }
-}
-
 #[derive(Clone)]
 pub struct SqliteMemory {
     conn: Arc<Mutex<Connection>>,
@@ -159,6 +144,8 @@ impl SqliteMemory {
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
+             -- Recall no longer reads this index. Keep it in sync for older builds
+             -- that may reopen the same database after a rollback.
              CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                  key,
                  content,
@@ -284,26 +271,31 @@ impl Memory for SqliteMemory {
     ) -> Result<Vec<MemoryEntry>> {
         let limit = limit.clamp(1, 32);
         let q_vec = self.embedder.embed(query).await.ok().flatten();
-        let fts_query = build_fts_query(query);
-        let like_pattern = format!("%{}%", query.trim());
+        let terms = search_terms(query);
 
         let conn = self.conn.lock();
         let mut by_id: HashMap<String, (MemoryEntry, Option<f32>, Option<f32>)> = HashMap::new();
 
-        // 1) FTS5 keyword search (with LIKE fallback for CJK substring queries)
-        if let Some(ref fts) = fts_query {
-            let mut stmt = conn.prepare(
-                "SELECT m.id, m.key, m.content, m.category, m.updated_at, m.session_id, bm25(memories_fts) AS rank
-                 FROM memories_fts f
-                 JOIN memories m ON m.rowid = f.rowid
-                 WHERE memories_fts MATCH ?1
-                   AND (?2 IS NULL OR m.session_id = ?2)
-                 ORDER BY rank ASC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![fts, session_id, (limit * 3) as i64], |row| {
-                let rank: f64 = row.get(6)?;
-                let kw_score = (1.0 / (1.0 + rank.abs())) as f32;
+        // 1) Keyword search, scored by the share of query terms found in the entry.
+        if !terms.is_empty() {
+            let hits = (0..terms.len())
+                .map(|i| format!("(instr(lower(key || char(10) || content), ?{}) > 0)", i + 3))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT * FROM (
+                     SELECT id, key, content, category, updated_at, session_id, {hits} AS hits
+                     FROM memories
+                     WHERE ?1 IS NULL OR session_id = ?1)
+                 WHERE hits > 0
+                 ORDER BY hits DESC, updated_at DESC
+                 LIMIT ?2"
+            ))?;
+            let fetch = (limit * 3) as i64;
+            let mut values: Vec<&dyn ToSql> = vec![&session_id, &fetch];
+            values.extend(terms.iter().map(|term| term as &dyn ToSql));
+            let rows = stmt.query_map(values.as_slice(), |row| {
+                let hits: i64 = row.get(6)?;
                 Ok((
                     MemoryEntry {
                         id: row.get(0)?,
@@ -312,38 +304,13 @@ impl Memory for SqliteMemory {
                         category: MemoryCategory::parse(&row.get::<_, String>(3)?),
                         timestamp: row.get(4)?,
                         session_id: row.get(5)?,
-                        score: Some(f64::from(kw_score)),
+                        score: None,
                     },
-                    kw_score,
+                    0.5 + 0.5 * hits as f32 / terms.len() as f32,
                 ))
             })?;
-            for row in rows.flatten() {
-                by_id.insert(row.0.id.clone(), (row.0, None, Some(row.1)));
-            }
-        }
-
-        if by_id.is_empty() && !query.trim().is_empty() {
-            let mut stmt = conn.prepare(
-                "SELECT id, key, content, category, updated_at, session_id
-                 FROM memories
-                 WHERE (content LIKE ?1 OR key LIKE ?1)
-                   AND (?2 IS NULL OR session_id = ?2)
-                 ORDER BY updated_at DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![like_pattern, session_id, (limit * 2) as i64], |row| {
-                Ok(MemoryEntry {
-                    id: row.get(0)?,
-                    key: row.get(1)?,
-                    content: row.get(2)?,
-                    category: MemoryCategory::parse(&row.get::<_, String>(3)?),
-                    timestamp: row.get(4)?,
-                    session_id: row.get(5)?,
-                    score: Some(0.6),
-                })
-            })?;
-            for entry in rows.flatten() {
-                by_id.insert(entry.id.clone(), (entry, None, Some(0.6)));
+            for (entry, score) in rows.flatten() {
+                by_id.insert(entry.id.clone(), (entry, None, Some(score)));
             }
         }
 
@@ -412,6 +379,7 @@ impl Memory for SqliteMemory {
                 .unwrap_or(0.0)
                 .partial_cmp(&a.score.unwrap_or(0.0))
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
         });
         results.truncate(limit);
         Ok(results)
@@ -465,6 +433,28 @@ mod tests {
             assert_eq!(hits[0].session_id.as_deref(),Some(scope));
         }
         assert!(mem.recall("rods",5,Some("desktop")).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn chinese_questions_recall_entries_and_rank_the_closest_first() {
+        let mem = SqliteMemory::open_in_memory().unwrap();
+        for (key, content) in [
+            ("default_dir", "默认首选工作目录是 rods-etl 仓库"),
+            ("report_style", "汇报要简短，先说结论"),
+            ("old_dir", "旧目录已经停用"),
+        ] {
+            mem.store(key, content, MemoryCategory::Core, Some("chat"))
+                .await
+                .unwrap();
+        }
+        let hits = mem.recall("我的默认工作目录是哪个", 5, Some("chat")).await.unwrap();
+        assert_eq!(hits[0].key, "default_dir");
+        assert_eq!(hits.last().unwrap().key, "old_dir");
+        assert!(hits[0].score > hits.last().unwrap().score);
+        let hits = mem.recall("汇报用什么风格", 5, Some("chat")).await.unwrap();
+        assert_eq!(hits.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), ["report_style"]);
+        assert!(mem.recall("明天下雨吗", 5, Some("chat")).await.unwrap().is_empty());
+        assert!(mem.recall("默认工作目录", 5, Some("other")).await.unwrap().is_empty());
     }
 
     #[tokio::test]

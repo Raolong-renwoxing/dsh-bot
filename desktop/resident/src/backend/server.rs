@@ -15,6 +15,9 @@ use super::routing::{self, Command, Focus};
 mod targets;
 pub(super) use targets::Targets;
 use targets::{remember,dispatch_command};
+#[path="confirm.rs"]
+pub(super) mod confirm;
+use confirm::{propose, Draft, Work};
 use crate::backend::state::BackendState;
 use crate::backend::tools::{
     cleanup_worktree, collect_git_diff, prepare_workspace, scan_dsh_desktop_tool,
@@ -109,12 +112,17 @@ pub(crate) async fn start_loopback_server(
     axum::serve(listener, app).await
 }
 
-async fn start_dsh_bridge_listener(state: Arc<BackendState>, port: u16) {
-    let bridge_app = Router::new()
+/// DSH's Node plugin sends no Origin header. A web page always does.
+pub(super) fn bridge_router(state: Arc<BackendState>) -> Router {
+    Router::new()
         .route("/bridge", get(ws_dsh_bridge))
         .route("/health", get(get_bridge_health))
-        .with_state(state.clone());
+        .layer(middleware::from_fn(loopback_cors_middleware))
+        .with_state(state)
+}
 
+async fn start_dsh_bridge_listener(state: Arc<BackendState>, port: u16) {
+    let bridge_app = bridge_router(state.clone());
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
@@ -744,12 +752,20 @@ async fn run_master_message(
     if input.worker == Some(WorkerKind::Codex) {
         return clarify_dispatch(&st, "还未派单。当前只支持 DSH。".into()).await;
     }
+    if matches!(command, Some(Command::Confirm)) {
+        return confirm::confirm(&st).await;
+    }
+    // Any other message replaces the draft, so a later「确认」cannot revive it.
+    confirm::discard(&st);
     if matches!(command, Some(Command::Cancel)) {
         remember(&st, None).await;
         return clarify_dispatch(&st, "已取消待确认的请求，未发起新任务。".into()).await;
     }
-    let read_only =
-        !matches!(command, None | Some(Command::Dispatch)) || routing::non_execution(&content);
+    let read_only = match command {
+        Some(Command::Dispatch) => false,
+        None => routing::non_execution(&content),
+        _ => true,
+    };
     if !read_only && cfg.safety.require_high_risk_approval {
         if let RiskAssessment::HighRisk { category, .. } = assess_input(&content) {
             if cfg.safety.high_risk_actions.contains(&category) {
@@ -823,7 +839,7 @@ async fn run_master_message(
                 reason
             }
         },
-        Some(Command::Cancel) => unreachable!(),
+        Some(Command::Confirm | Command::Cancel) => unreachable!(),
         Some(Command::Dispatch) => return dispatch_command(&st, &input).await,
         None => {
             if cfg.model.api_key.trim().is_empty() {
@@ -860,10 +876,7 @@ async fn run_master_message(
                     if let Err(err) = st.finish_turn(&user_msg_id, msg).await {
                         return MasterMessageOutcome::text(err);
                     }
-                    if reply.dispatched_task_ids.is_empty()
-                        && !reply.intercepted
-                        && !routing::denied(&content)
-                    {
+                    if !reply.intercepted && !routing::denied(&content) {
                         remember(&st, targets.next.clone()).await;
                     }
                     let scope = routing::scope();
@@ -890,7 +903,7 @@ async fn run_master_message(
                     MasterMessageOutcome {
                         reply: reply.content,
                         intercepted: reply.intercepted,
-                        dispatched_task_ids: reply.dispatched_task_ids,
+                        dispatched_task_ids: Vec::new(),
                         task: None,
                         workspace_choices: Vec::new(),
                         outbound_files: reply.outbound_files,
@@ -1632,7 +1645,6 @@ pub(super) struct ToolExecOutcome {
     pub summary: String,
     pub status: &'static str,
     pub intercepted: bool,
-    pub dispatched_task_id: Option<String>,
     pub outbound_file: Option<std::path::PathBuf>,
 }
 
@@ -1643,7 +1655,6 @@ impl ToolExecOutcome {
             status: "done",
             intercepted: false,
             text,
-            dispatched_task_id: None,
             outbound_file: None,
         }
     }
@@ -1741,7 +1752,7 @@ pub(super) async fn execute_supervisor_tool(
                 return ToolExecOutcome::error("缺少 prompt 参数，未派单。".into());
             };
             let cfg = st.config.read().await.clone();
-            let (focus, bridge) = binding.unwrap();
+            let (focus, _) = binding.unwrap();
             let deliver_files =
                 source == "wecom" && args["deliver_files_to_wecom"].as_bool().unwrap_or(false);
             let raw_opts = routing::options(args);
@@ -1778,54 +1789,27 @@ pub(super) async fn execute_supervisor_tool(
             if !st.dsh_bridge.is_connected() {
                 return ToolExecOutcome::error("还未派单。DSH 桌面端尚未连接。".into());
             }
-            let title = native_session_id
-                .as_ref()
-                .and_then(|id| turn?.0.sessions.iter().find(|s| &s.id == id))
-                .map(|s| s.title.as_str());
-            let polished = polish_dsh_prompt(&prompt, title, deliver_files);
-            let options_note = resolved_opts
-                .as_ref()
-                .map(format_dsh_options_summary)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!("，配置：{s}"))
-                .unwrap_or_default();
-            let task = match spawn_worker_task(
-                Arc::clone(st),
-                WorkerKind::Dsh,
-                polished,
-                repo_root,
-                false,
-                native_session_id,
+            let session = native_session_id.map(|id| {
+                let title = turn
+                    .and_then(|(targets, _)| targets.sessions.iter().find(|s| s.id == id))
+                    .map_or_else(|| id.clone(), |s| s.title.clone());
+                (id, title)
+            });
+            let title = session.as_ref().map(|(_, title)| title.as_str());
+            let draft = Draft {
                 source,
-                resolved_opts,
-                deliver_files,
-                Some((bridge, focus.clone())),
-            )
-            .await
-            {
-                Ok(task) => task,
-                Err(err) => return ToolExecOutcome::error(err),
-            };
-            let session_note = if task.native_session_id.is_some() {
-                "，续接原会话"
-            } else {
-                ""
-            };
-            let file_note = if deliver_files {
-                "，完成后自动回传文件"
-            } else {
-                ""
+                prompt: polish_dsh_prompt(&prompt, title, deliver_files),
+                work: Work::Task {
+                    focus: focus.clone(),
+                    session,
+                    options: resolved_opts,
+                    deliver_files,
+                },
+                created: Instant::now(),
             };
             ToolExecOutcome {
-                text: format!(
-                    "已真实派发给 DSH 桌面端：任务 `{}` · 工作区 `{}`{session_note}{options_note}{file_note}。",
-                    task.id, task.project_name
-                ),
-                summary: format!("已派单 {}，执行结果见任务", task.id),
-                status: "done",
-                intercepted: false,
-                dispatched_task_id: Some(task.id),
-                outbound_file: None,
+                summary: "等待用户确认，还未派单".into(),
+                ..ToolExecOutcome::text(propose(st, draft))
             }
         }
         "wecom_send_file" => {
@@ -1851,7 +1835,6 @@ pub(super) async fn execute_supervisor_tool(
             match resolve_local_file_for_wecom(st, &fp, ws.as_deref()).await {
                 Ok(path) => ToolExecOutcome {
                     text: format!("已加入企业微信文件发送队列：{}", path.display()),
-                    dispatched_task_id: None,
                     outbound_file: Some(path),
                     summary: "已选取文件，送达待确认".into(),
                     status: "done",
@@ -2150,8 +2133,9 @@ pub(super) fn polish_dsh_prompt(
         cleaned = raw_prompt.trim().to_string();
     }
     if deliver_files_to_wecom {
+        cleaned.push_str(confirm::DELIVERY_TERMS);
         cleaned.push_str(
-            "\n\n[执行约定] 请直接在当前工作目录生成目标文件。不要调用任何企业微信或外部发送插件，也不要输出 ACTION-CARD。完成后请在回复最后一行严格按格式注明「产出文件：<文件绝对路径>」，并附简短摘要。",
+            " 请直接在当前工作目录生成目标文件。不要调用任何企业微信或外部发送插件，也不要输出 ACTION-CARD。完成后请在回复最后一行严格按格式注明「产出文件：<文件绝对路径>」，并附简短摘要。",
         );
     }
     cleaned
