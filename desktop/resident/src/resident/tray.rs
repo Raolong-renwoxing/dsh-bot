@@ -79,7 +79,6 @@ fn menu(hwnd: HWND, host: &Host) {
         }
         AppendMenuW(menu, MF_STRING, 1, w!("打开 ChaoBot 主窗口"));
         AppendMenuW(menu, MF_STRING, 4, w!("快捷输入"));
-        AppendMenuW(menu, MF_STRING, 2, w!("直达待审批会话"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(menu, MF_STRING, 3, w!("退出 ChaoBot 和后台"));
         let mut p = POINT::default();
@@ -98,7 +97,6 @@ fn menu(hwnd: HWND, host: &Host) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         match action {
             1 => host.open(None),
-            2 => host.approvals(),
             3 => host.quit(),
             4 => {
                 if let Err(error) = host.profile.spawn("--quick-window", &[]) {

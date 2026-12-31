@@ -116,20 +116,6 @@ pub async fn prepare_workspace(
     }
 }
 
-pub async fn cleanup_worktree(repo_root: &str, worktree_path: &str) -> Result<(), String> {
-    let out = silent_command("git")
-        .args(["-C", repo_root, "worktree", "remove", "--force", worktree_path])
-        .output()
-        .await
-        .map_err(|e| format!("清理 worktree 失败：{e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let _ = tokio::fs::remove_dir_all(worktree_path).await;
-        Ok(())
-    }
-}
-
 pub async fn collect_git_diff(working_dir: &str) -> (Option<String>, Option<String>) {
     if !Path::new(working_dir).is_dir() {
         return (None, None);

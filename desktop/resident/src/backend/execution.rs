@@ -79,6 +79,19 @@ impl WorkerTask {
 }
 
 impl PersistedState {
+    pub(super) fn recent_master<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> impl Iterator<Item = &'a ChatMessage> {
+        self.messages
+            .get("chaobot")
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(move |m| self.master_scopes.get(&m.id).is_some_and(|s| s == scope))
+            .map(AsRef::as_ref)
+    }
+
     pub(super) fn record_message(&mut self, message: ChatMessage, events: &mut Vec<WsServerEvent>) {
         if message.session_id == "chaobot" {
             let mut scope = super::routing::scope();
@@ -287,6 +300,21 @@ impl BackendState {
                     msg.role = "assistant".into();
                     msg.content =
                         format!("主控执行中断。{}。请核对后再继续。", step_summary(&steps));
+                } else if let Some(step) = steps.last_mut().filter(|s| s.resume_question.is_some())
+                {
+                    // Publish the validated target and the question in the same commit.
+                    // A concurrent turn in the paired chat may have superseded this one.
+                    let scope = super::routing::scope();
+                    let current = state
+                        .recent_master(&scope)
+                        .next()
+                        .is_some_and(|m| m.id == id);
+                    if !current {
+                        step.resume_question = None;
+                        msg.content = "主对话已更新，请重新指定要续跑的会话。".into();
+                    } else if let Some(q) = &step.resume_question {
+                        state.focus.insert(scope, q.focus.clone());
+                    }
                 }
                 msg.steps = Some(steps);
             }

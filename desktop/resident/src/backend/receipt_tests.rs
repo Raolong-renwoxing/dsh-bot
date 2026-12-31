@@ -333,7 +333,7 @@ async fn changing_cursor_and_running_child_require_another_sample() {
 }
 
 #[tokio::test]
-async fn detach_during_final_read_does_not_cancel_remote_or_publish_late_reply() {
+async fn cancel_is_rejected_during_reconciliation_and_does_not_cancel_remote() {
     let st = restarted().await;
     let mut ws = connect(&st, HOME).await;
     let events = history("chaobot-original", "old work");
@@ -343,26 +343,18 @@ async fn detach_during_final_read_does_not_cancel_remote_or_publish_late_reply()
     rpc(&mut ws, "session/events", page(&events, 0, events.len())).await;
     let r = receive(&mut ws).await;
     assert_eq!(r["endpoint"], "session/state");
-    assert!(timeout(
-        Duration::from_secs(2),
-        control(&st, "t-1", "cancel", Some("original"))
-    )
-    .await
-    .unwrap()
-    .status()
-    .is_success());
-    respond(&mut ws, &r, idle).await;
-    assert!(timeout(Duration::from_millis(250), ws.next())
+    assert_eq!(
+        timeout(
+            Duration::from_secs(2),
+            control(&st, "t-1", "cancel", Some("original"))
+        )
         .await
-        .is_err());
-    let state = disk(&st);
-    assert!(state.tasks[0].needs_review);
-    assert_eq!(state.tasks[0].status, TaskStatus::Cancelled);
-    assert!(!state
-        .messages
-        .values()
-        .flatten()
-        .any(|m| m.content.contains("verified answer")));
+        .unwrap()
+        .status(),
+        axum::http::StatusCode::CONFLICT
+    );
+    respond(&mut ws, &r, idle).await;
+    assert_done(&st, &mut ws).await;
 }
 
 #[tokio::test]

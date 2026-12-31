@@ -6,8 +6,8 @@ use crate::backend::dsh_bridge::{
 use crate::backend::llm::{maybe_compact_master_session, probe_model, run_agent};
 use crate::backend::models::{
     ActivityEvent, ApprovalExecution, ChatMessage, ConfigUpdatePayload, ConnectivityTestResult,
-    DshOptions, ExecutionStep, InlineErrorCardData, RoutineItem, StoredConfig, StoredModelConfig,
-    StoredWeComConfig, TaskStatus, ToolsConfig, WorkerKind, WorkerTask, WsServerEvent,
+    DshOptions, ExecutionStep, InlineErrorCardData, ResumeQuestion, StoredConfig,
+    StoredModelConfig, StoredWeComConfig, TaskStatus, ToolsConfig, WorkerKind, WorkerTask, WsServerEvent,
 };
 use crate::backend::risk::{assess_input, RiskAssessment};
 use super::routing::{self, Command, Focus};
@@ -19,7 +19,7 @@ pub(super) use targets::Targets;
 use targets::{remember,dispatch_command};
 use crate::backend::state::BackendState;
 use crate::backend::tools::{
-    cleanup_worktree, collect_git_diff, prepare_workspace, scan_dsh_desktop_tool,
+    collect_git_diff, prepare_workspace, scan_dsh_desktop_tool,
 };
 use crate::backend::wecom::{probe_wecom, run as run_wecom};
 use axum::{
@@ -60,19 +60,13 @@ pub(crate) async fn start_loopback_server(
     let app = Router::new()
         .route("/api/health", get(get_health))
         .route("/api/bootstrap", get(get_bootstrap))
-        .route("/api/tasks/{id}/diff", get(get_diff))
         .route("/api/config", get(get_config))
         .route("/api/config", put(put_config))
         .route("/api/test/model", post(post_test_model))
         .route("/api/test/wecom", post(post_test_wecom))
         .route("/api/tools/scan", post(post_scan_tools))
         .route("/api/dsh/status", get(get_dsh_status))
-        .route("/api/dsh/options", get(get_dsh_options))
         .route("/api/dsh/sessions", get(get_dsh_sessions))
-        .route(
-            "/api/dsh/sessions/{id}/transcript",
-            get(get_dsh_session_transcript),
-        )
         .route("/api/dsh/disconnect", post(post_dsh_disconnect))
         .route("/api/daemon/restart", post(post_daemon_restart))
         .route("/api/daemon/logs", get(get_daemon_logs))
@@ -83,22 +77,12 @@ pub(crate) async fn start_loopback_server(
                 .get(get_messages),
         )
         .route(
-            "/api/tasks",
-            post(post_dispatch_task).layer(middleware::from_fn(finish_submission)),
-        )
-        .route(
             "/api/tasks/{id}/control",
             post(post_control_task).layer(middleware::from_fn(finish_submission)),
         )
         .route(
             "/api/approvals/{id}/decision",
             post(post_approval_decision).layer(middleware::from_fn(finish_submission)),
-        )
-        .route("/api/routines", post(post_create_routine))
-        .route("/api/routines/{id}/toggle", post(post_toggle_routine))
-        .route(
-            "/api/routines/{id}/run",
-            post(post_run_routine).layer(middleware::from_fn(finish_submission)),
         )
         .route("/ws/events", get(ws_events))
         .route("/bridge", get(ws_dsh_bridge))
@@ -295,51 +279,12 @@ async fn get_messages(
     }
 }
 
-async fn get_diff(State(st): State<Arc<BackendState>>, Path(id): Path<String>) -> Response {
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Diff {
-        id: String,
-        updated_at: String,
-        attempt_id: String,
-        diff_patch: Option<Arc<str>>,
-    }
-    let diff = {
-        let state = st.state.read().await;
-        let Some(task) = state
-            .tasks
-            .iter()
-            .find(|t| t.worker == WorkerKind::Dsh && t.id == id)
-        else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        Diff {
-            id,
-            updated_at: task.updated_at.clone(),
-            attempt_id: task.attempt_id.clone(),
-            diff_patch: task.diff_patch.clone(),
-        }
-    };
-    Json(diff).into_response()
-}
-
 async fn get_config(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
     Json(st.config.read().await.to_masked())
 }
 
 async fn get_dsh_status(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
     Json(st.build_dsh_bridge_status().await)
-}
-
-async fn get_dsh_options(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
-    let (models, permissions) = tokio::join!(
-        st.dsh_bridge.call_unary("models/catalog", json!({})),
-        st.dsh_bridge.call_unary("permissionPresets/catalog", json!({})),
-    );
-    Json(json!({
-        "models": models.ok().map(|v| v["groups"].clone()),
-        "permissions": permissions.ok().map(|v| v["options"].clone()),
-    }))
 }
 
 async fn get_dsh_sessions(State(st): State<Arc<BackendState>>) -> impl IntoResponse {
@@ -376,50 +321,6 @@ async fn get_dsh_sessions(State(st): State<Arc<BackendState>>) -> impl IntoRespo
             "sessions": [],
             "runningCount": 0,
             "error": "查询 DSH 桌面端会话列表超时"
-        })),
-    }
-}
-
-pub(super) async fn get_dsh_session_transcript(
-    State(st): State<Arc<BackendState>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if !st.dsh_bridge.is_connected() {
-        return Json(json!({
-            "ok": false,
-            "sessionId": id,
-            "error": "DSH 桌面端尚未连接"
-        }));
-    }
-    let meta = tokio::time::timeout(Duration::from_secs(6), st.dsh_bridge.session_activity())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|list| list.into_iter().find(|s| s.id == id));
-    match tokio::time::timeout(Duration::from_secs(60), st.dsh_bridge.transcript_messages(&id)).await {
-        Ok(Ok(messages)) => {
-            let (title, cwd) = match meta {
-                Some(s) => (s.title, s.cwd),
-                None => (id.clone(), None),
-            };
-            Json(json!({
-                "ok": true,
-                "sessionId": id,
-                "title": title,
-                "cwd": cwd,
-                "messages": messages,
-                "transcript": super::dsh_bridge::render_transcript(&messages)
-            }))
-        }
-        Ok(Err(error)) => Json(json!({
-            "ok": false,
-            "sessionId": id,
-            "error": error
-        })),
-        Err(_) => Json(json!({
-            "ok": false,
-            "sessionId": id,
-            "error": "读取 DSH 会话正文超时"
         })),
     }
 }
@@ -843,7 +744,7 @@ async fn run_master_message(
             if cfg.model.api_key.trim().is_empty() {
                 return clarify_dispatch(&st, "还未派单。请先在设置中配置主控模型。".into()).await;
             }
-            let mut targets = Targets::load(&st, &content).await;
+            let mut targets = Targets::load(&st, &content, &user_msg_id).await;
             if let Some(repo) = input.repo_root.as_deref() {
                 if !targets
                     .next
@@ -951,45 +852,48 @@ pub(super) async fn post_session_message(
     State(st): State<Arc<BackendState>>,
     Path(session_id): Path<String>,
     Json(body): Json<SendMessageBody>,
-) -> impl IntoResponse {
+) -> Response {
+    if session_id != "chaobot" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "message": "桌面端仅支持在 ChaoBot 主对话发送消息，具体会话操作请在 DSH 桌面端进行。"
+            })),
+        )
+            .into_response();
+    }
     let content = body.content.trim().to_string();
     if content.is_empty() {
-        return Json(json!({ "ok": false, "message": "消息内容不能为空" }));
+        return Json(json!({ "ok": false, "message": "消息内容不能为空" })).into_response();
     }
 
     // Master ChaoBot chat runs through the unified pipeline shared with WeCom.
     // Spawn in background so the HTTP response returns immediately without blocking the UI.
-    if session_id == "chaobot" {
-        let input = MasterMessageInput {
-            content,
-            source: "desktop",
-            repo_root: body.repo_root,
-            force_dispatch: body.force_dispatch.unwrap_or(false),
-            worker: body.worker,
-            dsh_options: body.dsh_options,
-        };
-        let guard = st.desktop_turn.clone().lock_owned().await;
-        let scope = st.config.read().await.wecom.desktop_scope();
-        let id = match routing::CONVERSATION.scope(scope.clone(), accept_master_message(&st, &input)).await {
-            Ok(id) => id,
-            Err(err) => return Json(json!({"ok":false, "message":err})),
-        };
-        tokio::spawn(async move {
-            let _guard = guard;
-            routing::CONVERSATION.scope(scope, run_master_message(st, input, id, body.stream)).await
-        });
-        return Json(json!({ "ok": true }));
-    }
-
+    let input = MasterMessageInput {
+        content,
+        source: "desktop",
+        repo_root: body.repo_root,
+        force_dispatch: body.force_dispatch.unwrap_or(false),
+        worker: body.worker,
+        dsh_options: body.dsh_options,
+    };
+    let guard = st.desktop_turn.clone().lock_owned().await;
     let scope = st.config.read().await.wecom.desktop_scope();
-    let result = routing::CONVERSATION.scope(scope,
-        continue_dsh_task(&st, &session_id, content, "desktop", body.dsh_options)).await;
-    Json(json!({
-        "ok": !result.dispatched_task_ids.is_empty() || result.intercepted,
-        "intercepted": result.intercepted,
-        "message": result.reply,
-        "task": result.task,
-    }))
+    let id = match routing::CONVERSATION
+        .scope(scope.clone(), accept_master_message(&st, &input))
+        .await
+    {
+        Ok(id) => id,
+        Err(err) => return Json(json!({"ok":false, "message":err})).into_response(),
+    };
+    tokio::spawn(async move {
+        let _guard = guard;
+        routing::CONVERSATION
+            .scope(scope, run_master_message(st, input, id, body.stream))
+            .await
+    });
+    Json(json!({ "ok": true })).into_response()
 }
 
 pub(super) async fn continue_dsh_task(
@@ -1349,8 +1253,7 @@ async fn resolve_dsh_session<'a>(
     (!pool.any(|s| s.title.eq_ignore_ascii_case(hint))).then_some(first)
 }
 
-// A successful explicit /read changes the referent of "原会话". Model lookups
-// return the same data but cannot silently retarget a future user instruction.
+// Only /read or a verified request to resume a specific title can bind a read.
 async fn read_named_session(
     st: &BackendState,
     workspace_hint: Option<&str>,
@@ -1668,6 +1571,7 @@ async fn build_dsh_options_reply(st: &Arc<BackendState>, session_hint: Option<&s
 }
 
 pub(super) struct ToolExecOutcome {
+    pub resume_question: Option<Box<ResumeQuestion>>,
     pub text: String,
     pub summary: String,
     pub status: &'static str,
@@ -1679,6 +1583,7 @@ pub(super) struct ToolExecOutcome {
 impl ToolExecOutcome {
     fn text(text: String) -> Self {
         Self {
+            resume_question: None,
             summary: "查询已返回".into(),
             status: "done",
             intercepted: false,
@@ -1758,10 +1663,24 @@ pub(super) async fn execute_supervisor_tool(
             let Some(id) = session.as_deref() else {
                 return ToolExecOutcome::error("请指定要读取的会话 ID。".into());
             };
-            let text = match read_named_session(st, ws.as_deref(), id).await {
-                Ok((md, _)) => md,
+            let (text, focus) = match read_named_session(st, ws.as_deref(), id).await {
+                Ok(read) => read,
                 Err(err) => return ToolExecOutcome::error(err),
             };
+            if let Some((targets, _)) = turn.filter(|(t, _)| t.needs_instruction()) {
+                let question = match targets.resume_question(st, focus).await {
+                    Ok(question) => question,
+                    Err(err) => return ToolExecOutcome::error(err),
+                };
+                let prompt = format!(
+                    "已定位到 `{}` 下的「{}」。请告诉我这次要让它继续做什么。",
+                    question.focus.path, question.title
+                );
+                return ToolExecOutcome {
+                    resume_question: Some(Box::new(question)),
+                    ..ToolExecOutcome::text(prompt)
+                };
+            }
             ToolExecOutcome::text(text)
         }
         "dsh_list_options" => {
@@ -1829,7 +1748,11 @@ pub(super) async fn execute_supervisor_tool(
                 .as_ref()
                 .and_then(|id| turn?.0.sessions.iter().find(|s| &s.id == id))
                 .map(|s| s.title.as_str());
-            let polished = polish_dsh_prompt(&prompt, title, deliver_files);
+            let polished = if turn.is_some_and(|(targets, _)| targets.answering()) {
+                prompt
+            } else {
+                polish_dsh_prompt(&prompt, title, deliver_files)
+            };
             let options_note = resolved_opts
                 .as_ref()
                 .map(format_dsh_options_summary)
@@ -1865,6 +1788,7 @@ pub(super) async fn execute_supervisor_tool(
                 ""
             };
             ToolExecOutcome {
+                resume_question: None,
                 text: format!(
                     "已真实派发给 DSH 桌面端：任务 `{}` · 工作区 `{}`{session_note}{options_note}{file_note}。",
                     task.id, task.project_name
@@ -1901,6 +1825,7 @@ pub(super) async fn execute_supervisor_tool(
             let ws = opt_str("workspace");
             match resolve_local_file_for_wecom(st, &fp, ws.as_deref()).await {
                 Ok(path) => ToolExecOutcome {
+                    resume_question: None,
                     text: format!("已加入企业微信文件发送队列：{}", path.display()),
                     dispatched_task_id: None,
                     outbound_file: Some(path),
@@ -2120,18 +2045,6 @@ async fn build_dsh_status_reply(st: &Arc<BackendState>) -> String {
             status.bridge_url, status.plugin_path_hint
         )
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct DispatchTaskBody {
-    dsh_options: Option<DshOptions>,
-    #[allow(dead_code)]
-    worker: Option<WorkerKind>,
-    prompt: String,
-    repo_root: Option<String>,
-    isolate_worktree: Option<bool>,
-    native_session_id: Option<String>,
 }
 
 /// Clean and polish a prompt before handing it to DSH Desktop:
@@ -2365,74 +2278,6 @@ async fn resolve_local_file_for_wecom(
     }
     if let Some(file)=found{return Ok(file);}
     Err(format!("在已配置工作目录中未找到可发送的文件 `{trimmed}`。"))
-}
-
-pub(super) async fn post_dispatch_task(
-    State(st): State<Arc<BackendState>>,
-    Json(body): Json<DispatchTaskBody>,
-) -> impl IntoResponse {
-    if body.worker.is_some_and(|worker| worker != WorkerKind::Dsh) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"message":"目前仅支持 DSH"})),
-        )
-            .into_response();
-    }
-    let cfg = st.config.read().await.clone();
-    let Some(repo_root) = body.repo_root.filter(|s| !s.trim().is_empty()) else {
-        return conflict("请先指定工作目录。");
-    };
-    if st.dsh_bridge.connection().await.is_none() {
-        return conflict("DSH 未连接，未派单。");
-    }
-    if body
-        .native_session_id
-        .as_deref()
-        .is_some_and(|s| s.trim().is_empty() || s.starts_with("dsh_t-"))
-    {
-        return conflict("原会话 ID 无效，未派单。");
-    }
-    if body.native_session_id.is_none() {
-        let mut spaces = st.dsh_bridge.workspaces_snapshot().await;
-        if !spaces
-            .iter()
-            .any(|w| super::dsh_bridge::same_path(&w.path, &repo_root))
-        {
-            spaces = effective_workspaces(&st).await.0;
-        }
-        if spaces
-            .iter()
-            .filter(|w| super::dsh_bridge::same_path(&w.path, &repo_root))
-            .count()
-            != 1
-        {
-            return conflict("无法核验所选工作区，请刷新并重新选择。");
-        }
-    }
-    let isolate = body
-        .isolate_worktree
-        .unwrap_or(cfg.safety.isolate_worktrees_by_default);
-
-    let _guard = st.desktop_turn.clone().lock_owned().await;
-    let scope = st.config.read().await.wecom.desktop_scope();
-    let task = routing::CONVERSATION.scope(scope,spawn_worker_task(
-        st,
-        body.worker.unwrap_or_default(),
-        body.prompt,
-        repo_root,
-        isolate,
-        body.native_session_id,
-        "desktop",
-        body.dsh_options,
-        false,
-        None,
-        None,
-    ))
-    .await;
-    match task {
-        Ok(task) => Json(task).into_response(),
-        Err(err) => conflict(err),
-    }
 }
 
 fn conflict(message: impl Into<String>) -> Response {
@@ -2747,6 +2592,7 @@ pub(super) async fn finish_worker(
                     duration_ms: elapsed_ms,
                     status: "done".into(),
                     output: None,
+                    resume_question: None,
                 }]),
                 dispatch_task_id: None,
                 approval_id: None,
@@ -2862,7 +2708,9 @@ pub(super) async fn post_control_task(
     Json(body): Json<ControlTaskBody>,
 ) -> Response {
     let action = body.action.as_str();
-    let cfg = st.config.read().await.clone();
+    if !matches!(action, "acknowledge" | "recheck") {
+        return conflict("桌面端仅支持对“待核对”任务执行已核对或重新核对，其他操作请在 DSH 桌面端进行。");
+    }
     let result = st
         .commit(|state, events| {
             let index = state
@@ -2871,11 +2719,7 @@ pub(super) async fn post_control_task(
                 .position(|t| t.id == task_id && t.worker == WorkerKind::Dsh)
                 .ok_or("未找到任务")?;
             let task = &state.tasks[index];
-            if matches!(
-                action,
-                "acknowledge" | "cancel" | "retry" | "resume" | "pause" | "recheck"
-            ) && body.attempt_id.is_none()
-            {
+            if body.attempt_id.is_none() {
                 return Err("缺少当前轮次标识，请刷新后核对。".into());
             }
             if body
@@ -2885,39 +2729,16 @@ pub(super) async fn post_control_task(
             {
                 return Err("任务已更新，请刷新后核对。".into());
             }
-            if task.active() && action != "cancel" {
-                return Err("任务尚未结束，暂时只能取消。".into());
+            if task.active() {
+                return Err("任务尚未结束，暂时无法核对。".into());
             }
             if state.approvals.values().any(|a| {
                 a.task_id == task_id
                     && (a.status == "pending" || a.execution == Some(ApprovalExecution::Running))
             }) {
-                return Err(
-                    "请在本机审批卡处理请求。已放行的命令不能通过取消 DSH 任务撤回。".into(),
-                );
-            }
-            if matches!(action, "retry" | "resume") {
-                task.check_start()?;
-                state.check_session(task.native_session_id.as_deref(), &task.id)?;
-                if state.approvals.contains_key(&task.attempt_id)
-                    || !matches!(
-                        (action, task.status),
-                        ("retry", TaskStatus::Failed | TaskStatus::Cancelled)
-                            | ("resume", TaskStatus::Paused)
-                    )
-                {
-                    return Err("此状态不能重放原提示词，请提交新的指令。".into());
-                }
-                if let RiskAssessment::HighRisk { category, .. } = assess_input(&task.last_prompt) {
-                    if cfg.safety.require_high_risk_approval
-                        && cfg.safety.high_risk_actions.contains(&category)
-                    {
-                        return Err("该指令需要重新审批，请通过对话提交。".into());
-                    }
-                }
+                return Err("请在本机审批卡处理请求。".into());
             }
             let task = &mut state.tasks[index];
-            let detach = task.reconciling();
             match action {
                 "recheck"
                     if task.needs_review
@@ -2936,92 +2757,20 @@ pub(super) async fn post_control_task(
                     task.needs_review = false;
                     task.last_output_preview = "已人工核对，未重发指令。可指定后续步骤。".into();
                 }
-                "pause"
-                    if !task.needs_review
-                        && matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) =>
-                {
-                    task.status = TaskStatus::Paused;
-                    task.last_output_preview = "任务已暂停".into();
-                }
-                "cancel" if task.active() => {
-                    task.status = TaskStatus::Cancelled;
-                    if let Some(receipt) = &mut task.dsh_receipt {
-                        receipt.reconciling = false;
-                    }
-                    task.needs_review = task.native_session_id.is_some();
-                    task.last_output_preview =
-                        "已停止本机跟踪，远端执行结果请在原会话核对。".into();
-                }
-                "archive" if !task.needs_review => task.archived = true,
-                "unarchive" => task.archived = false,
-                "cleanup_worktree" if !task.needs_review && task.worktree_path.is_some() => {}
-                "resume" | "retry" => {
-                    task.begin_attempt();
-                    task.last_output_preview =
-                        format!("正在 {} 重新执行任务…", task.worker.display_name());
-                }
                 _ => return Err("当前任务不允许此操作，请核对执行状态。".into()),
             }
             task.updated_at = Utc::now().to_rfc3339();
             let task = task.clone();
             events.push(WsServerEvent::TaskUpdated { task: task.clone() });
-            if action == "acknowledge" {
-                state.record_message(
-                    ChatMessage::assistant(&task.id, task.last_output_preview.clone()),
-                    events,
-                );
-            }
-            Ok((task, detach))
+            Ok(task)
         })
         .await;
-    let (mut task, detach) = match result {
+    let task = match result {
         Ok(task) => task,
         Err(err) => return conflict(err),
     };
-    match action {
-        "recheck" => super::dsh_receipts::watch(&st, &task),
-        "retry" | "resume" => start_worker(st, task.clone(), task.last_prompt.clone(), None,None),
-        // Reconciliation only observes the original request. The session may
-        // now be owned by another DSH turn, so never cancel it on detach.
-        "cancel" if detach => {}
-        "cancel" => {
-            if let Some(sid) = task.native_session_id.as_deref() {
-                if let Err(err) = st.dsh_bridge.session_cancel(sid, task.dsh_receipt.as_ref()).await {
-                    st.push_log(format!(
-                        "WARN chaobot::worker — {} 远端取消未确认：{err}",
-                        task.id
-                    ))
-                    .await;
-                }
-            }
-        }
-        "cleanup_worktree" => {
-            if let Some(path) = &task.worktree_path {
-                if let Err(err) = cleanup_worktree(&task.repo_root, path).await {
-                    return conflict(err);
-                }
-                let updated = st
-                    .commit(|state, events| {
-                        let current = state
-                            .tasks
-                            .iter_mut()
-                            .find(|t| t.id == task.id && t.attempt_id == task.attempt_id)
-                            .ok_or("任务已更新")?;
-                        current.worktree_path = None;
-                        current.last_output_preview = "隔离 git worktree 已清理释放".into();
-                        events.push(WsServerEvent::TaskUpdated {
-                            task: current.clone(),
-                        });
-                        Ok(current.clone())
-                    })
-                    .await;
-                task = match updated {
-                    Ok(updated) => updated,
-                    Err(err) => return conflict(err),
-                };
-            }
-        }
-        _ => {}
+    if action == "recheck" {
+        super::dsh_receipts::watch(&st, &task);
     }
     Json(task).into_response()
 }
@@ -3052,160 +2801,6 @@ pub(super) async fn post_approval_decision(
         Ok(already) => Json(json!({"ok":true,"alreadyResolved":already})).into_response(),
         Err(err) => conflict(err),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateRoutineBody {
-    name: String,
-    description: String,
-    cron: String,
-    cron_label: String,
-    #[allow(dead_code)]
-    worker: Option<WorkerKind>,
-    repo_root: String,
-}
-
-async fn post_create_routine(
-    State(st): State<Arc<BackendState>>,
-    Json(body): Json<CreateRoutineBody>,
-) -> impl IntoResponse {
-    let item = RoutineItem {
-        id: format!("rt-{}", &Uuid::new_v4().simple().to_string()[..6]),
-        name: body.name,
-        description: body.description,
-        cron: body.cron,
-        cron_label: body.cron_label.clone(),
-        worker: WorkerKind::Dsh,
-        repo_root: body.repo_root,
-        enabled: true,
-        running: false,
-        last_status: "idle".into(),
-        last_run_at: None,
-        last_summary: "尚未运行，点击「立即执行」可立即验证。".into(),
-        next_run_label: body.cron_label,
-    };
-    match st
-        .commit(|state, events| {
-            state.routines.insert(0, item.clone());
-            events.push(WsServerEvent::RoutineUpdated {
-                routine: item.clone(),
-            });
-            Ok(())
-        })
-        .await
-    {
-        Ok(()) => Json(item).into_response(),
-        Err(err) => conflict(err),
-    }
-}
-
-#[derive(Deserialize)]
-struct ToggleRoutineBody {
-    enabled: bool,
-}
-
-async fn post_toggle_routine(
-    State(st): State<Arc<BackendState>>,
-    Path(id): Path<String>,
-    Json(body): Json<ToggleRoutineBody>,
-) -> impl IntoResponse {
-    match st
-        .commit(|state, events| {
-            let r = state
-                .routines
-                .iter_mut()
-                .find(|r| r.id == id)
-                .ok_or("找不到例行任务")?;
-            r.enabled = body.enabled;
-            r.next_run_label = if body.enabled {
-                r.cron_label.clone()
-            } else {
-                "已暂停".into()
-            };
-            events.push(WsServerEvent::RoutineUpdated { routine: r.clone() });
-            Ok(r.clone())
-        })
-        .await
-    {
-        Ok(item) => Json(json!({ "ok": true, "routine": item })).into_response(),
-        Err(err) => conflict(err),
-    }
-}
-
-async fn post_run_routine(
-    State(st): State<Arc<BackendState>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let routine = match st
-        .commit(|state, events| {
-            let routine = state
-                .routines
-                .iter_mut()
-                .find(|r| r.id == id && !r.running)
-                .ok_or("例行任务不存在或正在运行")?;
-            routine.running = true;
-            events.push(WsServerEvent::RoutineUpdated {
-                routine: routine.clone(),
-            });
-            Ok(routine.clone())
-        })
-        .await
-    {
-        Ok(routine) => routine,
-        Err(err) => return conflict(err),
-    };
-
-    let st_bg = st.clone();
-    tokio::spawn(async move {
-        let prompt = format!("例行检查任务「{}」：{}", routine.name, routine.description);
-        let outcome = run_dsh_desktop_turn(
-            &st_bg.dsh_bridge,
-            &prompt,
-            &routine.repo_root,
-            None,
-            300,
-            None,
-            None,
-            None,
-        )
-        .await;
-        let now = Utc::now().to_rfc3339();
-        let saved = st_bg
-            .commit(|state, events| {
-                if let Some(r) = state.routines.iter_mut().find(|r| r.id == routine.id) {
-                    r.running = false;
-                    r.last_run_at = Some(now.clone());
-                    match &outcome {
-                        Ok(out) => {
-                            r.last_status = "success".into();
-                            r.last_summary = out
-                                .reply
-                                .lines()
-                                .find(|l| !l.trim().is_empty())
-                                .unwrap_or("巡检完成")
-                                .chars()
-                                .take(90)
-                                .collect();
-                        }
-                        Err(e) => {
-                            r.last_status = "warning".into();
-                            r.last_summary = e.chars().take(90).collect();
-                        }
-                    }
-                    events.push(WsServerEvent::RoutineUpdated { routine: r.clone() });
-                }
-                Ok(())
-            })
-            .await;
-        if let Err(err) = saved {
-            st_bg
-                .push_log(format!("WARN chaobot::routine — {err}"))
-                .await;
-        }
-    });
-
-    Json(json!({ "ok": true })).into_response()
 }
 
 pub(super) async fn ws_events(

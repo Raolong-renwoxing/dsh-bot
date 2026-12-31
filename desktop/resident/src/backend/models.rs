@@ -332,6 +332,13 @@ pub struct ConnectivityTestResult {
     pub fix_hint: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ResumeQuestion {
+    pub focus: super::routing::Focus,
+    pub title: String,
+    pub connection: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionStep {
@@ -341,6 +348,10 @@ pub struct ExecutionStep {
     pub duration_ms: u64,
     pub status: String,
     pub output: Option<String>,
+    // Only a live, host-issued question can be answered on the next turn.
+    // Never restore this authority from history after a restart.
+    #[serde(skip)]
+    pub(super) resume_question: Option<Box<ResumeQuestion>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

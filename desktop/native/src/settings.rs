@@ -1,7 +1,7 @@
 use crate::{
     Chat, Page,
     scrollbar::Scrollable,
-    view::{Theme, avatar, icon},
+    view::{Theme, icon},
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, FontWeight,
@@ -10,7 +10,6 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
-use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 type Fields = HashMap<String, String>;
 const TOGGLE_MOTION: SpringConfig = SpringConfig::new(1024., 64., 1.);
@@ -63,7 +62,6 @@ pub struct Settings {
     providers_open: bool,
     details_open: Option<bool>,
     logs: Option<String>,
-    adding: bool,
     reveal: Option<&'static str>,
     sessions: Option<SessionPreview>,
 }
@@ -242,42 +240,6 @@ impl Options {
     }
 }
 
-fn routine_payload(fields: &Fields, default_repo: &str) -> Option<Value> {
-    let name = value(fields, "rt.name", "");
-    if name.is_empty() {
-        return None;
-    }
-    let cron = value(fields, "rt.cron", "0 9 * * 1-5");
-    Some(json!({
-        "name":name,"description":value(fields,"rt.desc","检查仓库与运行状态并生成摘要。"),
-        "cron":cron, "cronLabel":value(fields,"rt.label",cron),
-        "worker":"dsh","repoRoot":value(fields,"rt.repo",default_repo)
-    }))
-}
-
-pub fn relative_time(iso: &str) -> String {
-    let Ok(stamp) = OffsetDateTime::parse(iso, &Rfc3339) else {
-        return String::new();
-    };
-    let elapsed = (OffsetDateTime::now_utc() - stamp).whole_seconds();
-    match elapsed {
-        ..45 => "刚刚".into(),
-        45..3600 => format!("{} 分钟前", (elapsed / 60).max(1)),
-        3600..86400 => format!("{} 小时前", elapsed / 3600),
-        _ => {
-            let offset = UtcOffset::local_offset_at(stamp).unwrap_or(stamp.offset());
-            let d = stamp.checked_to_offset(offset).unwrap_or(stamp);
-            format!(
-                "{}/{} {:02}:{:02}",
-                d.month() as u8,
-                d.day(),
-                d.hour(),
-                d.minute()
-            )
-        }
-    }
-}
-
 impl Chat {
     pub fn clear_settings(&mut self) {
         self.fields.retain(|key, _| !key.starts_with("cfg."));
@@ -307,39 +269,16 @@ impl Chat {
         self.request(&tag, method, path, body);
     }
 
-    pub fn open_routines(&mut self, cx: &mut Context<Self>) {
-        self.clear_settings();
-        self.page = Page::Routines;
-        self.settings.adding = false;
-        self.status.clear();
-        if self.config.is_null() {
-            self.request("config", "GET", "/api/config", Value::Null);
-        }
-        cx.notify();
-    }
-
     pub fn settings_response(&mut self, tag: &str, data: Value, cx: &mut Context<Self>) {
         let Some(action) = tag.strip_prefix(&format!("settings.{}.", self.settings.generation))
         else {
             return;
         };
         let msg = data["message"].as_str().unwrap_or_default();
+        if self.page != Page::Settings {
+            return;
+        }
         match action {
-            "created" => {
-                self.settings.adding = false;
-                self.fields.retain(|key, _| !key.starts_with("rt."));
-                self.status = "例行任务已创建".into();
-            }
-            "toggle" => {
-                self.status = if data["routine"]["enabled"] == true {
-                    "已启用"
-                } else {
-                    "已暂停"
-                }
-                .into()
-            }
-            "run" => self.status = "已提交例行任务，请查看执行结果".into(),
-            _ if self.page != Page::Settings => return,
             "preview" => {
                 if data["ok"] == true && self.bridge["connected"] == true {
                     self.settings.sessions = data["sessions"]
@@ -664,6 +603,7 @@ impl Chat {
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             );
         let mut tabs = row(4.)
+            .flex_wrap()
             .rounded(px(12.))
             .p(px(4.))
             .bg(rgb(t.card))
@@ -673,18 +613,21 @@ impl Chat {
             let selected = i == step;
             let color = if selected { t.accent } else { t.muted };
             tabs = tabs.child(
-                row(6.)
+                row(4.)
                     .id(("settings-tab", i))
                     .flex_1()
-                    .h(px(36.))
+                    .min_w(px(76.))
+                    .h(px(34.))
+                    .px(px(6.))
                     .justify_center()
                     .cursor_pointer()
                     .rounded(px(8.))
+                    .text_size(px(12.))
                     .text_color(rgb(color))
                     .when(selected, |d| d.bg(rgb(t.active)).font_weight(FontWeight::MEDIUM))
                     .when(!selected, |d| d.hover(move |s| s.bg(rgb(t.hover)).text_color(rgb(t.ink))))
-                    .child(icon(glyph, 14., color))
-                    .child(label)
+                    .child(icon(glyph, 13., color))
+                    .child(div().truncate().child(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_tab(tab);
                         cx.notify();
@@ -775,9 +718,9 @@ impl Chat {
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(720.))
-            .h(relative(0.9))
-            .max_h(px(if self.settings.tab=="model" && !wizard {592.}else{730.}))
+            .max_w(px(492.))
+            .h(relative(0.92))
+            .max_h(px(740.))
             .overflow_hidden()
             .rounded(px(14.))
             .bg(rgb(t.glass))
@@ -948,9 +891,7 @@ impl Chat {
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .gap(px(12.))
+                col(12.)
                     .child(providers)
                     .child(self.labeled_field(
                         "默认模型名称",
@@ -1114,19 +1055,18 @@ impl Chat {
                     ))),
             );
         }
-        area=area.child(guide.child(caption("在 DSH Desktop 的「插件」中添加上面的本地目录，安装并启用。连接后即可在侧栏查看工作区与会话。",t.dim)));
+        area=area.child(guide.child(caption("在 DSH Desktop 的「插件」中添加上面的本地目录，安装并启用。连接后即可在主对话中查询会话或派发任务。",t.dim)));
         if connected {
             let spaces = self.bridge["workspaces"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let fallback;
-            let preview = if let Some(preview) = self.settings.sessions.as_ref() {
-                preview
-            } else {
-                fallback = SessionPreview::from_rows(&self.sessions);
-                &fallback
+            let empty_preview = SessionPreview {
+                count: 0,
+                running: 0,
+                entries: Vec::new(),
             };
+            let preview = self.settings.sessions.as_ref().unwrap_or(&empty_preview);
             let mut workspaces = col(6.);
             for ws in spaces {
                 workspaces = workspaces.child(
@@ -1212,7 +1152,7 @@ impl Chat {
         if opened {
             details = details
                 .child(
-                    row(12.)
+                    col(12.)
                         .child(self.labeled_field("DSH 桥接端口", "cfg.port", "3091", false, cx))
                         .child(self.labeled_field(
                             "桥接 Token（可选，留空免鉴权）",
@@ -1360,7 +1300,7 @@ impl Chat {
             )
             .child(entries)
             .child(
-                row(12.)
+                col(12.)
                     .child(self.labeled_field(
                         "卡死静默提醒阈值 (秒)",
                         "cfg.stall",
@@ -1377,292 +1317,6 @@ impl Chat {
                     ))
                     .child(self.labeled_field("最大并发任务上限", "cfg.max", "3", false, cx)),
             )
-    }
-
-    fn routine_form(&self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let hint = self.config["tools"]["defaultRepoRoot"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("默认工作目录");
-        card(t)
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .bg(rgb(t.glass))
-            .p(px(20.))
-            .child(
-                row(12.)
-                    .child(self.labeled_field(
-                        "任务名称",
-                        "rt.name",
-                        "例如：每日构建产物与缓存体检",
-                        false,
-                        cx,
-                    ))
-                    .child(self.labeled_field(
-                        "执行时间说明",
-                        "rt.label",
-                        "工作日 09:00",
-                        false,
-                        cx,
-                    )),
-            )
-            .child(
-                row(12.)
-                    .child(self.labeled_field("Cron 表达式", "rt.cron", "0 9 * * 1-5", false, cx))
-                    .child(
-                        col(6.).flex_1().child(caption("执行引擎", t.muted)).child(
-                            row(6.)
-                                .h(px(38.))
-                                .px(px(12.))
-                                .bg(rgb(t.bg))
-                                .rounded(px(8.))
-                                .child("DSH 桌面端"),
-                        ),
-                    )
-                    .child(self.labeled_field("目标仓库路径", "rt.repo", hint, false, cx)),
-            )
-            .child(self.labeled_field(
-                "例行检查指令",
-                "rt.desc",
-                "描述检查内容与汇报要求…",
-                false,
-                cx,
-            ))
-            .child(
-                row(8.)
-                    .justify_end()
-                    .child(button("cancel-new", "", "取消", t).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.settings.adding = false;
-                            cx.notify();
-                        },
-                    )))
-                    .child(
-                        primary("save-new", "", "保存并启用", t)
-                            .when(self.busy, |b| b.opacity(0.5))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.busy {
-                                    return;
-                                }
-                                if let Some(payload) = routine_payload(
-                                    &this.fields,
-                                    this.config["tools"]["defaultRepoRoot"]
-                                        .as_str()
-                                        .unwrap_or_default(),
-                                ) {
-                                    this.settings_request(
-                                        "created",
-                                        "POST",
-                                        "/api/routines",
-                                        payload,
-                                    );
-                                } else {
-                                    this.status = "请填写任务名称".into();
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-    }
-
-    pub fn routines_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let adding = self.settings.adding;
-        let mut content = col(20.)
-            .w_full()
-            .max_w(px(832.))
-            .pt(px(12.))
-            .pb(px(56.))
-            .child(
-            row(12.)
-                .child(
-                    col(4.)
-                        .flex_1()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .line_height(px(28.))
-                                .text_size(px(20.))
-                                .child("例行维护"),
-                        )
-                        .child(caption(
-                            "保存 DSH 桌面端的仓库巡检、日志分析与环境自检计划。当前可手动执行。",
-                            t.muted,
-                        )),
-                )
-                .child(
-                    primary(
-                        "new-routine",
-                        if adding { "x" } else { "plus" },
-                        if adding {
-                            "收起表单"
-                        } else {
-                            "新建例行任务"
-                        },
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.adding = !this.settings.adding;
-                        this.fields
-                            .entry("rt.cron".into())
-                            .or_insert_with(|| "0 9 * * 1-5".into());
-                        this.fields
-                            .entry("rt.label".into())
-                            .or_insert_with(|| "工作日 09:00".into());
-                        cx.notify();
-                    })),
-                ),
-        );
-        if adding {
-            content = content.child(self.routine_form(cx).with_animation(
-                "routine-enter",
-                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                |form, amount| form.opacity(0.65 + 0.35 * amount),
-            ));
-        }
-        let mut cards = col(12.);
-        for item in &self.routines {
-            let enabled = item["enabled"] == true;
-            let running = item["running"] == true;
-            let status = if running || item["lastStatus"] == "success" {
-                t.green
-            } else if item["lastStatus"] == "warning" {
-                t.amber
-            } else {
-                t.dim
-            };
-            let Some(id) = item["id"].as_str() else {
-                continue;
-            };
-            let toggle = id.to_string();
-            let run = id.to_string();
-            let controls = row(10.)
-                .child(
-                    button(
-                        format!("run-{id}"),
-                        "play",
-                        if running {
-                            "执行中…"
-                        } else {
-                            "立即执行"
-                        },
-                        t,
-                    )
-                    .when(running || self.busy, |b| b.opacity(0.5))
-                    .when(!running && !self.busy, |b| {
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings_request(
-                                "run",
-                                "POST",
-                                &crate::api::path("routines", &run, "run"),
-                                Value::Null,
-                            );
-                            cx.notify();
-                        }))
-                    }),
-                )
-                .child(
-                    switch(format!("toggle-{id}"), enabled, t).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.settings_request(
-                                "toggle",
-                                "POST",
-                                &crate::api::path("routines", &toggle, "toggle"),
-                                json!({"enabled":!enabled}),
-                            );
-                            cx.notify();
-                        },
-                    )),
-                );
-            let worker = if item["worker"] == "codex" {
-                "Codex"
-            } else {
-                "DSH 桌面端"
-            };
-            let label = item["cronLabel"].as_str().unwrap_or_default();
-            let title = row(8.)
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(item["name"].as_str().unwrap_or("").to_string()),
-                )
-                .child(
-                    caption(worker, t.violet)
-                        .rounded_full()
-                        .bg(rgb(t.accent_bg()))
-                        .px(px(8.))
-                        .py(px(2.)),
-                )
-                .child(
-                    row(4.)
-                        .rounded_full()
-                        .bg(rgb(t.hover))
-                        .px(px(8.))
-                        .py(px(2.))
-                        .child(icon("calendar-clock", 12., t.muted))
-                        .child(caption(label, t.muted)),
-                );
-            let top = div()
-                .flex()
-                .gap(px(12.))
-                .child(avatar(true, 28., t))
-                .child(
-                    col(4.)
-                        .flex_1()
-                        .child(title)
-                        .child(caption(item["description"].as_str().unwrap_or(""), t.muted)),
-                )
-                .child(controls);
-            let bottom = row(8.)
-                .pt(px(10.))
-                .border_t_1()
-                .border_color(rgb(t.line))
-                .child(div().size(px(7.)).rounded_full().bg(rgb(status)))
-                .child(
-                    caption(item["lastSummary"].as_str().unwrap_or_default(), t.muted)
-                        .min_w_0()
-                        .flex_1()
-                        .truncate(),
-                )
-                .child(
-                    caption(item["cron"].as_str().unwrap_or_default(), t.dim)
-                        .font_family("Consolas"),
-                )
-                .when_some(item["lastRunAt"].as_str(), |d, stamp| {
-                    d.child(icon("check", 12., t.green))
-                        .child(caption(format!("上次 {}", relative_time(stamp)), t.dim))
-                });
-            cards = cards.child(
-                card(t)
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .p(px(16.))
-                    .when(!enabled, |d| d.opacity(0.65))
-                    .child(top)
-                    .child(bottom),
-            );
-        }
-        if self.routines.is_empty() {
-            cards = cards.child(caption("暂无例行任务", t.dim));
-        }
-        div()
-            .id("routines")
-            .min_h_0()
-            .flex_1()
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .px(px(24.))
-                    .child(content.child(cards)),
-            )
-            .scrollbar(t)
     }
 }
 
@@ -1761,29 +1415,5 @@ mod tests {
         assert_eq!(preview.running, 6);
         assert_eq!(preview.entries.len(), 8);
         assert_eq!(preview.entries.last(), Some(&("会话 7".to_string(), true)));
-    }
-
-    #[test]
-    fn relative_timestamp_handles_clock_skew_and_invalid_input() {
-        assert_eq!(relative_time(""), "");
-        assert_eq!(relative_time("2099-01-01T00:00:00Z"), "刚刚");
-    }
-
-    #[test]
-    fn routine_requires_a_title_and_uses_default_repo_and_schedule() {
-        let mut fields = Fields::new();
-        fields.insert("rt.name".into(), "   ".into());
-        assert!(routine_payload(&fields, "").is_none());
-        fields.insert("rt.name".into(), "  自检 ".into());
-        let data = routine_payload(&fields, "E:/test").unwrap();
-        assert_eq!(data["name"], "自检");
-        assert_eq!(data["worker"], "dsh");
-        assert_eq!(data["repoRoot"], "E:/test");
-        assert_eq!(data["cron"], "0 9 * * 1-5");
-        fields.insert("rt.repo".into(), "D:/custom".into());
-        fields.insert("rt.cron".into(), "* * * * *".into());
-        let data = routine_payload(&fields, "E:/test").unwrap();
-        assert_eq!(data["repoRoot"], "D:/custom");
-        assert_eq!(data["cronLabel"], "* * * * *");
     }
 }

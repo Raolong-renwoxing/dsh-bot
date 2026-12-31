@@ -51,6 +51,7 @@ fn mixed_history(count: usize) -> PersistedState {
                     duration_ms: 1,
                     status: "ok".into(),
                     output: Some("z".repeat(2048)),
+                    resume_question: None,
                 }]
             }),
             dispatch_task_id: None,

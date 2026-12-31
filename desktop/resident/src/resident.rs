@@ -41,12 +41,8 @@ impl Profile {
         Ok(Self { dir, pipe, custom })
     }
 
-    fn main_window(&self, target: Option<&str>) -> io::Result<()> {
-        if let Some(id) = target.filter(|id| !id.is_empty()) {
-            self.spawn("--chat-window", &["--session", id])?;
-        } else {
-            self.spawn("--chat-window", &[])?;
-        }
+    fn main_window(&self, _target: Option<&str>) -> io::Result<()> {
+        self.spawn("--chat-window", &[])?;
         Ok(())
     }
 
@@ -80,8 +76,7 @@ struct Host {
 
 impl Host {
     fn approvals(&self) {
-        let id = self.summary.lock().unwrap().target.clone();
-        self.open(Some(id.as_deref().unwrap_or("chaobot")));
+        self.open(None);
     }
 
     fn open(&self, target: Option<&str>) {
@@ -152,9 +147,8 @@ fn notify(app: &Arc<Host>, notice: backend::notifications::Notice) -> windows::c
     text.Item(1)?.SetInnerText(&HSTRING::from(&notice.body))?;
     let toast = ToastNotification::CreateToastNotification(&xml)?;
     let handle = app.clone();
-    let session = notice.session;
     toast.Activated(&TypedEventHandler::new(move |_, _| {
-        handle.open(Some(&session));
+        handle.open(None);
         Ok(())
     }))?;
     ToastNotificationManager::CreateToastNotifierWithId(h!("dev.chaobot.desktop"))?.Show(&toast)

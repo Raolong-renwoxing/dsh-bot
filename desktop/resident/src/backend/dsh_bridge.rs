@@ -909,20 +909,6 @@ impl DshDesktopBridge {
             .ok_or_else(|| format!("DSH 桌面端 session/create 未返回 sessionId: {val}"))
     }
 
-    pub(super) async fn session_cancel(
-        &self, session_id: &str, receipt: Option<&super::models::DshReceipt>,
-    ) -> Result<Value, String> {
-        let args = json!({ "request": { "sessionId": session_id } });
-        if let Some(r) = receipt {
-            let key = Connection {
-                id: r.bridge_generation.ok_or("原连接已失效，未取消远端任务")?,
-                home: r.host_home.clone(),
-            };
-            return self.call_bound(&key, "session/cancel", args).await;
-        }
-        self.call_unary("session/cancel", args).await
-    }
-
     pub(super) async fn matches_connection(&self, key: &EventKey) -> bool {
         let guard = self.session.read().await;
         let Some(b) = guard.as_ref() else {

@@ -746,6 +746,7 @@ async fn lost_tool_result_is_not_mistaken_for_a_completed_action() {
                     status: "done".into(),
                     duration_ms: 12,
                     output: None,
+                    resume_question: None,
                 },
                 ExecutionStep {
                     id: "two".into(),
@@ -754,6 +755,7 @@ async fn lost_tool_result_is_not_mistaken_for_a_completed_action() {
                     status: "running".into(),
                     duration_ms: 0,
                     output: None,
+                    resume_question: None,
                 },
             ],
         );
@@ -884,7 +886,7 @@ async fn failed_configuration_stops_dependent_mutations_in_same_batch() {
 }
 
 #[tokio::test]
-async fn archiving_needs_review_task_is_rejected_and_cancel_requires_attempt_id() {
+async fn control_rejects_removed_actions_and_requires_attempt_id_for_acknowledge() {
     let st = fixture().await;
     st.commit(|s, _| {
         let mut review = legacy_task("t-review", "failed", &st.data_dir);
@@ -898,21 +900,25 @@ async fn archiving_needs_review_task_is_rejected_and_cancel_requires_attempt_id(
     })
     .await
     .unwrap();
+    for action in ["archive", "cancel", "retry", "resume", "pause", "cleanup_worktree"] {
+        assert_eq!(
+            control(&st, "t-live", action, Some("att-live"))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
     assert_eq!(
-        control(&st, "t-review", "archive", Some("att-review"))
+        control(&st, "t-review", "acknowledge", None).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(
+        control(&st, "t-review", "acknowledge", Some("att-review"))
             .await
-            .status(),
-        StatusCode::CONFLICT
+            .status()
+            .is_success()
     );
-    assert!(!disk(&st).tasks[0].archived);
-    assert_eq!(
-        control(&st, "t-live", "cancel", None).await.status(),
-        StatusCode::CONFLICT
-    );
-    assert!(control(&st, "t-live", "cancel", Some("att-live"))
-        .await
-        .status()
-        .is_success());
+    assert!(!disk(&st).tasks[0].needs_review);
 }
 
 #[tokio::test]
@@ -1046,7 +1052,7 @@ async fn desktop_wecom_send_file_is_rejected_and_mixed_mutations_are_atomic() {
 }
 
 #[tokio::test]
-async fn post_session_message_returns_started_task_and_keeps_desktop_errors_off_master() {
+async fn non_chaobot_session_message_is_rejected_and_does_not_touch_master() {
     let st = fixture().await;
     st.commit(|s, _| {
         s.tasks.push(legacy_task("t-ok", "completed", &st.data_dir));
@@ -1069,31 +1075,19 @@ async fn post_session_message_returns_started_task_and_keeps_desktop_errors_off_
     let client = reqwest::Client::new();
 
     let master_before = disk(&st).messages.get("chaobot").map_or(0, Vec::len);
-    let rejected: Value = client
-        .post(format!("http://{addr}/api/sessions/t-review/messages"))
-        .json(&json!({"content": "继续"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(rejected["ok"], false);
+    for id in ["t-review", "t-ok"] {
+        let resp = client
+            .post(format!("http://{addr}/api/sessions/{id}/messages"))
+            .json(&json!({"content": "继续"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], false);
+    }
     assert_eq!(
         disk(&st).messages.get("chaobot").map_or(0, Vec::len),
         master_before
     );
-
-    let started: Value = client
-        .post(format!("http://{addr}/api/sessions/t-ok/messages"))
-        .json(&json!({"content": "跑剩余测试"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(started["ok"], true);
-    assert_eq!(started["task"]["id"], "t-ok");
-    assert_eq!(started["task"]["status"], "running");
 }

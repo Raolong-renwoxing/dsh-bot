@@ -98,17 +98,7 @@ pub struct Task {
     pub working_dir:String,
     pub native_session_id:Option<String>,
     pub attempt_id:Option<String>,
-    pub last_prompt:String,
     pub last_output_preview:String,
-    pub updated_at:String,
-    pub diff_summary:Option<String>,
-    pub diff_patch:Option<String>,
-    pub diff_deferred:bool,
-    pub branch_name:Option<String>,
-    pub worktree_path:Option<String>,
-    pub terminal_tail:Option<Vec<String>>,
-    pub output_files:Vec<String>,
-    pub error_message:Option<String>,
     pub needs_review:bool,
     pub dsh_receipt:Option<serde_json::Value>,
     pub id: String,
@@ -148,7 +138,7 @@ pub struct Page {
     pub cursor: Option<Cursor>,
 }
 
-// Diff patches and transcripts are loaded on demand.
+// Initial snapshot plus live updates for the master conversation.
 #[derive(Deserialize)]
 #[serde(
     tag = "type",
@@ -157,8 +147,6 @@ pub struct Page {
 )]
 pub enum Frame {
     ExecutionSnapshot {
-        #[serde(default)] routines:Vec<serde_json::Value>,
-        #[serde(default)] activities:Vec<serde_json::Value>,
         tasks: Vec<Task>,
         approvals: HashMap<String, Approval>,
         messages: HashMap<String, Vec<Message>>,
@@ -167,8 +155,6 @@ pub enum Frame {
     MessageDelta {session_id:String, turn_id:String, delta:String, done:bool},
     HealthUpdate {health:serde_json::Value},
     DshBridgeUpdate {dsh_bridge:serde_json::Value},
-    RoutineUpdated {routine:serde_json::Value},
-    ActivityAdded {activity:serde_json::Value},
     Alert {title:String,message:String},
     MessageAdded {
         message: Message,
@@ -196,9 +182,7 @@ pub enum Event {
     Key(u32),
     Edited,
     Reconnect(usize),
-    // A second launch (tray/notification wake-up) asked for this session.
-    OpenSession(String),
-    // Resident window snapshot arrived (drafts + last session to restore).
+    // Resident window snapshot arrived (drafts to restore).
     Restore(crate::snapshot::Restored),
     // Snapshot save finished (or timed out); the window may close now.
     CloseAfterSave,

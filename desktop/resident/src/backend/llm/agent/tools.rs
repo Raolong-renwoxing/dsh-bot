@@ -55,6 +55,7 @@ impl Journal {
                 status: "blocked".into(),
                 duration_ms: 0,
                 output: None,
+                resume_question: None,
             });
             self.terminal = Some("未执行，后续工具已停止。请一次确认一个操作。".into());
             return self.persist(ctx).await;
@@ -181,6 +182,7 @@ impl Tool for BusinessTool {
             status: "running".into(),
             duration_ms: 0,
             output: None,
+            resume_question: None,
         });
         j.persist(ctx).await?;
         let started = Instant::now();
@@ -196,6 +198,7 @@ impl Tool for BusinessTool {
         step.summary = result.summary;
         step.status = result.status.into();
         step.duration_ms = started.elapsed().as_millis() as u64;
+        step.resume_question = result.resume_question;
         if let Some(id) = result.dispatched_task_id {
             j.dispatched_task_ids.push(id);
         }
@@ -203,11 +206,13 @@ impl Tool for BusinessTool {
             j.outbound_files.push(path);
         }
         j.intercepted |= result.intercepted;
-        // A confirmed write or a refusal is authoritative. No further network
-        // request may turn a rejection into a success or repeat a mutation.
+        // The host owns both the follow-up question and any refusal to bind a
+        // session. Don't let another model round fabricate a successful read.
+        let resume_read = name == "dsh_read_session"
+            && ctx.targets.as_ref().is_some_and(|t| t.needs_instruction());
         if result.intercepted {
             j.terminal = Some(format!("{} 本轮后续工具已停止。", result.text));
-        } else if external(name) {
+        } else if external(name) || resume_read {
             j.terminal = Some(result.text.clone());
         } else if name == "memory_store" && result.status == "error" {
             j.terminal = Some(format!("{} 后续工具已停止，请核对后再继续。", result.text));

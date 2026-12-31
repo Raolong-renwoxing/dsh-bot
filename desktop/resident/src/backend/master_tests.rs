@@ -2,6 +2,255 @@
 //! reverse bridge, not the text the model or supervisor claims it sent.
 use super::*;
 
+async fn resume_bridge(
+    st: &Arc<BackendState>,
+    spaces: Value,
+    sessions: Arc<tokio::sync::RwLock<Value>>,
+    expected_read: &'static str,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tokio::task::JoinHandle<()>,
+) {
+    let addr = serve(
+        Router::new()
+            .route("/bridge", get(server::ws_dsh_bridge))
+            .with_state(st.clone()),
+    )
+    .await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}/bridge")).await.unwrap();
+    ws.send(frame(json!({"type":"hello","clientId":"resume-question"})))
+        .await
+        .unwrap();
+    ws.send(frame(
+        json!({"type":"stream-item","streamId":"$workspaces","value":{"type":"baseline",
+        "value":{"items":spaces}}}),
+    ))
+    .await
+    .unwrap();
+    wait_for_workspace(st, spaces.as_array().unwrap().len()).await;
+    let (tx, writes) = tokio::sync::mpsc::unbounded_channel();
+    let worker = tokio::spawn(async move {
+        let mut stream = Value::Null;
+        loop {
+            let m = receive(&mut ws).await;
+            let reply = |value: Value| {
+                frame(json!({"type":"rpc-result","id":m["id"],"ok":true,"value":value}))
+            };
+            match m["endpoint"].as_str().unwrap() {
+                "session/list" => {
+                    let items = sessions.read().await.clone();
+                    ws.send(reply(json!({"items":items}))).await.unwrap();
+                }
+                "session/events" => {
+                    assert_eq!(m["args"]["request"]["address"]["sessionId"], expected_read);
+                    ws.send(reply(json!({"records":[],"hasMore":false})))
+                        .await
+                        .unwrap();
+                }
+                "session/follow" => stream = m["streamId"].clone(),
+                "session/prompt" => {
+                    tx.send(m["args"]["request"].clone()).unwrap();
+                    ws.send(reply(json!({"ok":true}))).await.unwrap();
+                    for event in [
+                        json!({"type":"assistant/message","message":{"content":"模拟回执"}}),
+                        json!({"type":"turn/end"}),
+                    ] {
+                        ws.send(frame(json!({"type":"stream-item","streamId":stream,"value":{"type":"event","event":event}}))).await.unwrap();
+                    }
+                }
+                endpoint => panic!("unexpected write or endpoint {endpoint}"),
+            }
+        }
+    });
+    (writes, worker)
+}
+
+fn desktop_message(
+    st: &Arc<BackendState>,
+    text: &str,
+) -> impl std::future::Future<Output = server::MasterMessageOutcome> {
+    server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: text.into(),
+            source: "desktop",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+}
+
+#[tokio::test]
+async fn quoted_resume_only_accepts_the_next_instruction_for_the_verified_session() {
+    const ASK: &str = "续跑 “AI 编码助手能做什么”";
+    const BODY: &str = "问问他最擅长什么";
+    let st = fixture().await;
+    let root = st.data_dir.join("wangzi");
+    std::fs::create_dir_all(&root).unwrap();
+    let healthy = json!([
+        {"sessionId":"s-ai","title":"AI 编码助手能做什么","cwd":root},
+        {"sessionId":"s-other","title":"另一个会话","cwd":root}
+    ]);
+    let catalog = Arc::new(tokio::sync::RwLock::new(healthy.clone()));
+    let during_call = catalog.clone();
+    let model = serve(Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let during_call = during_call.clone();
+            async move {
+                let rows = body["messages"].as_array().unwrap();
+                let last = rows.last().unwrap();
+                if last["role"] == "tool" || last["content"] == "只聊聊天" {
+                    // Even the same question in model-generated prose cannot authorize a write.
+                    return Json(
+                        json!({"choices":[{"message":{"content":"请告诉我这次要让它继续做什么。"}}]}),
+                    );
+                }
+                let text = last["content"].as_str().unwrap();
+                if matches!(text, ASK | "看看他的聊天记录" | "续跑 「另一个会话」") {
+                    return native_call(
+                        "dsh_read_session",
+                        json!({"session":"s-ai","workspace":"ws-w"}),
+                    );
+                }
+                let mut args = json!({"mode":"resume","workspace":"ws-w","session":"s-ai",
+                    "confidence":0.98,"prompt":text});
+                match text {
+                    "问问他的特长" => args["prompt"] = json!("他的特长"),
+                    "再问一遍" => args["session"] = json!("s-other"),
+                    "换个说法问他" => args["workspace"] = json!("wangzi"),
+                    "再提一个问题" => {
+                        args["mode"] = json!("new");
+                        args.as_object_mut().unwrap().remove("session");
+                    }
+                    "让他总结" => args["permission"] = json!("auto"),
+                    "转告他检查项目" => args["confidence"] = json!(0.6),
+                    "让他报告进度" => args["deliver_files_to_wecom"] = json!(true),
+                    "问问他的计划" => during_call.write().await[0]["running"] = json!(true),
+                    "问问他的爱好" => during_call.write().await[1]["title"] = json!("AI 编码助手能做什么"),
+                    _ => {}
+                }
+                native_call("dsh_dispatch_or_resume", args)
+            }
+        }),
+    ))
+    .await;
+    {
+        let mut cfg = st.config.write().await;
+        cfg.model.api_key = "fixture".into();
+        cfg.model.base_url = format!("http://{model}");
+    }
+    let (mut writes, worker) = resume_bridge(
+        &st,
+        json!([{"workspaceId":"ws-w","title":"wangzi","path":root}]),
+        catalog.clone(),
+        "s-ai",
+    )
+    .await;
+    let send = |text: &str| desktop_message(&st, text);
+    assert!(send(BODY).await.reply.contains("请明确指定"));
+    send("/sessions wangzi").await;
+    for read in ["看看他的聊天记录", "续跑 「另一个会话」"] {
+        send(read).await;
+        assert!(st.state.read().await.focus["master/desktop"]
+            .session
+            .is_none());
+        assert!(send(BODY).await.dispatched_task_id().is_none());
+    }
+    let ask = || async {
+        let answer = send(ASK).await;
+        assert!(
+            answer.reply.contains("AI 编码助手能做什么") && answer.reply.contains("继续做什么"),
+            "{}",
+            answer.reply
+        );
+        let state = st.state.read().await;
+        assert_eq!(
+            state.focus["master/desktop"].session.as_deref(),
+            Some("s-ai")
+        );
+        assert!(state.pending_dispatches.is_empty());
+    };
+    for invalid in [
+        "问问他的特长",
+        "再问一遍",
+        "换个说法问他",
+        "再提一个问题",
+        "让他总结",
+        "让他报告进度",
+        "转告他检查项目",
+        "不要问了",
+        "他最擅长什么？",
+    ] {
+        ask().await;
+        assert!(
+            send(invalid).await.dispatched_task_id().is_none(),
+            "{invalid}"
+        );
+        assert!(
+            st.state.read().await.pending_dispatches.is_empty(),
+            "{invalid}"
+        );
+    }
+    for changed in ["问问他的计划", "问问他的爱好"] {
+        ask().await;
+        let answer = send(changed).await;
+        assert!(answer.dispatched_task_id().is_none());
+        assert!(answer.reply.contains("会话列表已变化"), "{}", answer.reply);
+        *catalog.write().await = healthy.clone();
+    }
+    for (index, key, value) in [
+        (1, "title", json!("AI 编码助手能做什么")),
+        (0, "running", json!(true)),
+        (0, "archived", json!(true)),
+        (0, "title", json!("已经改名")),
+    ] {
+        ask().await;
+        catalog.write().await[index][key] = value;
+        assert!(send(BODY).await.dispatched_task_id().is_none(), "{key}");
+        assert!(st.state.read().await.pending_dispatches.is_empty(), "{key}");
+        send("/sessions wangzi").await;
+        let refused = send(ASK).await;
+        assert!(!refused.reply.contains("继续做什么"), "{}", refused.reply);
+        assert!(
+            st.state.read().await.focus["master/desktop"]
+                .session
+                .is_none(),
+            "{key}"
+        );
+        *catalog.write().await = healthy.clone();
+    }
+    ask().await;
+    send("只聊聊天").await;
+    assert!(send(BODY).await.dispatched_task_id().is_none());
+    let cancel = send("取消").await;
+    assert!(cancel.dispatched_task_id().is_none());
+    send("/sessions wangzi").await;
+    ask().await;
+    let result = send(BODY).await;
+    assert!(result.dispatched_task_id().is_some(), "{}", result.reply);
+    let prompt = timeout(Duration::from_secs(4), writes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt["sessionId"], "s-ai");
+    assert_eq!(prompt["content"][0]["text"], BODY);
+    let state = st.state.read().await;
+    assert_eq!(state.tasks.len(), 1);
+    let step = state.messages["chaobot"]
+        .iter()
+        .rev()
+        .filter_map(|m| m.steps.as_ref())
+        .flatten()
+        .find(|s| s.tool == "dsh_dispatch_or_resume")
+        .unwrap();
+    assert_eq!(step.status, "done");
+    assert!(writes.try_recv().is_err() && !worker.is_finished());
+    worker.abort();
+}
+
 #[tokio::test]
 async fn resume_by_visible_title_fragment_after_listing_and_reading() {
     let st = fixture().await;
@@ -39,78 +288,22 @@ async fn resume_by_visible_title_fragment_after_listing_and_reading() {
         cfg.model.base_url = format!("http://{model}");
         cfg.tools.default_repo_root = other.display().to_string();
     }
-    let addr = serve(
-        Router::new()
-            .route("/bridge", get(server::ws_dsh_bridge))
-            .with_state(st.clone()),
-    )
-    .await;
-    let (mut ws, _) = connect_async(format!("ws://{addr}/bridge")).await.unwrap();
-    ws.send(frame(json!({"type":"hello","clientId":"resume-test"})))
-        .await
-        .unwrap();
-    ws.send(frame(
-        json!({"type":"stream-item","streamId":"$workspaces","value":{"type":"baseline",
-        "value":{"items":[{"workspaceId":"ws-c","title":"ChaoBot","path":root},
-                         {"workspaceId":"ws-other","title":"other","path":other}]}}}),
-    ))
-    .await
-    .unwrap();
-    wait_for_workspace(&st, 2).await;
-    let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
-    let worker = tokio::spawn(async move {
-        let mut stream = Value::Null;
-        loop {
-            let m = receive(&mut ws).await;
-            let reply = |value: Value| {
-                frame(json!({"type":"rpc-result","id":m["id"],"ok":true,"value":value}))
-            };
-            match m["endpoint"].as_str().unwrap() {
-                "session/list" => ws
-                    .send(reply(json!({"items":[
-                        {"sessionId":"native-other","title":"触发远程 GitHub Action","cwd":other},
-                        {"sessionId":"native-potato","title":"Potato model command","cwd":root},
-                        {"sessionId":"native-action","title":"触发远程 GitHub Action","cwd":root}
-                    ]})))
-                    .await
-                    .unwrap(),
-                "session/events" => {
-                    assert_eq!(
-                        m["args"]["request"]["address"]["sessionId"],
-                        "native-action"
-                    );
-                    ws.send(reply(json!({"records":[],"hasMore":false})))
-                        .await
-                        .unwrap();
-                }
-                "session/follow" => stream = m["streamId"].clone(),
-                "session/prompt" => {
-                    tx.send(m["args"]["request"].clone()).unwrap();
-                    ws.send(reply(json!({"ok":true}))).await.unwrap();
-                    for event in [
-                        json!({"type":"assistant/message","message":{"content":"模拟回执"}}),
-                        json!({"type":"turn/end"}),
-                    ] {
-                        ws.send(frame(json!({"type":"stream-item","streamId":stream,"value":{"type":"event","event":event}}))).await.unwrap();
-                    }
-                }
-                endpoint => panic!("unexpected write or endpoint {endpoint}"),
-            }
-        }
-    });
-    let send = |text: &str| {
-        server::handle_master_message(
-            st.clone(),
-            MasterMessageInput {
-                content: text.into(),
-                source: "desktop",
-                repo_root: None,
-                force_dispatch: false,
-                dsh_options: None,
-                worker: None,
-            },
-        )
-    };
+    let spaces = json!([
+        {"workspaceId":"ws-c","title":"ChaoBot","path":root},
+        {"workspaceId":"ws-other","title":"other","path":other}
+    ]);
+    let sessions = json!([
+        {"sessionId":"native-other","title":"触发远程 GitHub Action","cwd":other},
+        {"sessionId":"native-potato","title":"Potato model command","cwd":root},
+        {"sessionId":"native-action","title":"触发远程 GitHub Action","cwd":root}
+    ]);
+    let (mut writes, worker) = resume_bridge(
+        &st,
+        spaces,
+        Arc::new(tokio::sync::RwLock::new(sessions)),
+        "native-action",
+    ).await;
+    let send = |text: &str| desktop_message(&st, text);
     let ask = "把触发远程那个会话续上，让他汇报下仓库最近有哪些改动";
     assert!(
         send(ask).await.dispatched_task_id().is_none(),

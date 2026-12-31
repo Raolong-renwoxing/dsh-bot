@@ -1,6 +1,7 @@
 //! Bind a tool request to user-provided evidence and the current DSH connection.
 //! This module never initiates a natural-language action or chooses a default.
 use super::*;
+use crate::backend::models::PersistedState;
 
 impl Focus {
     pub(super) fn workspace(w: &DshWorkspaceInfo) -> Self {
@@ -49,15 +50,45 @@ pub(crate) struct Targets {
     task_status: Option<Value>,
 }
 
-// A literal reference in the user's instruction can corroborate a model's
-// native resume call. Tool reads, defaults and the task body cannot supply it.
+// A split instruction must start with an explicit title. Only the host's
+// matching read can carry that reference across one turn.
+#[derive(Clone)]
+enum ResumeKind {
+    Named,
+    Question,
+    Reply { user_id: String },
+}
+
 #[derive(Clone)]
 struct ResumeRef {
     hint: String,
     body: String,
+    kind: ResumeKind,
 }
 
 impl ResumeRef {
+    fn question(text: &str) -> Option<Self> {
+        let text = text.strip_prefix('请').unwrap_or(text).trim_start();
+        let name = ["续跑", "续接", "继续"]
+            .iter()
+            .find_map(|verb| text.strip_prefix(verb))?
+            .trim();
+        let name = name.strip_suffix("会话").unwrap_or(name).trim_end();
+        let title = [('“', '”'), ('「', '」'), ('『', '』'), ('"', '"')]
+            .into_iter()
+            .find_map(|(open, close)| name.strip_prefix(open)?.strip_suffix(close))?
+            .trim();
+        if title.is_empty() || title.contains(['“', '”', '「', '」', '『', '』', '"', '\n'])
+        {
+            return None;
+        }
+        Some(Self {
+            hint: title.to_ascii_lowercase(),
+            body: String::new(),
+            kind: ResumeKind::Question,
+        })
+    }
+
     fn parse(text: &str, selected: Option<&DshWorkspaceInfo>) -> Option<Self> {
         let (head, body) = text.split_once(['，', ',', '：', '\n'])?;
         let normalized = normalize_workspace_key(head);
@@ -102,19 +133,69 @@ impl ResumeRef {
         Some(Self {
             hint: hint.into(),
             body: body.trim().into(),
+            kind: ResumeKind::Named,
         })
     }
 
     fn matches(&self, s: &DshSessionSummary, scoped: bool) -> bool {
+        if s.is_subagent || s.id.is_empty() {
+            return false;
+        }
         let title = s.title.trim().to_ascii_lowercase();
-        !s.is_subagent
-            && !s.id.is_empty()
-            && (s.id.eq_ignore_ascii_case(&self.hint)
-                || title == self.hint
-                || (scoped
-                    && self.hint.chars().count() >= 2
-                    && contains_workspace_token(&title, &self.hint)))
+        if !matches!(self.kind, ResumeKind::Named) {
+            return title == self.hint;
+        }
+        s.id.eq_ignore_ascii_case(&self.hint)
+            || title == self.hint
+            || scoped
+                && self.hint.chars().count() >= 2
+                && contains_workspace_token(&title, &self.hint)
     }
+
+    fn unique_idle<'a>(
+        &self,
+        focus: &Focus,
+        spaces: &[DshWorkspaceInfo],
+        sessions: &'a [DshSessionSummary],
+    ) -> Option<&'a DshSessionSummary> {
+        let sid = focus.session.as_deref()?;
+        let ws = match_workspace(spaces, &focus.workspace).filter(|w| focus.matches(w))?;
+        // Count busy matches too. Neither a same-title replacement nor a
+        // duplicate id with a different title can stand in for the original.
+        let mut found = sessions
+            .iter()
+            .filter(|s| s.id == sid || session_in_workspace(s, ws) && self.matches(s, true));
+        let s = found.next()?;
+        (found.next().is_none()
+            && s.id == sid
+            && !s.active
+            && session_in_workspace(s, ws)
+            && self.matches(s, true))
+        .then_some(s)
+    }
+}
+
+fn has_dispatch_verb(text: &str) -> bool {
+    ["新建", "创建", "新开", "换一个", "继续", "续接", "续跑"]
+        .iter()
+        .any(|verb| text.contains(verb))
+}
+
+fn previous_question<'a>(
+    state: &'a PersistedState,
+    scope: &'a str,
+    user_id: &str,
+) -> Option<&'a ResumeQuestion> {
+    let mut recent = state.recent_master(scope);
+    let user = recent.next()?;
+    if user.id != user_id || user.role != "user" {
+        return None;
+    }
+    let reply = recent.next()?;
+    if reply.role != "assistant" || reply.error_card.is_some() {
+        return None;
+    }
+    reply.steps.as_ref()?.last()?.resume_question.as_deref()
 }
 
 fn mentions(text: &str, w: &DshWorkspaceInfo) -> bool {
@@ -143,7 +224,7 @@ fn without_workspace(text: &str, w: &DshWorkspaceInfo) -> String {
 }
 
 impl Targets {
-    pub(super) async fn load(st: &BackendState, text: &str) -> Self {
+    pub(super) async fn load(st: &BackendState, text: &str, user_id: &str) -> Self {
         let mut connection = st.dsh_bridge.connection().await.map(|c| c.id);
         let (spaces, sessions) = match live_workspaces(st).await {
             Ok(pair) => pair,
@@ -160,7 +241,11 @@ impl Targets {
             .split(['，', ',', '。', '\n'])
             .next()
             .unwrap_or(&lower);
-        let mut named = spaces.iter().filter(|w| mentions(&lower, w));
+        let question = ResumeRef::question(text);
+        // A workspace name inside a quoted title is part of the title.
+        let mut named = spaces
+            .iter()
+            .filter(|w| question.is_none() && mentions(&lower, w));
         let selected = named.next();
         let mut ambiguous =
             named.next().is_some() || selected.is_some_and(|w| !mentions(subject, w));
@@ -185,7 +270,8 @@ impl Targets {
             }
         }
         let head = text.split(['，', ',', '：', '\n']).next().unwrap_or(text);
-        let resume_ref = ResumeRef::parse(text, selected).filter(|_| !routing::non_execution(head));
+        let mut resume_ref = question
+            .or_else(|| ResumeRef::parse(text, selected).filter(|_| !routing::non_execution(head)));
         let scoped = selected.or_else(|| old.and_then(|f| spaces.iter().find(|w| f.matches(w))));
         let mut matching = sessions.iter().filter(|s| {
             if let Some(reference) = &resume_ref {
@@ -233,13 +319,33 @@ impl Targets {
         {
             next = None;
         }
+        let named = selected.is_some();
+        let session_named = session.is_some();
+        if !named && !session_named && resume_ref.is_none() && !has_dispatch_verb(text) {
+            if let Some(q) = previous_question(&state, &key, user_id) {
+                let reference = ResumeRef {
+                    hint: q.title.to_ascii_lowercase(),
+                    body: text.into(),
+                    kind: ResumeKind::Reply {
+                        user_id: user_id.into(),
+                    },
+                };
+                if connection != Some(q.connection)
+                    || next.as_ref() != Some(&q.focus)
+                    || reference
+                        .unique_idle(&q.focus, &spaces, &sessions)
+                        .is_none()
+                {
+                    next = None;
+                }
+                resume_ref = Some(reference);
+            }
+        }
         let task_status = next.as_ref().and_then(|f| f.task.as_ref())
             .filter(|id| state.master_scopes.get(*id)==Some(&key))
             .and_then(|id| state.tasks.iter().find(|t| &t.id==id && !t.archived))
             .map(|t|json!({"id":t.id,"status":t.status,"review_required":t.needs_review,
                 "updated":t.updated_at,"summary":t.last_output_preview.chars().take(240).collect::<String>()}));
-        let named = selected.is_some();
-        let session_named = session.is_some();
         Self {
             next,
             connection,
@@ -251,6 +357,42 @@ impl Targets {
             resume_ref,
             task_status,
         }
+    }
+
+    pub(in crate::backend) fn needs_instruction(&self) -> bool {
+        matches!(
+            self.resume_ref.as_ref().map(|r| &r.kind),
+            Some(ResumeKind::Question)
+        )
+    }
+
+    pub(super) fn answering(&self) -> bool {
+        matches!(
+            self.resume_ref.as_ref().map(|r| &r.kind),
+            Some(ResumeKind::Reply { .. })
+        )
+    }
+
+    pub(super) async fn resume_question(
+        &self,
+        st: &BackendState,
+        read: Option<Focus>,
+    ) -> Result<ResumeQuestion, String> {
+        let invalid = "未能核实唯一且空闲的目标会话，请提供完整标题或会话 ID。";
+        let focus = read
+            .filter(|f| self.next.as_ref() == Some(f))
+            .ok_or(invalid)?;
+        let session = self
+            .resume_ref
+            .as_ref()
+            .and_then(|r| r.unique_idle(&focus, &self.spaces, &self.sessions))
+            .ok_or(invalid)?;
+        let (_, connection) = self.verify(st).await?;
+        Ok(ResumeQuestion {
+            focus,
+            title: session.title.clone(),
+            connection,
+        })
     }
 
     pub(super) fn prompt(&self) -> String {
@@ -267,6 +409,8 @@ impl Targets {
             .collect::<Vec<_>>();
         json!({"connected":self.connection.is_some(),"workspaces_id_name_path":spaces,
             "sessions_id_title_directory_running":sessions,"focus":self.next,"current_task":self.task_status,"ambiguous":self.ambiguous,
+            "needs_resume_instruction":self.needs_instruction(),
+            "answering_resume_question":self.answering(),
             "resume_user_instruction":self.resume_ref.as_ref().map(|r| &r.body)}).to_string()
     }
 
@@ -284,24 +428,43 @@ impl Targets {
             return Err("未执行。目标不唯一或相互冲突，请提供完整路径或会话 ID。".into());
         }
         if self.resume_ref.is_some() {
-            if !self.session_named || self.next.is_none() {
+            if (!self.session_named && !self.answering()) || self.next.is_none() {
                 return Err(
                     "没有在当前工作区找到唯一匹配的可用会话。请提供完整标题或会话 ID。".into(),
                 );
+            }
+            if self.needs_instruction() {
+                return Err("尚未提供续跑指令，请说明要让该会话继续做什么。".into());
             }
             if name != "dsh_dispatch_or_resume" || args["mode"] != "resume" {
                 return Err("本轮只允许续接指定会话，未新建或修改会话。".into());
             }
         }
         let f = self.next.as_ref().ok_or(reject)?;
+        if self.answering() {
+            // "问问他最擅长什么" is a request to relay a question even though
+            // the ordinary read-only heuristic treats a final 么 as a question.
+            let relay = ["问问", "问一下", "帮我问", "请问问", "让他回答", "让它回答"]
+                .iter()
+                .any(|p| text.starts_with(p));
+            if args["workspace"] != f.workspace
+                || args["prompt"] != text
+                || routing::denied(text)
+                || (routing::non_execution(text) && !relay)
+                || !matches!(assess_input(text), RiskAssessment::Routine)
+                || !routing::options(args).is_empty()
+                || args["deliver_files_to_wecom"] == true
+            {
+                return Err(reject.into());
+            }
+        }
         let w = match_workspace(&self.spaces, args["workspace"].as_str().ok_or(reject)?)
             .filter(|w| f.matches(w))
             .ok_or("目标与当前对话不一致或存在同名目录。请提供完整路径。")?;
         let config = name == "dsh_configure_session";
         let mut directive = without_workspace(text, w);
-        // Settings change at once. A dispatch still waits for the user's confirmation.
-        if config && routing::non_execution(text)
-            || !config && routing::declined(text, &directive)
+        // Refusing a dispatch is distinct from giving limits inside a task.
+        if config && routing::non_execution(text) || !config && routing::declined(text, &directive)
         {
             return Err(reject.into());
         }
@@ -424,9 +587,7 @@ impl Targets {
             // add options, delivery or change an explicitly requested mode.
             if prompt == text
                 && self.resume_ref.is_none()
-                && !["新建", "创建", "新开", "换一个", "继续", "续接", "续跑"]
-                    .iter()
-                    .any(|s| text.contains(s))
+                && !has_dispatch_verb(text)
                 && routing::options(args).is_empty()
                 && args["deliver_files_to_wecom"] != true
                 && matches!(assess_input(text), RiskAssessment::Routine)
@@ -529,13 +690,17 @@ impl Targets {
             // A read on an earlier tool round may have taken several seconds.
             let (spaces, sessions) = live_workspaces(st).await?;
             let changed = "会话列表已变化，未续接。请重新确认会话 ID。";
-            let ws = spaces.iter().find(|w| f.matches(w)).ok_or(changed)?;
-            let mut found = sessions
-                .iter()
-                .filter(|s| session_in_workspace(s, ws) && reference.matches(s, true));
-            let current = found.next().ok_or(changed)?;
-            if found.next().is_some() || current.active || Some(&current.id) != f.session.as_ref() {
-                return Err(changed.into());
+            reference
+                .unique_idle(f, &spaces, &sessions)
+                .ok_or(changed)?;
+            if let ResumeKind::Reply { user_id } = &reference.kind {
+                let state = st.state.read().await;
+                let key = routing::scope();
+                if state.focus.get(&key) != Some(f)
+                    || previous_question(&state, &key, user_id).is_none()
+                {
+                    return Err(changed.into());
+                }
             }
         }
         let live = st

@@ -218,8 +218,9 @@ async function verifyCore() {
     assert.equal(boot.tasks.length, 1);
     assert.ok(!boot.tasks[0].diffPatch);
     assert.deepEqual(boot.deferredDiffIds, ["dsh"]);
-    assert.equal((await json("tasks/dsh/diff")).diffPatch, "+fixture");
-    assert.equal((await get("tasks/codex/diff")).status, 404);
+    for (const removed of ["tasks/dsh/diff", "tasks/codex/diff", "dsh/options", "dsh/sessions/s-1/transcript"]) {
+      assert.equal((await get(removed)).status, 404);
+    }
     for (let i = 0; i < 2; i++) {
       const ws = new WebSocket("ws://" + host + ":" + port + "/ws/events?history=recent");
       try {
