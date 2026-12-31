@@ -548,6 +548,9 @@ async fn transient_read_error_then_queue_and_linked_child_settlement() {
     let mut queued = sample(0);
     queued["queue"] = json!([{"rpcId":"chaobot-original","placement":"queued"}]);
     rpc(&mut ws, "session/state", queued).await;
+    let queued_task = wait(&st, |t| t.status == TaskStatus::Queued).await;
+    assert_eq!(queued_task.display_state().code, "dsh_queued");
+    assert_eq!(queued_task.display_state().label, "DSH 排队中");
     let mut events = history("chaobot-original", "old work");
     events[9] = json!({"type":"subagent/catalog","data":{"childId":"child","mode":"continuable"}});
     events.extend([
@@ -701,11 +704,25 @@ async fn nullable_json_fields_and_recovered_tool_error_still_verify() {
     let mut events = history("chaobot-original", "old work");
     events[2]["data"]["source"]["rpcId"] = Value::Null;
     events[5]["data"]["message"]["isError"] = json!(true);
-    events[5]["data"]["error"] = Value::Null;
+    events[5]["data"]["error"] = json!({"name":"McpToolError","code":"MCP_SERVER_UNAVAILABLE"});
     events[8]["data"]["error"] = Value::Null;
     events[9]["data"]["interrupted"] = json!(false);
     verify_pages(&mut ws, &st, &events).await;
     assert_done(&st, &mut ws).await;
+    let tail = disk(&st).tasks[0]
+        .terminal_tail
+        .as_deref()
+        .unwrap_or_default()
+        .join("\n");
+    assert!(tail.contains("MCP_SERVER_UNAVAILABLE") && tail.contains("已恢复报错 1 条"), "{tail}");
+}
+
+#[tokio::test]
+async fn tool_error_object_with_is_error_false_is_rejected_as_inconsistent() {
+    let mut events = history("chaobot-original", "old work");
+    events[5]["data"]["message"]["isError"] = json!(false);
+    events[5]["data"]["error"] = json!({"name":"McpToolError","code":"MCP_SERVER_UNAVAILABLE"});
+    expect_review(events, "工具执行报错或回执不一致").await;
 }
 
 #[tokio::test]
@@ -735,4 +752,53 @@ async fn ready_empty_home_and_windows_path_casing_do_not_break_reconciliation() 
     rpc(&mut ws, "session/events", page(&events, 0, 6)).await;
     rpc(&mut ws, "session/state", idle).await;
     assert_done(&st, &mut ws).await;
+}
+
+#[tokio::test]
+async fn prepare_dsh_request_emits_awaiting_ack_and_accepts_real_harness_notices() {
+    let st = seed("running").await;
+    let mut rx = st.events_tx.subscribe();
+    st.prepare_dsh_request(
+        "t-1",
+        "original",
+        SID,
+        &crate::backend::dsh_bridge::Connection {
+            id: 1,
+            home: HOME.into(),
+        },
+        "chaobot-original",
+    )
+    .await
+    .unwrap();
+    let ev = timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev {
+        crate::backend::models::WsServerEvent::TaskUpdated { task } => {
+            assert_eq!(task.display_state().code, "awaiting_ack");
+            assert_eq!(task.display_state().label, "已提交 · 等待 DSH 确认");
+        }
+        other => panic!("expected TaskUpdated(awaiting_ack), got {other:?}"),
+    }
+
+    // Real event shape captured from DSH Desktop session-ab5a2d8d-e7f1-4696-aef0-256e4560facd.
+    let st = reopen(st).await;
+    let mut ws = connect(&st, HOME).await;
+    let events = vec![
+        json!({"type":"turn/start","data":{"turn":1}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"user","rpcId":"chaobot-original"},"content":[{"type":"text","text":"old work"}]}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"runtime-context","form":"snapshot"},"content":[{"type":"text","text":"<system-reminder>cwd</system-reminder>"}]}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"skill-catalog","form":"catalog"},"content":[{"type":"text","text":"<system-reminder>skills</system-reminder>"}]}}),
+        json!({"type":"user/message","surfaceOp":"append","data":{"source":{"kind":"time-context","form":"snapshot"},"content":[{"type":"text","text":"<system-reminder>time</system-reminder>"}]}}),
+        json!({"type":"assistant/message","surfaceOp":"append","data":{"turn":1,"step":1,"interrupted":false,"message":{"content":[{"type":"reasoning","text":"ok"},{"type":"text","text":"就绪"}]}}}),
+        json!({"type":"turn/end","data":{"turn":1,"reason":{"kind":"completed"}}}),
+    ];
+    verify_pages(&mut ws, &st, &events).await;
+    let task = wait(&st, |t| t.status == TaskStatus::Completed).await;
+    let proof = task.dsh_receipt.as_ref().unwrap().proof.as_ref().unwrap();
+    assert_eq!(proof.first_turn, 1);
+    assert_eq!(proof.final_turn, 1);
+    assert_eq!(proof.tool_results, 0);
+    assert_eq!(disk(&st).messages["t-1"].last().unwrap().content, "就绪");
 }

@@ -1,6 +1,7 @@
 //! Fault injection uses temporary state, loopback providers and harmless marker files only.
 use super::*;
 use crate::backend::models::{ApprovalExecution, PersistedState, TaskStatus, WorkerTask};
+use crate::backend::routing;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -1090,4 +1091,837 @@ async fn non_chaobot_session_message_is_rejected_and_does_not_touch_master() {
         disk(&st).messages.get("chaobot").map_or(0, Vec::len),
         master_before
     );
+}
+
+#[tokio::test]
+async fn natural_language_resume_proposes_confirmation_and_keeps_safety_guards() {
+    let st = fixture().await;
+    let ws_dir = st.data_dir.join("repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_path = ws_dir.to_string_lossy().to_string();
+
+    let addr = serve(
+        Router::new()
+            .route("/bridge", get(server::ws_dsh_bridge))
+            .with_state(st.clone()),
+    )
+    .await;
+    let mut events = st.dsh_bridge.subscribe();
+    let (mut socket, _) = connect_async(format!("ws://{addr}/bridge")).await.unwrap();
+    socket
+        .send(frame(json!({"type": "hello", "clientId": "test", "hostHome": ws_path})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    socket
+        .send(frame(json!({
+            "type": "stream-item",
+            "streamId": "$workspaces",
+            "value": {"type": "baseline", "value": {"items": [
+                {"id": "ws-1", "name": "repo", "path": ws_path, "sessionIds": ["s-1"]}
+            ], "archivedSessionIds": []}}
+        })))
+        .await
+        .unwrap();
+
+    let mock_sessions = ws_path.clone();
+    let mock = tokio::spawn(async move {
+        while let Some(Ok(msg)) = socket.next().await {
+            let Ok(v) = serde_json::from_str::<Value>(msg.to_text().unwrap_or("")) else {
+                continue;
+            };
+            if v["endpoint"] == "session/list" {
+                socket
+                    .send(frame(json!({
+                        "type": "rpc-result", "id": v["id"], "ok": true,
+                        "value": {"items": [{
+                            "sessionId": "s-1",
+                            "cwd": mock_sessions,
+                            "running": false,
+                            "projections": {"values": {"title": "缓存层单测"}}
+                        }]}
+                    })))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let scope = "master/paired/[\"bot\",\"alice\"]".to_string();
+    st.commit(|s, _| {
+        let mut task = legacy_task("t-prev", "completed", &st.data_dir);
+        task.repo_root = ws_path.clone();
+        task.working_dir = ws_path.clone();
+        task.native_session_id = Some("s-1".into());
+        s.tasks.push(task);
+        s.master_scopes.insert("t-prev".into(), scope.clone());
+        s.focus.insert(
+            scope.clone(),
+            routing::Focus {
+                workspace: "ws-1".into(),
+                path: ws_path.clone(),
+                session: Some("s-1".into()),
+                task: Some("t-prev".into()),
+            },
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    routing::CONVERSATION
+        .scope(scope.clone(), async {
+            let prompt = "让刚才那个会话继续完成测试";
+            let targets = server::Targets::load(&st, prompt, "u-1").await;
+            let args = json!({
+                "mode": "resume",
+                "workspace": "ws-1",
+                "session": "s-1",
+                "confidence": 0.96,
+                "prompt": prompt
+            });
+            let out = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "dsh_dispatch_or_resume",
+                &args,
+                Some((&targets, prompt)),
+            )
+            .await;
+            assert_eq!(out.status, "pending", "{}", out.text);
+            assert!(out.text.contains("尚未派单") && out.text.contains("续接会话 s-1"), "{}", out.text);
+            assert!(out.dispatched_task_id.is_none());
+
+            // In-task safety constraints in a later clause must still propose confirmation.
+            let constrained = "让刚才那个会话继续回复两个字：已续接。不要调用任何工具，不要修改任何文件。";
+            let targets = server::Targets::load(&st, constrained, "u-1b").await;
+            let c_args = json!({
+                "mode": "resume",
+                "workspace": "ws-1",
+                "session": "s-1",
+                "confidence": 0.96,
+                "prompt": constrained
+            });
+            let out = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "dsh_dispatch_or_resume",
+                &c_args,
+                Some((&targets, constrained)),
+            )
+            .await;
+            assert_eq!(out.status, "pending", "{}", out.text);
+            assert!(out.dispatched_task_id.is_none());
+
+            // Safety guards must still block negation, questions, and high-risk commands.
+            for rejected in [
+                "让刚才那个会话不要继续测试",
+                "让刚才那个会话继续吗？",
+                "让刚才那个会话继续执行 git push",
+            ] {
+                let targets = server::Targets::load(&st, rejected, "u-2").await;
+                let bad_args = json!({
+                    "mode": "resume",
+                    "workspace": "ws-1",
+                    "session": "s-1",
+                    "confidence": 0.96,
+                    "prompt": rejected
+                });
+                let out = server::execute_supervisor_tool(
+                    &st,
+                    "wecom",
+                    "dsh_dispatch_or_resume",
+                    &bad_args,
+                    Some((&targets, rejected)),
+                )
+                .await;
+                if rejected.contains("git push") {
+                    assert_eq!(out.status, "blocked", "{rejected}: {}", out.text);
+                } else {
+                    assert_eq!(out.status, "error", "{rejected}: {}", out.text);
+                }
+                assert!(out.dispatched_task_id.is_none());
+            }
+        })
+        .await;
+
+    mock.abort();
+}
+
+#[tokio::test]
+async fn list_tasks_and_stop_task_enforce_scope_and_reconciling_safety() {
+    let st = fixture().await;
+    let alice = "master/paired/[\"bot\",\"alice\"]".to_string();
+    let bob = "master/paired/[\"bot\",\"bob\"]".to_string();
+    let mut rec_attempt = String::new();
+    let mut bob_attempt = String::new();
+    st.commit(|s, _| {
+        let mut waiting = legacy_task("t-wait", "running", &st.data_dir);
+        waiting.attempt_id = "att-wait".into();
+        waiting.dsh_receipt = None;
+        s.tasks.push(waiting);
+        s.master_scopes.insert("t-wait".into(), alice.clone());
+
+        let mut reconciling = legacy_task("t-3", "running", &st.data_dir);
+        reconciling.attempt_id = "att-rec".into();
+        rec_attempt = reconciling.attempt_id.clone();
+        reconciling.dsh_receipt = Some(crate::backend::models::DshReceipt {
+            session_id: "session-t-3".into(),
+            request_id: format!("chaobot-{}", reconciling.attempt_id),
+            host_home: st.data_dir.to_string_lossy().to_string(),
+            submitted_at_ms: 0,
+            bridge_generation: None,
+            accepted: false,
+            reconciling: true,
+            proof: None,
+        });
+        s.tasks.push(reconciling);
+        s.master_scopes.insert("t-3".into(), alice.clone());
+
+        let mut bobs = legacy_task("t-99", "running", &st.data_dir);
+        bobs.attempt_id = "att-bob".into();
+        bob_attempt = bobs.attempt_id.clone();
+        s.tasks.push(bobs);
+        s.master_scopes.insert("t-99".into(), bob.clone());
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    routing::CONVERSATION
+        .scope(alice.clone(), async {
+            let list = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_list_tasks",
+                &json!({}),
+                None,
+            )
+            .await;
+            assert_eq!(list.status, "done");
+            assert!(
+                list.text.contains("t-wait")
+                    && list.text.contains("att-wait")
+                    && list.text.contains("本机已登记 · 等待受理"),
+                "{}",
+                list.text
+            );
+            assert!(
+                list.text.contains("t-3")
+                    && list.text.contains("att-rec")
+                    && list.text.contains("正在核对 DSH 回执"),
+                "{}",
+                list.text
+            );
+            assert!(!list.text.contains("t-99"), "must not leak another chat's task: {}", list.text);
+
+            let dummy = server::Targets::load(&st, "取消", "u-1").await;
+            let cross = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-99", "attempt_id": bob_attempt}),
+                Some((&dummy, "取消 t-99")),
+            )
+            .await;
+            assert_eq!(cross.status, "error");
+
+            let missing_attempt = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-3"}),
+                Some((&dummy, "取消 t-3")),
+            )
+            .await;
+            assert_eq!(missing_attempt.status, "error");
+
+            let negated = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-3", "attempt_id": rec_attempt}),
+                Some((&dummy, "不要取消 t-3")),
+            )
+            .await;
+            assert_eq!(negated.status, "error");
+
+            let stopped = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-3", "attempt_id": rec_attempt}),
+                Some((&dummy, "取消 t-3")),
+            )
+            .await;
+            assert_eq!(stopped.status, "done", "{}", stopped.text);
+            assert!(
+                stopped.text.contains("任务正在对账中，未强制取消远端 DSH"),
+                "{}",
+                stopped.text
+            );
+        })
+        .await;
+
+    let state = disk(&st);
+    let rec = state.tasks.iter().find(|t| t.id == "t-3").unwrap();
+    assert_eq!(rec.status, TaskStatus::Cancelled);
+    assert!(rec.needs_review);
+    assert!(!rec.reconciling());
+    assert!(state.messages["chaobot"]
+        .iter()
+        .any(|m| m.content.contains("已停止 `t-3`") && m.content.contains("att-rec")));
+    assert!(state.mobile_outbox.contains_key("t-3:att-rec"));
+}
+
+async fn connect_cancel_bridge(
+    st: &Arc<BackendState>,
+    home: &str,
+) -> (tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, u64)
+{
+    let addr = serve(
+        Router::new()
+            .route("/bridge", get(server::ws_dsh_bridge))
+            .with_state(st.clone()),
+    )
+    .await;
+    let mut events = st.dsh_bridge.subscribe();
+    let (mut socket, _) = connect_async(format!("ws://{addr}/bridge")).await.unwrap();
+    socket
+        .send(frame(json!({"type": "hello", "clientId": "test", "hostHome": home})))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let conn = st.dsh_bridge.connection().await.unwrap();
+    (socket, conn.id)
+}
+
+#[tokio::test]
+async fn cancel_rejects_wrong_task_id_stale_attempt_and_ambiguous_target() {
+    let st = fixture().await;
+    let home = st.data_dir.to_string_lossy().to_string();
+    let (mut ws, conn_id) = connect_cancel_bridge(&st, &home).await;
+    let scope = "master/paired/[\"bot\",\"alice\"]".to_string();
+    st.commit(|s, _| {
+        for (id, attempt, sid) in [("t-1", "att-1-new", "s-1"), ("t-2", "att-2", "s-2")] {
+            let mut t = legacy_task(id, "running", &st.data_dir);
+            t.attempt_id = attempt.into();
+            t.native_session_id = Some(sid.into());
+            t.dsh_receipt = Some(crate::backend::models::DshReceipt {
+                session_id: sid.into(),
+                request_id: format!("chaobot-{attempt}"),
+                host_home: home.clone(),
+                submitted_at_ms: 0,
+                bridge_generation: Some(conn_id),
+                accepted: true,
+                reconciling: false,
+                proof: None,
+            });
+            s.tasks.push(t);
+            s.master_scopes.insert(id.into(), scope.clone());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    routing::CONVERSATION
+        .scope(scope.clone(), async {
+            let targets = server::Targets::load(&st, "取消 t-1", "u-1").await;
+            // Wrong task ID: user named t-1, tool targeted t-2.
+            let wrong = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-2", "attempt_id": "att-2"}),
+                Some((&targets, "取消 t-1")),
+            )
+            .await;
+            assert_eq!(wrong.status, "error");
+            assert!(wrong.text.contains("t-1") && wrong.text.contains("t-2"), "{}", wrong.text);
+
+            // Multiple task IDs in one turn must be rejected.
+            let multi = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-1", "attempt_id": "att-1-new"}),
+                Some((&targets, "取消 t-1 和 t-2")),
+            )
+            .await;
+            assert_eq!(multi.status, "error");
+
+            // No explicit ID and two active tasks without focus must be rejected.
+            let ambig = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-1", "attempt_id": "att-1-new"}),
+                Some((&targets, "取消刚才那个任务")),
+            )
+            .await;
+            assert_eq!(ambig.status, "error");
+
+            // Stale attempt ID after switching rounds on the same session must be rejected.
+            let stale = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-1", "attempt_id": "att-1-old"}),
+                Some((&targets, "取消 t-1")),
+            )
+            .await;
+            assert_eq!(stale.status, "error");
+            assert!(stale.text.contains("轮次"), "{}", stale.text);
+        })
+        .await;
+
+    // Zero remote cancel RPCs sent and both active tasks remain untouched.
+    while let Ok(Some(Ok(msg))) = timeout(Duration::from_millis(120), ws.next()).await {
+        if let Ok(v) = serde_json::from_str::<Value>(msg.to_text().unwrap_or("")) {
+            assert_ne!(v["endpoint"], "session/cancel", "unexpected cancel RPC: {v}");
+        }
+    }
+    let state = disk(&st);
+    assert!(state.tasks.iter().all(|t| t.status == TaskStatus::Running && !t.needs_review));
+}
+
+#[tokio::test]
+async fn cancel_without_ack_or_with_same_session_conflict_stops_local_only() {
+    let st = fixture().await;
+    let home = st.data_dir.to_string_lossy().to_string();
+    let (mut ws, conn_id) = connect_cancel_bridge(&st, &home).await;
+    let scope = "master/paired/[\"bot\",\"alice\"]".to_string();
+    st.commit(|s, _| {
+        // Task 1: submitted on live bridge, never received DSH acceptance ack.
+        let mut unacked = legacy_task("t-10", "running", &st.data_dir);
+        unacked.attempt_id = "att-10".into();
+        unacked.native_session_id = Some("s-unacked".into());
+        unacked.dsh_receipt = Some(crate::backend::models::DshReceipt {
+            session_id: "s-unacked".into(),
+            request_id: "chaobot-att-10".into(),
+            host_home: home.clone(),
+            submitted_at_ms: 0,
+            bridge_generation: Some(conn_id),
+            accepted: false,
+            reconciling: false,
+            proof: None,
+        });
+        s.tasks.push(unacked);
+        s.master_scopes.insert("t-10".into(), scope.clone());
+
+        // Task 2 & Task 3 share the same DSH session (e.g. switched turn/record).
+        let mut active = legacy_task("t-11", "running", &st.data_dir);
+        active.attempt_id = "att-11".into();
+        active.native_session_id = Some("s-shared".into());
+        active.dsh_receipt = Some(crate::backend::models::DshReceipt {
+            session_id: "s-shared".into(),
+            request_id: "chaobot-att-11".into(),
+            host_home: home.clone(),
+            submitted_at_ms: 0,
+            bridge_generation: Some(conn_id),
+            accepted: true,
+            reconciling: false,
+            proof: None,
+        });
+        s.tasks.push(active);
+        s.master_scopes.insert("t-11".into(), scope.clone());
+
+        let mut sibling = legacy_task("t-12", "failed", &st.data_dir);
+        sibling.attempt_id = "att-12".into();
+        sibling.native_session_id = Some("s-shared".into());
+        sibling.needs_review = true;
+        s.tasks.push(sibling);
+        s.master_scopes.insert("t-12".into(), scope.clone());
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    routing::CONVERSATION
+        .scope(scope.clone(), async {
+            let targets = server::Targets::load(&st, "取消 t-10", "u-1").await;
+            let unacked_res = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-10", "attempt_id": "att-10"}),
+                Some((&targets, "取消 t-10")),
+            )
+            .await;
+            assert_eq!(unacked_res.status, "done", "{}", unacked_res.text);
+            assert!(unacked_res.text.contains("未收到 DSH 受理回执"), "{}", unacked_res.text);
+
+            let shared_res = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-11", "attempt_id": "att-11"}),
+                Some((&targets, "取消 t-11")),
+            )
+            .await;
+            assert_eq!(shared_res.status, "done", "{}", shared_res.text);
+            assert!(shared_res.text.contains("同一会话已有其他"), "{}", shared_res.text);
+        })
+        .await;
+
+    // Neither case may transmit session/cancel to DSH.
+    while let Ok(Some(Ok(msg))) = timeout(Duration::from_millis(120), ws.next()).await {
+        if let Ok(v) = serde_json::from_str::<Value>(msg.to_text().unwrap_or("")) {
+            assert_ne!(v["endpoint"], "session/cancel", "unexpected cancel RPC: {v}");
+        }
+    }
+    let state = disk(&st);
+    for id in ["t-10", "t-11"] {
+        let t = state.tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(t.status, TaskStatus::Cancelled);
+        assert!(t.needs_review);
+        assert_eq!(t.display_state().code, "needs_review");
+    }
+}
+
+#[tokio::test]
+async fn cancel_degrades_to_local_only_when_dsh_lacks_fenced_cancel() {
+    let st = fixture().await;
+    let home = st.data_dir.to_string_lossy().to_string();
+    let (mut ws, conn_id) = connect_cancel_bridge(&st, &home).await;
+    let scope = "master/paired/[\"bot\",\"alice\"]".to_string();
+    st.commit(|s, _| {
+        let mut t = legacy_task("t-20", "running", &st.data_dir);
+        t.attempt_id = "att-20".into();
+        t.native_session_id = Some("s-live".into());
+        t.dsh_receipt = Some(crate::backend::models::DshReceipt {
+            session_id: "s-live".into(),
+            request_id: "chaobot-att-20".into(),
+            host_home: home.clone(),
+            submitted_at_ms: 0,
+            bridge_generation: Some(conn_id),
+            accepted: true,
+            reconciling: false,
+            proof: None,
+        });
+        s.tasks.push(t);
+        s.master_scopes.insert("t-20".into(), scope.clone());
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    routing::CONVERSATION
+        .scope(scope.clone(), async {
+            let targets = server::Targets::load(&st, "取消 t-20", "u-1").await;
+            let out = server::execute_supervisor_tool(
+                &st,
+                "wecom",
+                "chaobot_stop_task",
+                &json!({"task_id": "t-20", "attempt_id": "att-20"}),
+                Some((&targets, "取消 t-20")),
+            )
+            .await;
+            assert_eq!(out.status, "done", "{}", out.text);
+            assert!(
+                out.text.contains("session/cancel") && out.text.contains("远端状态未知"),
+                "{}",
+                out.text
+            );
+        })
+        .await;
+
+    while let Ok(Some(Ok(msg))) = timeout(Duration::from_millis(120), ws.next()).await {
+        if let Ok(v) = serde_json::from_str::<Value>(msg.to_text().unwrap_or("")) {
+            assert_ne!(v["endpoint"], "session/cancel", "must not send blind cancel RPC: {v}");
+        }
+    }
+    let state = disk(&st);
+    let t = state.tasks.iter().find(|t| t.id == "t-20").unwrap();
+    assert_eq!(t.status, TaskStatus::Cancelled);
+    assert!(t.needs_review);
+    assert_eq!(t.display_state().label, "送达/结果待核对");
+    assert!(state.messages["chaobot"]
+        .iter()
+        .any(|m| m.content.contains("t-20") && m.content.contains("远端状态未知")));
+    assert!(state
+        .mobile_outbox
+        .get("t-20:att-20")
+        .is_some_and(|n| n.body.contains("远端状态未知")));
+}
+
+#[tokio::test]
+async fn cancel_rpc_timeout_cleans_pending_and_never_fakes_success() {
+    let st = fixture().await;
+    st.dsh_bridge.set_cancel_timeout_ms(80);
+    let home = st.data_dir.to_string_lossy().to_string();
+    let (mut ws, conn_id) = connect_cancel_bridge(&st, &home).await;
+    let receipt = crate::backend::models::DshReceipt {
+        session_id: "s-hang".into(),
+        request_id: "chaobot-att-21".into(),
+        host_home: home,
+        submitted_at_ms: 0,
+        bridge_generation: Some(conn_id),
+        accepted: true,
+        reconciling: false,
+        proof: None,
+    };
+    let seen_cancel = tokio::spawn(async move {
+        let req = receive(&mut ws).await;
+        assert_eq!(req["endpoint"], "session/cancel");
+        assert_eq!(req["args"]["request"]["sessionId"], "s-hang");
+        assert_eq!(req["args"]["request"]["requestId"], "chaobot-att-21");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let err = st.dsh_bridge.session_cancel("s-hang", &receipt).await.unwrap_err();
+    assert!(err.contains("超时"), "{err}");
+    seen_cancel.await.unwrap();
+}
+
+#[tokio::test]
+async fn hello_host_home_is_not_overwritten_by_later_ready_home() {
+    let st = fixture().await;
+    let dsh_home = r"C:\Users\demo\.dsh";
+    let (mut ws, _) = connect_cancel_bridge(&st, dsh_home).await;
+    ws.send(frame(json!({
+        "type": "hello",
+        "clientId": "desktop-bridge",
+        "hostHome": r"C:\Users\demo"
+    })))
+    .await
+    .unwrap();
+    ws.send(frame(json!({
+        "type": "stream-item",
+        "streamId": "$events",
+        "value": {"type": "ready", "clientId": "desktop-bridge", "host": {"home": r"C:\Users\demo"}}
+    })))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(st.dsh_bridge.connection().await.unwrap().home, dsh_home);
+}
+
+#[test]
+fn task_display_state_is_consistent_across_receipt_lifecycle() {
+    use crate::backend::models::task_display_state;
+    let ds = |status, archived, review, attempt, has_r, acc, rec, local| {
+        task_display_state(status, archived, review, attempt, has_r, acc, rec, local)
+    };
+    assert_eq!(ds("running", false, false, "a", false, false, false, false).code, "registered");
+    assert_eq!(ds("running", false, false, "a", true, false, false, false).code, "awaiting_ack");
+    assert_eq!(ds("running", false, false, "a", true, true, false, false).code, "executing");
+    assert_eq!(ds("running", false, false, "a", true, false, true, false).code, "reconciling");
+    assert_eq!(ds("queued", false, false, "a", false, false, false, false).code, "queued");
+    assert_eq!(ds("queued", false, false, "a", true, true, false, false).code, "dsh_queued");
+    assert_eq!(ds("queued", false, false, "a", true, true, false, false).label, "DSH 排队中");
+    assert_eq!(ds("waiting_approval", false, false, "apr-1", false, false, false, false).code, "waiting_local_approval");
+    assert_eq!(ds("waiting_approval", false, false, "att-1", true, true, false, true).code, "waiting_local_approval");
+    assert_eq!(ds("waiting_approval", false, false, "att-1", true, true, false, false).code, "waiting_dsh_approval");
+    assert_eq!(ds("waiting_input", false, false, "att-1", true, true, true, false).code, "waiting_dsh_input");
+    assert_eq!(ds("waiting_input", false, false, "att-1", true, true, false, false).code, "waiting_input");
+    assert_eq!(ds("cancelled", false, true, "att-1", true, false, false, false).code, "needs_review");
+    assert_eq!(ds("cancelled", true, true, "att-1", true, false, false, false).code, "archived");
+    assert_eq!(ds("completed", false, false, "att-1", true, true, false, false).code, "completed");
+}
+
+#[tokio::test]
+async fn continue_and_acknowledge_sync_to_master_and_paired_outbox() {
+    let st = fixture().await;
+    let paired = "master/paired/[\"bot\",\"alice\"]".to_string();
+    st.commit(|s, _| {
+        let mut review = legacy_task("t-rev", "failed", &st.data_dir);
+        review.needs_review = true;
+        review.attempt_id = "att-rev".into();
+        s.tasks.push(review);
+        s.master_scopes.insert("t-rev".into(), paired.clone());
+
+        let ok = legacy_task("t-ok", "completed", &st.data_dir);
+        s.tasks.push(ok);
+        s.master_scopes.insert("t-ok".into(), paired.clone());
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    assert!(control(&st, "t-rev", "acknowledge", Some("att-rev"))
+        .await
+        .status()
+        .is_success());
+    let state = disk(&st);
+    assert!(state.messages["chaobot"]
+        .iter()
+        .any(|m| m.dispatch_task_id.is_none() && m.content.contains("已人工核对")));
+    assert!(state
+        .mobile_outbox
+        .contains_key("ack-review:t-rev:att-rev"));
+
+    let out = routing::CONVERSATION
+        .scope(
+            paired.clone(),
+            server::continue_dsh_task(&st, "t-ok", "跑剩余测试".into(), "desktop", None),
+        )
+        .await;
+    assert_eq!(out.dispatched_task_ids, vec!["t-ok"]);
+    let state = disk(&st);
+    assert!(state.messages["chaobot"].iter().any(|m| {
+        m.id.starts_with("ack-")
+            && m.dispatch_task_id.as_deref() == Some("t-ok")
+            && m.source.as_deref() == Some("desktop")
+            && m.content.contains("本机已登记，正在等待 DSH 受理")
+    }));
+}
+
+#[tokio::test]
+async fn plan_confirmation_binding_rejects_modification_expiry_replay_and_tampering() {
+    let st = fixture().await;
+    let ws_dir = st.data_dir.join("repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_path = ws_dir.to_string_lossy().to_string();
+    let (mut ws, _) = connect_cancel_bridge(&st, &ws_path).await;
+    ws.send(frame(json!({
+        "type": "stream-item",
+        "streamId": "$workspaces",
+        "value": {"type": "baseline", "value": {"items": [
+            {"id": "ws-1", "name": "repo", "path": ws_path, "sessionIds": []}
+        ]}}
+    })))
+    .await
+    .unwrap();
+    wait_for_workspace(&st, 1).await;
+
+    let focus = routing::Focus {
+        workspace: "ws-1".into(),
+        path: ws_path.clone(),
+        session: None,
+        task: None,
+    };
+    let offer_plan = |summary: &str, opt: &str| {
+        let st = st.clone();
+        let focus = focus.clone();
+        let summary = summary.to_string();
+        let opt = opt.to_string();
+        async move {
+            let preview = server::confirm::offer(
+                &st,
+                "检查 repo 顶层文件".into(),
+                opt,
+                summary,
+                vec![focus],
+                None,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(preview.contains("执行方案") && preview.contains("优化后指令"), "{preview}");
+            preview
+                .split_once("确认 ")
+                .and_then(|(_, rest)| rest.split('」').next())
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    // Wrong code never dispatches and leaves plan intact; modification invalidates plan.
+    let code1 = offer_plan("只读列出文件", "在当前新会话只读列出顶层文件").await;
+    let wrong = server::handle_master_message(st.clone(), input("确认 deadbeef00")).await;
+    assert!(wrong.dispatched_task_id().is_none() && wrong.reply.contains("不匹配"), "{}", wrong.reply);
+    assert!(disk(&st).pending_dispatches.contains_key("master/desktop"));
+    let modified = server::handle_master_message(
+        st.clone(),
+        input(&format!("确认 {code1} 改成只看 markdown")),
+    )
+    .await;
+    assert!(modified.dispatched_task_id().is_none() && modified.reply.contains("已作废"), "{}", modified.reply);
+    assert!(!disk(&st).pending_dispatches.contains_key("master/desktop"));
+
+    // Tampered prompt hash invalidates plan without executing.
+    let code2 = offer_plan("只读列出文件", "原始优化指令").await;
+    st.commit(|s, _| {
+        s.pending_dispatches.get_mut("master/desktop").unwrap().prompt = "被篡改的指令".into();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let tampered = server::handle_master_message(st.clone(), input(&format!("确认 {code2}"))).await;
+    assert!(tampered.dispatched_task_id().is_none() && tampered.reply.contains("校验不一致"), "{}", tampered.reply);
+    assert!(disk(&st).tasks.is_empty());
+
+    // Expired plan never executes.
+    let code3 = offer_plan("只读列出文件", "未过期时生成的指令").await;
+    st.commit(|s, _| {
+        s.pending_dispatches.get_mut("master/desktop").unwrap().created -= 301;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let expired = server::handle_master_message(st.clone(), input(&format!("确认 {code3}"))).await;
+    assert!(expired.dispatched_task_id().is_none() && expired.reply.contains("已过期"), "{}", expired.reply);
+    assert!(disk(&st).tasks.is_empty());
+
+    // Valid confirm executes once; replay fails safely.
+    let code4 = offer_plan("只读列出文件", "在当前新会话只读列出顶层文件并回复 OK").await;
+    let first = server::handle_master_message(st.clone(), input(&format!("确认 {code4}"))).await;
+    assert!(first.dispatched_task_id().is_some(), "{}", first.reply);
+    assert!(first.reply.contains("已登记任务") && first.reply.contains("等待 DSH 确认"), "{}", first.reply);
+    let replay = server::handle_master_message(st.clone(), input(&format!("确认 {code4}"))).await;
+    assert!(replay.dispatched_task_id().is_none() && replay.reply.contains("没有对应的待确认任务"), "{}", replay.reply);
+    assert_eq!(disk(&st).tasks.len(), 1);
+    assert_eq!(disk(&st).tasks[0].last_prompt, "在当前新会话只读列出顶层文件并回复 OK");
+}
+
+#[tokio::test]
+async fn paired_desktop_and_wecom_sync_ordinary_messages_and_plan_cards_in_order() {
+    let st = fixture().await;
+    let paired = "master/paired/[\"testbot\",\"alice\"]".to_string();
+    st.commit(|s, events| {
+        for (id, role, source, content) in [
+            ("u-d1", "user", "desktop", "帮我看看 wangzi"),
+            ("a-d1", "assistant", "desktop", "执行方案（尚未派单）确认 abcdef1234"),
+            ("u-w1", "user", "wecom", "手机回复"),
+            ("a-w1", "assistant", "wecom", "手机已收到"),
+            ("a-d2", "assistant", "desktop", "桌面普通回复"),
+        ] {
+            let msg = crate::backend::models::ChatMessage {
+                id: id.into(),
+                session_id: "chaobot".into(),
+                role: role.into(),
+                source: Some(source.into()),
+                content: content.into(),
+                thinking: None,
+                created_at: Utc::now().to_rfc3339(),
+                streaming: None,
+                steps: None,
+                dispatch_task_id: None,
+                approval_id: None,
+                error_card: None,
+            };
+            s.master_scopes.insert(msg.id.clone(), paired.clone());
+            let arc = std::sync::Arc::new(msg);
+            s.messages.entry("chaobot".into()).or_default().push(arc.clone());
+            events.push(crate::backend::models::WsServerEvent::MessageAdded { message: arc });
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let state = disk(&st);
+    let mut entries: Vec<_> = state
+        .mobile_outbox
+        .iter()
+        .filter(|(k, _)| k.starts_with("chat:"))
+        .collect();
+    entries.sort_by_key(|(_, n)| n.seq);
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(entries[0].0, "chat:u-d1");
+    assert_eq!(entries[0].1.body, "【桌面】帮我看看 wangzi");
+    assert_eq!(entries[1].0, "chat:a-d1");
+    assert!(entries[1].1.body.contains("abcdef1234"));
+    assert_eq!(entries[2].0, "chat:a-d2");
+    assert_eq!(entries[2].1.body, "桌面普通回复");
+    assert!(entries[0].1.seq < entries[1].1.seq && entries[1].1.seq < entries[2].1.seq);
 }

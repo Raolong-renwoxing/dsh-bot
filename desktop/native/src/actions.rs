@@ -268,19 +268,3 @@ impl Chat {
         cx.notify()
     }
 }
-
-impl crate::feed::Task {
-    pub fn label(&self) -> &str {
-        match self.status.as_str() {
-            "queued" => "排队中",
-            "running" => "执行中",
-            "waiting_input" => "待回答",
-            "waiting_approval" => "待审批",
-            "paused" => "已暂停",
-            "completed" => "已完成",
-            "cancelled" => "已取消",
-            "failed" => "失败",
-            other => other,
-        }
-    }
-}

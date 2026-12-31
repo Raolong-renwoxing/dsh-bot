@@ -41,6 +41,8 @@ impl Step {
             "dsh_list_workspaces" => "核对工作区",
             "dsh_list_sessions" => "查看会话列表",
             "dsh_read_session" => "读取会话记录",
+            "chaobot_list_tasks" => "查看任务进度",
+            "chaobot_stop_task" => "停止任务跟踪",
             "dsh_list_options" => "查看可用设置",
             "dsh_configure_session" => "更新会话设置",
             "dsh_dispatch_or_resume" => "安排任务",

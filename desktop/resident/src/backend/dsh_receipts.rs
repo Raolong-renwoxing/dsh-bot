@@ -57,7 +57,7 @@ impl BackendState {
         connection: &Connection,
         request: &str,
     ) -> Result<(), String> {
-        self.commit(|state, _| {
+        self.commit(|state, events| {
             state.check_session(Some(session), id)?;
             let task = state.current_attempt(id, attempt)?;
             if task.native_session_id.as_deref() != Some(session)
@@ -77,6 +77,7 @@ impl BackendState {
                 reconciling: false,
                 proof: None,
             });
+            events.push(WsServerEvent::TaskUpdated { task: task.clone() });
             Ok(())
         })
         .await
@@ -119,8 +120,10 @@ impl Sample {
             Some(TaskStatus::WaitingApproval)
         } else if !self.pending_input.is_empty() {
             Some(TaskStatus::WaitingInput)
-        } else if self.running || self.queue.as_array().is_some_and(|q| !q.is_empty()) {
+        } else if self.running {
             Some(TaskStatus::Running)
+        } else if self.queue.as_array().is_some_and(|q| !q.is_empty()) {
+            Some(TaskStatus::Queued)
         } else {
             None
         }
@@ -181,7 +184,8 @@ impl Reader<'_> {
                 match status {
                     TaskStatus::WaitingApproval => "原会话有待处理审批，请在 DSH 桌面端核对请求",
                     TaskStatus::WaitingInput => "原会话有待处理问题，请在 DSH 桌面端查看",
-                    _ => "原会话正在执行或排队，等待 DSH 回执",
+                    TaskStatus::Queued => "原会话任务已在 DSH 排队，等待开始执行",
+                    _ => "原会话正在执行，等待 DSH 回执",
                 },
             ));
         }

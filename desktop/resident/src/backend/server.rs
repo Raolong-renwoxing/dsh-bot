@@ -14,7 +14,7 @@ use super::routing::{self, Command, Focus};
 #[path="targets.rs"]
 mod targets;
 #[path="confirm.rs"]
-mod confirm;
+pub(super) mod confirm;
 pub(super) use targets::Targets;
 use targets::{remember,dispatch_command};
 use crate::backend::state::BackendState;
@@ -586,7 +586,17 @@ impl MasterMessageOutcome {
 }
 
 async fn clarify_dispatch(st: &Arc<BackendState>, reply: String) -> MasterMessageOutcome {
-    append_assistant_reply(st, "chaobot", reply.clone(), None, None).await;
+    clarify_dispatch_from(st, reply, "desktop").await
+}
+
+async fn clarify_dispatch_from(
+    st: &Arc<BackendState>,
+    reply: String,
+    source: &'static str,
+) -> MasterMessageOutcome {
+    let mut msg = ChatMessage::assistant("chaobot", reply.clone());
+    msg.source = Some(source.into());
+    st.append_message(msg).await;
     MasterMessageOutcome::text(reply)
 }
 
@@ -653,16 +663,17 @@ async fn run_master_message(
         routing::command(&content)
     };
     if input.worker == Some(WorkerKind::Codex) {
-        return clarify_dispatch(&st, "还未派单。当前只支持 DSH。".into()).await;
+        return clarify_dispatch_from(&st, "还未派单。当前只支持 DSH。".into(), input.source).await;
     }
     match confirm::answer(&st, &input).await {
         Ok(Some(outcome)) => return outcome,
-        Err(note) => return clarify_dispatch(&st, note).await,
+        Err(note) => return clarify_dispatch_from(&st, note, input.source).await,
         Ok(None) => {}
     }
     if matches!(command, Some(Command::Cancel)) {
         remember(&st, None).await;
-        return clarify_dispatch(&st, "已取消待确认的请求，未发起新任务。".into()).await;
+        return clarify_dispatch_from(&st, "已取消待确认的请求，未发起新任务。".into(), input.source)
+            .await;
     }
     let read_only =
         !matches!(command, None | Some(Command::Dispatch)) || routing::non_execution(&content);
@@ -771,6 +782,7 @@ async fn run_master_message(
             {
                 Ok(reply) => {
                     let mut msg = ChatMessage::assistant("chaobot", reply.content.clone());
+                    msg.source = Some(input.source.into());
                     msg.thinking = reply.thinking;
                     if let Err(err) = st.finish_turn(&user_msg_id, msg).await {
                         return MasterMessageOutcome::text(err);
@@ -844,7 +856,9 @@ async fn run_master_message(
             };
         }
     };
-    append_assistant_reply(&st, "chaobot", reply.clone(), None, None).await;
+    let mut msg = ChatMessage::assistant("chaobot", reply.clone());
+    msg.source = Some(input.source.into());
+    st.append_message(msg).await;
     MasterMessageOutcome::text(reply)
 }
 
@@ -1007,6 +1021,20 @@ pub(super) async fn continue_dsh_task(
     task.last_prompt = polished.clone();
     task.deliver_files_to_wecom = deliver_files;
     task.last_output_preview = "正在 DSH 桌面端继续执行…".into();
+    let reply = format!(
+        "已续接并登记任务 `{}` · 工作区 `{}`：本机已受理，正在等待 DSH 确认。完成后会在这里汇报。",
+        task.id, task.project_name
+    );
+    let mut ack = ChatMessage::assistant(
+        "chaobot",
+        format!(
+            "任务 `{}` · 工作区 `{}`（续接原会话）：本机已登记，正在等待 DSH 受理。",
+            task.id, task.project_name
+        ),
+    );
+    ack.id = format!("ack-{}", Uuid::new_v4().simple());
+    ack.source = Some(source.into());
+    ack.dispatch_task_id = Some(task.id.clone());
     if let Err(err) = st
         .commit(|state, events| {
             state.check_session(task.native_session_id.as_deref(), &task.id)?;
@@ -1018,6 +1046,7 @@ pub(super) async fn continue_dsh_task(
             current.check_start()?;
             *current = task.clone();
             state.record_message(user, events);
+            state.record_message(ack, events);
             events.push(WsServerEvent::TaskUpdated { task: task.clone() });
             Ok(())
         })
@@ -1025,10 +1054,6 @@ pub(super) async fn continue_dsh_task(
     {
         return reject(err).await;
     }
-    let reply = format!(
-        "已续接 {} 的 DSH 会话（{}）。完成后会在这里回复。",
-        task.project_name, task.id
-    );
     start_worker(st.clone(), task.clone(), polished, options, binding);
     MasterMessageOutcome {
         reply,
@@ -1037,19 +1062,6 @@ pub(super) async fn continue_dsh_task(
         task: Some(task),
         outbound_files: vec![],
     }
-}
-
-async fn append_assistant_reply(
-    st: &Arc<BackendState>,
-    session_id: &str,
-    content: String,
-    thinking: Option<String>,
-    dispatch_task_id: Option<String>,
-) {
-    let mut msg = ChatMessage::assistant(session_id, content);
-    msg.thinking = thinking;
-    msg.dispatch_task_id = dispatch_task_id;
-    st.append_message(msg).await;
 }
 
 fn normalize_workspace_key(raw: &str) -> String {
@@ -1630,8 +1642,93 @@ pub(super) async fn execute_supervisor_tool(
         };
         match targets.authorize(user, name, args) {
             Ok(targets::Authorization::Confirm(target)) => {
-                return match confirm::offer(st, user.to_owned(), vec![target], None, true, false).await {
-                    Ok(text) => ToolExecOutcome { summary: "等待确认".into(), status: "pending", ..ToolExecOutcome::text(text) },
+                if let Err(e) = targets.verify(st).await {
+                    return ToolExecOutcome::error(e);
+                }
+                let Some(prompt) = opt_str("prompt") else {
+                    return ToolExecOutcome::error("缺少优化后的任务指令 prompt，未生成方案。".into());
+                };
+                let cfg = st.config.read().await.clone();
+                if let Some(msg) =
+                    maybe_intercept_high_risk(st, &cfg, "chaobot", user, Some(&target.path), None)
+                        .await
+                {
+                    return ToolExecOutcome {
+                        status: "blocked",
+                        summary: "高风险操作已拦截，未生成派单方案".into(),
+                        intercepted: true,
+                        ..ToolExecOutcome::text(msg)
+                    };
+                }
+                if prompt != user {
+                    if let Some(msg) = maybe_intercept_high_risk(
+                        st,
+                        &cfg,
+                        "chaobot",
+                        &prompt,
+                        Some(&target.path),
+                        None,
+                    )
+                    .await
+                    {
+                        return ToolExecOutcome {
+                            status: "blocked",
+                            summary: "优化后指令包含高风险操作，已拦截".into(),
+                            intercepted: true,
+                            ..ToolExecOutcome::text(msg)
+                        };
+                    }
+                }
+                let raw_opts = routing::options(args);
+                let resolved_opts = if !raw_opts.is_empty() {
+                    let catalog = match st.dsh_bridge.fetch_options_catalog().await {
+                        Ok(c) => c,
+                        Err(e) => return ToolExecOutcome::error(format!("还未派单。{e}")),
+                    };
+                    match catalog.resolve_options(
+                        raw_opts.model.as_deref(),
+                        raw_opts.reasoning_effort.as_deref(),
+                        raw_opts.permission.as_deref(),
+                        raw_opts.agent_teams,
+                    ) {
+                        Ok(o) => Some(o),
+                        Err(e) => return ToolExecOutcome::error(format!("还未派单。{e}")),
+                    }
+                } else {
+                    None
+                };
+                let deliver_files =
+                    source == "wecom" && args["deliver_files_to_wecom"].as_bool().unwrap_or(false);
+                let title = target
+                    .session
+                    .as_ref()
+                    .and_then(|id| targets.sessions.iter().find(|s| &s.id == id))
+                    .map(|s| s.title.as_str());
+                let optimized = polish_dsh_prompt(&prompt, title, deliver_files);
+                let plan_summary = opt_str("plan_summary").unwrap_or_else(|| {
+                    let action = target
+                        .session
+                        .as_deref()
+                        .map_or_else(|| "新建会话".into(), |sid| format!("续接会话 {sid}"));
+                    format!("在 {} 执行{action}", target.path)
+                });
+                return match confirm::offer(
+                    st,
+                    user.to_owned(),
+                    optimized,
+                    plan_summary,
+                    vec![target],
+                    resolved_opts,
+                    true,
+                    deliver_files,
+                )
+                .await
+                {
+                    Ok(text) => ToolExecOutcome {
+                        summary: "等待确认执行方案".into(),
+                        status: "pending",
+                        ..ToolExecOutcome::text(text)
+                    },
                     Err(e) => ToolExecOutcome::error(e),
                 };
             }
@@ -1683,6 +1780,19 @@ pub(super) async fn execute_supervisor_tool(
             }
             ToolExecOutcome::text(text)
         }
+        "chaobot_list_tasks" => ToolExecOutcome::text(build_tasks_summary_reply(st).await),
+        "chaobot_stop_task" => {
+            let Some(task_id) = opt_str("task_id") else {
+                return ToolExecOutcome::error("请指定要取消的任务 ID（如 t-12）。".into());
+            };
+            let Some(attempt_id) = opt_str("attempt_id") else {
+                return ToolExecOutcome::error("缺少当前执行轮次 attempt_id，未取消。请先查询任务状态。".into());
+            };
+            let Some((targets, user_text)) = turn else {
+                return ToolExecOutcome::error("缺少本轮用户授权。".into());
+            };
+            stop_task_reply(st, &task_id, &attempt_id, user_text, targets.next.as_ref()).await
+        }
         "dsh_list_options" => {
             let session = opt_str("session");
             ToolExecOutcome::text(build_dsh_options_reply(st, session.as_deref()).await)
@@ -1703,102 +1813,7 @@ pub(super) async fn execute_supervisor_tool(
             }
         }
         "dsh_dispatch_or_resume" => {
-            let Some(prompt) = opt_str("prompt") else {
-                return ToolExecOutcome::error("缺少 prompt 参数，未派单。".into());
-            };
-            let cfg = st.config.read().await.clone();
-            let (focus, bridge) = binding.unwrap();
-            let deliver_files =
-                source == "wecom" && args["deliver_files_to_wecom"].as_bool().unwrap_or(false);
-            let raw_opts = routing::options(args);
-            let resolved_opts = if !raw_opts.is_empty() {
-                let catalog = match st.dsh_bridge.fetch_options_catalog().await {
-                    Ok(c) => c,
-                    Err(e) => return ToolExecOutcome::error(format!("还未派单。{e}")),
-                };
-                match catalog.resolve_options(
-                    raw_opts.model.as_deref(),
-                    raw_opts.reasoning_effort.as_deref(),
-                    raw_opts.permission.as_deref(),
-                    raw_opts.agent_teams,
-                ) {
-                    Ok(o) => Some(o),
-                    Err(e) => return ToolExecOutcome::error(format!("还未派单。{e}")),
-                }
-            } else {
-                None
-            };
-            let native_session_id = opt_str("session");
-            let repo_root = focus.path.clone();
-            if let Some(msg) =
-                maybe_intercept_high_risk(st, &cfg, "chaobot", &prompt, Some(&repo_root), None)
-                    .await
-            {
-                return ToolExecOutcome {
-                    status: "blocked",
-                    summary: "高风险操作已拦截，未派单".into(),
-                    intercepted: true,
-                    ..ToolExecOutcome::text(msg)
-                };
-            }
-            if !st.dsh_bridge.is_connected() {
-                return ToolExecOutcome::error("还未派单。DSH 桌面端尚未连接。".into());
-            }
-            let title = native_session_id
-                .as_ref()
-                .and_then(|id| turn?.0.sessions.iter().find(|s| &s.id == id))
-                .map(|s| s.title.as_str());
-            let polished = if turn.is_some_and(|(targets, _)| targets.answering()) {
-                prompt
-            } else {
-                polish_dsh_prompt(&prompt, title, deliver_files)
-            };
-            let options_note = resolved_opts
-                .as_ref()
-                .map(format_dsh_options_summary)
-                .filter(|s| !s.is_empty())
-                .map(|s| format!("，配置：{s}"))
-                .unwrap_or_default();
-            let task = match spawn_worker_task(
-                Arc::clone(st),
-                WorkerKind::Dsh,
-                polished,
-                repo_root,
-                false,
-                native_session_id,
-                source,
-                resolved_opts,
-                deliver_files,
-                Some((bridge, focus.clone())),
-                None,
-            )
-            .await
-            {
-                Ok(task) => task,
-                Err(err) => return ToolExecOutcome::error(err),
-            };
-            let session_note = if task.native_session_id.is_some() {
-                "，续接原会话"
-            } else {
-                ""
-            };
-            let file_note = if deliver_files {
-                "，完成后自动回传文件"
-            } else {
-                ""
-            };
-            ToolExecOutcome {
-                resume_question: None,
-                text: format!(
-                    "已真实派发给 DSH 桌面端：任务 `{}` · 工作区 `{}`{session_note}{options_note}{file_note}。",
-                    task.id, task.project_name
-                ),
-                summary: format!("已派单 {}，执行结果见任务", task.id),
-                status: "done",
-                intercepted: false,
-                dispatched_task_id: Some(task.id),
-                outbound_file: None,
-            }
+            ToolExecOutcome::error("所有新建和续接任务均须经过方案确认卡，未直接派发。".into())
         }
         "wecom_send_file" => {
             if source != "wecom" {
@@ -2009,6 +2024,287 @@ async fn build_workspaces_reply(st: &Arc<BackendState>) -> String {
     }
     out.push_str("直接在对话里说目录名或任务内容即可指挥 DSH（目标不明确时会先向你确认）。");
     out
+}
+
+pub(super) fn task_status_label(task: &WorkerTask) -> &'static str {
+    task.display_state().label
+}
+
+fn extract_task_id_tokens(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b't' && bytes[i + 1] == b'-' {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let right_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+            if left_ok && right_ok && j > i + 2 {
+                let id = lower[i..j].to_owned();
+                if !found.contains(&id) {
+                    found.push(id);
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = lower[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    found
+}
+
+async fn build_tasks_summary_reply(st: &BackendState) -> String {
+    let scope = routing::scope();
+    let archived = st.dsh_bridge.archived_session_ids().await;
+    let state = st.state.read().await;
+    let rows: Vec<_> = state
+        .tasks
+        .iter()
+        .filter(|t| {
+            !t.archived
+                && state.master_scopes.get(&t.id) == Some(&scope)
+                && !t
+                    .native_session_id
+                    .as_ref()
+                    .is_some_and(|sid| archived.contains(sid))
+        })
+        .take(10)
+        .map(|t| {
+            let ds = t.display_state();
+            let sid = t
+                .native_session_id
+                .as_deref()
+                .map(|id| format!(" · 会话 `{id}`"))
+                .unwrap_or_default();
+            let next = if ds.next_step.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", ds.next_step)
+            };
+            let preview: String = t.last_output_preview.chars().take(80).collect();
+            format!(
+                "- `{}` [轮次 `{}`] · **{}** · {}{} · {}{sid}\n  {}",
+                t.id,
+                t.attempt_id,
+                t.project_name,
+                ds.label,
+                next,
+                t.title,
+                if preview.is_empty() {
+                    "暂无输出摘要"
+                } else {
+                    preview.as_str()
+                }
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        "当前对话还没有进行中或最近的任务。".into()
+    } else {
+        format!("当前对话最近 {} 个任务：\n\n{}", rows.len(), rows.join("\n"))
+    }
+}
+
+pub(super) async fn stop_task_reply(
+    st: &Arc<BackendState>,
+    task_id: &str,
+    attempt_id: &str,
+    user_text: &str,
+    focus: Option<&Focus>,
+) -> ToolExecOutcome {
+    let trimmed = user_text.trim();
+    let has_intent = ["取消", "停止", "终止", "停掉", "停止跟踪", "别跑了"]
+        .iter()
+        .any(|p| trimmed.contains(p));
+    let negated = [
+        "不要取消",
+        "别取消",
+        "不用取消",
+        "先别取消",
+        "不要停止",
+        "别停止",
+        "先别停",
+    ]
+    .iter()
+    .any(|p| trimmed.contains(p));
+    let question = trimmed.ends_with(['?', '？', '吗', '么'])
+        || ["怎么", "如何", "为什么", "是否", "能不能"]
+            .iter()
+            .any(|p| trimmed.contains(p));
+    if !has_intent || negated || question {
+        return ToolExecOutcome::error("未检测到明确的取消指令，未停止任何任务。".into());
+    }
+    let mentioned = extract_task_id_tokens(trimmed);
+    if mentioned.len() > 1 {
+        return ToolExecOutcome::error("一次只能取消一个明确指定的任务，未停止任何任务。".into());
+    }
+    if let Some(target_id) = mentioned.first() {
+        if !target_id.eq_ignore_ascii_case(task_id) {
+            return ToolExecOutcome::error(format!(
+                "指令指定的是 `{target_id}`，与工具目标 `{task_id}` 不一致，未取消。"
+            ));
+        }
+    }
+    let scope = routing::scope();
+    let commit = st
+        .commit(|state, events| {
+            if state.master_scopes.get(task_id) != Some(&scope) {
+                return Err("未在当前对话找到该任务，未取消。".into());
+            }
+            if mentioned.is_empty() {
+                let focus_task = focus.and_then(|f| f.task.as_deref());
+                let active_ids: Vec<&str> = state
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        t.worker == WorkerKind::Dsh
+                            && !t.archived
+                            && t.active()
+                            && state.master_scopes.get(&t.id) == Some(&scope)
+                    })
+                    .map(|t| t.id.as_str())
+                    .collect();
+                let matches_focus = focus_task == Some(task_id);
+                let only_active = active_ids.as_slice() == [task_id];
+                if !matches_focus && !only_active {
+                    return Err("无法唯一确认要取消的任务，请明确指定任务 ID（如 t-12），未取消。".into());
+                }
+            }
+            let Some(index) = state
+                .tasks
+                .iter()
+                .position(|t| t.id == task_id && t.worker == WorkerKind::Dsh && !t.archived)
+            else {
+                return Err("未找到活动任务，未取消。".into());
+            };
+            let task = &state.tasks[index];
+            if !task.active() {
+                return Err(format!(
+                    "任务 {task_id} 当前状态为「{}」，无需取消。",
+                    task.display_state().label
+                ));
+            }
+            if attempt_id.is_empty() || task.attempt_id != attempt_id {
+                return Err(
+                    "任务执行轮次已变化（与指定轮次不匹配），未取消。请先刷新任务状态。".into(),
+                );
+            }
+            if state.approvals.values().any(|a| {
+                a.task_id == task_id
+                    && (a.status == "pending" || a.execution == Some(ApprovalExecution::Running))
+            }) {
+                return Err("请先在本机审批卡处理待审批或执行中的命令；已放行命令无法通过取消 DSH 任务撤回。".into());
+            }
+            let sid = task.native_session_id.clone();
+            let same_session_conflict = sid.as_deref().is_some_and(|s| {
+                state.tasks.iter().any(|other| {
+                    other.id != task_id
+                        && other.native_session_id.as_deref() == Some(s)
+                        && (other.active() || other.needs_review)
+                })
+            });
+            let task = &mut state.tasks[index];
+            let reconciling = task.reconciling();
+            let needs_review_before = task.needs_review;
+            let receipt = task.dsh_receipt.clone();
+            let local_only_reason = if reconciling {
+                Some("任务正在对账中，未强制取消远端 DSH")
+            } else if needs_review_before {
+                Some("任务当前处于待核对状态，未强制取消远端 DSH")
+            } else if same_session_conflict {
+                Some("同一会话已有其他活跃或待核对任务，未强制取消远端 DSH")
+            } else if sid.is_none() {
+                None
+            } else {
+                match receipt.as_ref() {
+                    None => Some("缺少本轮 DSH 受理凭证，未发送远端取消"),
+                    Some(r) if !r.accepted => Some("未收到 DSH 受理回执，未发送远端取消"),
+                    Some(r) if r.proof.is_some() => Some("本轮已有终态回执，未发送远端取消"),
+                    Some(r) if r.bridge_generation.is_none() => {
+                        Some("原 DSH 连接已失效，未发送远端取消")
+                    }
+                    Some(r)
+                        if r.session_id != sid.as_deref().unwrap_or_default()
+                            || r.request_id != format!("chaobot-{attempt_id}") =>
+                    {
+                        Some("回执与当前任务轮次不匹配，未发送远端取消")
+                    }
+                    Some(_) if !st.dsh_bridge.supports_fenced_cancel() => Some(
+                        "当前 DSH 协议不支持按请求或轮次精确取消（session/cancel 会忽略 requestId），未发送远端取消，远端状态未知",
+                    ),
+                    Some(_) => None,
+                }
+            };
+            task.status = TaskStatus::Cancelled;
+            if let Some(r) = &mut task.dsh_receipt {
+                r.reconciling = false;
+            }
+            task.needs_review = sid.is_some();
+            task.updated_at = Utc::now().to_rfc3339();
+            task.last_output_preview = if sid.is_some() {
+                local_only_reason
+                    .unwrap_or("已停止本机跟踪；DSH 远端结果请在原会话核对。")
+                    .into()
+            } else {
+                "已取消本机任务。".into()
+            };
+            let snapshot = task.clone();
+            events.push(WsServerEvent::TaskUpdated { task: snapshot });
+            Ok((sid, receipt, local_only_reason))
+        })
+        .await;
+    let (sid, receipt, local_only_reason) = match commit {
+        Ok(value) => value,
+        Err(err) => return ToolExecOutcome::error(err),
+    };
+    let reply = if let Some(reason) = local_only_reason {
+        format!(
+            "已停止 `{task_id}`（轮次 `{attempt_id}`）的本机跟踪。{reason}；如 DSH 仍在运行请在桌面端核对并停止，完成后可在本卡片点击「已核对」。"
+        )
+    } else if let (Some(sid), Some(receipt)) = (sid.as_deref(), receipt.as_ref()) {
+        match st.dsh_bridge.session_cancel(sid, receipt).await {
+            Ok(_) => format!(
+                "已取消 `{task_id}`（轮次 `{attempt_id}`）并向原 DSH 连接发送取消请求；请在原会话核对实际变更后点击「已核对」。"
+            ),
+            Err(err) => {
+                st.push_log(format!(
+                    "WARN chaobot::worker — {task_id} ({attempt_id}) 远端取消未确认：{err}"
+                ))
+                .await;
+                format!(
+                    "已停止 `{task_id}`（轮次 `{attempt_id}`）的本机跟踪，但 DSH 远端取消未确认（{err}）。请到 DSH 桌面端确认是否已停止。"
+                )
+            }
+        }
+    } else {
+        format!("已取消本机任务 `{task_id}`（轮次 `{attempt_id}`）。")
+    };
+    let notice = ChatMessage::assistant("chaobot", reply.clone());
+    let _ = st
+        .commit(|state, events| {
+            state.master_scopes.insert(notice.id.clone(), scope.clone());
+            if scope.starts_with("master/paired/") {
+                state.queue_mobile(&format!("{task_id}:{attempt_id}"), scope.clone(), reply.clone());
+            }
+            let message = std::sync::Arc::new(notice);
+            state
+                .messages
+                .entry("chaobot".into())
+                .or_default()
+                .push(message.clone());
+            events.push(WsServerEvent::MessageAdded { message });
+            Ok(())
+        })
+        .await;
+    ToolExecOutcome {
+        summary: format!("已停止跟踪 {task_id}"),
+        ..ToolExecOutcome::text(reply)
+    }
 }
 
 async fn build_dsh_status_reply(st: &Arc<BackendState>) -> String {
@@ -2300,7 +2596,7 @@ async fn spawn_worker_task(
     options: Option<DshOptions>,
     deliver_files_to_wecom: bool,
     binding: Option<(u64, Focus)>,
-    confirmation: Option<&str>,
+    confirmation: Option<(&str, &str)>,
 ) -> Result<WorkerTask, String> {
     if deliver_files_to_wecom && st.config.read().await.wecom.shared_scope().is_some_and(|s|s != routing::scope()) {
         return Err("请在已绑定的企微私聊中请求文件。".into());
@@ -2421,9 +2717,9 @@ async fn spawn_worker_task(
         id: format!("ack-{}", Uuid::new_v4().simple()),
         session_id: "chaobot".into(),
         role: "assistant".into(),
-        source: None,
+        source: Some(source.into()),
         content: format!(
-            "已派发给 **{}** 在工作区 `{project_name}` 后台执行（任务 `{id}`{session_note}{branch_note}），点击下方任务卡可随时查看实时进展与 Diff：",
+            "任务 `{id}` · 工作区 `{project_name}`{session_note}{branch_note}：本机已登记，正在等待 {}受理。",
             worker.display_name(),
         ),
         thinking: None,
@@ -2448,11 +2744,16 @@ async fn spawn_worker_task(
         }) {
             return Err("会话属于另一个对话，未续接。".into());
         }
-        if let Some(code) = confirmation {
-            // Consume the exact offer and create its task in a single durable commit.
-            if !state.pending_dispatches.get(&scope).is_some_and(|p|
-                p.code == code && (0..300).contains(&Utc::now().timestamp().saturating_sub(p.created))) {
-                return Err("确认已处理或过期，未重复派单。".into());
+        if let Some((code, plan_hash)) = confirmation {
+            // Consume the exact plan offer and create its task in a single durable commit.
+            if !state.pending_dispatches.get(&scope).is_some_and(|p| {
+                p.code == code
+                    && !plan_hash.is_empty()
+                    && p.plan_hash == plan_hash
+                    && p.plan_hash == p.compute_hash()
+                    && (0..300).contains(&Utc::now().timestamp().saturating_sub(p.created))
+            }) {
+                return Err("确认已处理、方案已变更或已过期，未重复派单。".into());
             }
             state.pending_dispatches.remove(&scope);
         }
@@ -2762,6 +3063,31 @@ pub(super) async fn post_control_task(
             task.updated_at = Utc::now().to_rfc3339();
             let task = task.clone();
             events.push(WsServerEvent::TaskUpdated { task: task.clone() });
+            if action == "acknowledge" {
+                let text = format!(
+                    "任务 `{}`（{}）已人工核对，未重发指令。如需继续可直接说明下一步。",
+                    task.id, task.project_name
+                );
+                let notice = ChatMessage::assistant("chaobot", text.clone());
+                if let Some(owner) = state.master_scopes.get(&task.id).cloned() {
+                    state.master_scopes.insert(notice.id.clone(), owner.clone());
+                    if owner.starts_with("master/paired/") {
+                        state.queue_mobile(
+                            &format!("ack-review:{}:{}", task.id, task.attempt_id),
+                            owner,
+                            text,
+                        );
+                    }
+                }
+                events.push(WsServerEvent::MessageAdded {
+                    message: std::sync::Arc::new(notice.clone()),
+                });
+                state
+                    .messages
+                    .entry("chaobot".into())
+                    .or_default()
+                    .push(std::sync::Arc::new(notice));
+            }
             Ok(task)
         })
         .await;

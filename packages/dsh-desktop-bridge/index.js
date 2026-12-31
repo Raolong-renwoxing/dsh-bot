@@ -148,7 +148,7 @@ export function apply(ctx, config = {}) {
             safeSend(ws, {
               type: 'hello',
               clientId: item.clientId || 'desktop-bridge',
-              hostHome: item?.host?.home || resolveDshHome(),
+              hostHome: resolveDshHome(),
             })
           }
           safeSend(ws, {

@@ -21,7 +21,10 @@ pub(super) struct BusinessTool {
 fn external(name: &str) -> bool {
     matches!(
         name,
-        "dsh_dispatch_or_resume" | "dsh_configure_session" | "wecom_send_file"
+        "dsh_dispatch_or_resume"
+            | "dsh_configure_session"
+            | "wecom_send_file"
+            | "chaobot_stop_task"
     )
 }
 

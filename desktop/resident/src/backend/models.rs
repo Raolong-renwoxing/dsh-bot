@@ -56,6 +56,176 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatusTone {
+    Muted,
+    Mist,
+    Amber,
+    Green,
+    Red,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskDisplayState {
+    pub code: &'static str,
+    pub label: &'static str,
+    pub next_step: &'static str,
+    pub tone: TaskStatusTone,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn task_display_state(
+    status: &str,
+    archived: bool,
+    needs_review: bool,
+    attempt_id: &str,
+    has_receipt: bool,
+    receipt_accepted: bool,
+    receipt_reconciling: bool,
+    has_local_approval: bool,
+) -> TaskDisplayState {
+    use TaskStatusTone::*;
+    if archived {
+        return TaskDisplayState {
+            code: "archived",
+            label: "已归档",
+            next_step: "",
+            tone: Muted,
+        };
+    }
+    if needs_review {
+        return TaskDisplayState {
+            code: "needs_review",
+            label: "送达/结果待核对",
+            next_step: "请核对原 DSH 会话和工作区变更，再点击「已核对」或「重新核对」",
+            tone: Amber,
+        };
+    }
+    match status {
+        "running" if receipt_reconciling => TaskDisplayState {
+            code: "reconciling",
+            label: "正在核对 DSH 回执",
+            next_step: "自动核对中，未重发指令",
+            tone: Mist,
+        },
+        "running" if !has_receipt => TaskDisplayState {
+            code: "registered",
+            label: "本机已登记 · 等待受理",
+            next_step: "正在提交给 DSH，请等待受理回执",
+            tone: Mist,
+        },
+        "running" if !receipt_accepted => TaskDisplayState {
+            code: "awaiting_ack",
+            label: "已提交 · 等待 DSH 确认",
+            next_step: "尚未收到 DSH 受理回执，请勿重复派单",
+            tone: Mist,
+        },
+        "running" => TaskDisplayState {
+            code: "executing",
+            label: "DSH 执行中",
+            next_step: "DSH 已受理并正在执行",
+            tone: Mist,
+        },
+        "queued" if has_receipt => TaskDisplayState {
+            code: "dsh_queued",
+            label: "DSH 排队中",
+            next_step: "任务已在 DSH 队列中等待开始执行，请勿重复派单",
+            tone: Mist,
+        },
+        "queued" => TaskDisplayState {
+            code: "queued",
+            label: "本机排队中",
+            next_step: "等待开始处理",
+            tone: Muted,
+        },
+        "waiting_approval" if has_local_approval || attempt_id.starts_with("apr-") => {
+            TaskDisplayState {
+                code: "waiting_local_approval",
+                label: "等待本机审批",
+                next_step: "请在本机审批卡或已绑定的企微私聊确认",
+                tone: Amber,
+            }
+        }
+        "waiting_approval" => TaskDisplayState {
+            code: "waiting_dsh_approval",
+            label: "请在 DSH 桌面端确认",
+            next_step: "请到 DSH 桌面端核对权限请求，这里与企微不会放行",
+            tone: Amber,
+        },
+        "waiting_input" if receipt_reconciling => TaskDisplayState {
+            code: "waiting_dsh_input",
+            label: "请在 DSH 桌面端回答",
+            next_step: "原连接已结束，请到 DSH 桌面端回答",
+            tone: Amber,
+        },
+        "waiting_input" => TaskDisplayState {
+            code: "waiting_input",
+            label: "等待回答",
+            next_step: "可在原企微聊天或 DSH 桌面端直接回答",
+            tone: Amber,
+        },
+        "paused" => TaskDisplayState {
+            code: "paused",
+            label: "已暂停",
+            next_step: "如需继续请重新说明下一步",
+            tone: Muted,
+        },
+        "completed" => TaskDisplayState {
+            code: "completed",
+            label: "已完成",
+            next_step: "",
+            tone: Green,
+        },
+        "failed" => TaskDisplayState {
+            code: "failed",
+            label: "执行失败",
+            next_step: "请查看错误说明后再决定是否重试",
+            tone: Red,
+        },
+        "cancelled" => TaskDisplayState {
+            code: "cancelled",
+            label: "已取消",
+            next_step: "",
+            tone: Muted,
+        },
+        _ => TaskDisplayState {
+            code: "unknown",
+            label: "状态待核对",
+            next_step: "请核对原会话实际状态",
+            tone: Amber,
+        },
+    }
+}
+
+impl WorkerTask {
+    pub fn display_state(&self) -> TaskDisplayState {
+        let status = match self.status {
+            TaskStatus::Queued => "queued",
+            TaskStatus::Running => "running",
+            TaskStatus::WaitingInput => "waiting_input",
+            TaskStatus::WaitingApproval => "waiting_approval",
+            TaskStatus::Paused => "paused",
+            TaskStatus::Completed => "completed",
+            TaskStatus::Failed => "failed",
+            TaskStatus::Cancelled => "cancelled",
+        };
+        let (has_receipt, accepted, reconciling) = match self.dsh_receipt.as_ref() {
+            Some(r) => (true, r.accepted, r.reconciling),
+            None => (false, false, false),
+        };
+        task_display_state(
+            status,
+            self.archived,
+            self.needs_review,
+            &self.attempt_id,
+            has_receipt,
+            accepted,
+            reconciling,
+            false,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HighRiskCategory {

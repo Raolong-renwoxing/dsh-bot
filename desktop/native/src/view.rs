@@ -763,7 +763,8 @@ impl Chat {
                     )
                     .into_any_element();
             }
-            if msg.content.starts_with("已真实派发给 DSH 桌面端：任务")
+            if (msg.content.starts_with("已登记任务 `")
+                || msg.content.starts_with("已真实派发给 DSH 桌面端：任务"))
                 && msg
                     .steps
                     .as_ref()
@@ -786,44 +787,38 @@ impl Chat {
                 let mut receipt = row().w_full().pt(px(10.)).pl(px(36.)).gap(px(8.));
                 if let Some(task) = task {
                     let archived = task.archived || chat.dsh_archived(task);
-                    let (status, color) = match task.status.as_str() {
-                        _ if task.needs_review => ("结果待核对", t.amber),
-                        "running"
-                            if task
-                                .dsh_receipt
-                                .as_ref()
-                                .is_some_and(|r| r["reconciling"] == true) =>
-                        {
-                            ("正在核对结果", t.mist())
-                        }
-                        "running" => ("正在处理", t.mist()),
-                        "waiting_approval"
-                            if !chat
-                                .approvals
-                                .values()
-                                .any(|a| a.task == task.id && a.status == "pending") =>
-                        {
-                            ("请在 DSH 确认", t.amber)
-                        }
-                        "waiting_approval" | "waiting_input" => (task.label(), t.amber),
-                        "paused" | "queued" | "cancelled" => (task.label(), t.muted),
-                        "failed" => ("执行失败", t.red),
-                        "completed" => ("已完成", t.green),
-                        _ => ("已接手", t.muted),
+                    let has_local_approval = chat
+                        .approvals
+                        .values()
+                        .any(|a| a.task == task.id && a.status == "pending");
+                    let (has_receipt, accepted, reconciling) = match task.dsh_receipt.as_ref() {
+                        Some(r) => (true, r["accepted"] == true, r["reconciling"] == true),
+                        None => (false, false, false),
                     };
+                    let ds = chaobot_desktop_lib::task_display_state(
+                        &task.status,
+                        archived,
+                        task.needs_review,
+                        task.attempt_id.as_deref().unwrap_or_default(),
+                        has_receipt,
+                        accepted,
+                        reconciling,
+                        has_local_approval,
+                    );
+                    let color = match ds.tone {
+                        chaobot_desktop_lib::TaskStatusTone::Muted => t.muted,
+                        chaobot_desktop_lib::TaskStatusTone::Mist => t.mist(),
+                        chaobot_desktop_lib::TaskStatusTone::Amber => t.amber,
+                        chaobot_desktop_lib::TaskStatusTone::Green => t.green,
+                        chaobot_desktop_lib::TaskStatusTone::Red => t.red,
+                    };
+                    let status = ds.label;
                     let header = row()
                         .w_full()
                         .gap(px(6.))
                         .items_center()
                         .child(dot(if archived { t.dim } else { color }))
-                        .child(
-                            label(
-                                if archived { "已归档" } else { status },
-                                12.,
-                                if archived { t.muted } else { color },
-                            )
-                            .flex_shrink_0(),
-                        )
+                        .child(label(status, 12., color).flex_shrink_0())
                         .child(
                             label(task.project_name.clone(), 12., t.muted)
                                 .min_w_0()
@@ -831,6 +826,11 @@ impl Chat {
                                 .truncate(),
                         )
                         .child(label(task.id.clone(), 11., t.dim));
+                    let detail_text = if !task.last_output_preview.trim().is_empty() {
+                        task.last_output_preview.clone()
+                    } else {
+                        ds.next_step.to_owned()
+                    };
                     let mut card = col()
                         .min_w_0()
                         .flex_1()
@@ -853,16 +853,13 @@ impl Chat {
                         .child(label(task.title.clone(), 13., t.ink).truncate())
                         .when(
                             !archived
+                                && !detail_text.is_empty()
                                 && (task.needs_review
                                     || matches!(
                                         task.status.as_str(),
                                         "running" | "waiting_input" | "waiting_approval" | "failed"
                                     )),
-                            |c| {
-                                c.child(
-                                    label(task.last_output_preview.clone(), 12., t.muted).truncate(),
-                                )
-                            },
+                            |c| c.child(label(detail_text, 12., t.muted).truncate()),
                         );
                     if task.needs_review && !archived {
                         let ack_id = task.id.clone();

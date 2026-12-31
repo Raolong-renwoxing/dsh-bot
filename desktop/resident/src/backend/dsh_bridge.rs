@@ -281,6 +281,7 @@ pub struct DshDesktopBridge {
     workspaces_cache: Arc<RwLock<WorkspaceCache>>,
     last_error: Arc<RwLock<Option<String>>>,
     watchdog_ms: AtomicU64,
+    cancel_timeout_ms: AtomicU64,
 }
 
 impl DshDesktopBridge {
@@ -297,12 +298,18 @@ impl DshDesktopBridge {
             workspaces_cache: Arc::new(RwLock::new(WorkspaceCache::default())),
             last_error: Arc::new(RwLock::new(None)),
             watchdog_ms: AtomicU64::new(15_000),
+            cancel_timeout_ms: AtomicU64::new(5_000),
         })
     }
 
     #[cfg(test)]
     pub(super) fn set_watchdog_ms(&self, ms: u64) {
         self.watchdog_ms.store(ms.max(10), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_cancel_timeout_ms(&self, ms: u64) {
+        self.cancel_timeout_ms.store(ms.max(10), Ordering::Relaxed);
     }
 
     pub fn is_connected(&self) -> bool {
@@ -442,6 +449,7 @@ impl DshDesktopBridge {
         tokio::spawn(async move {
             let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
             ping_interval.tick().await;
+            let mut home_explicit = false;
             let disconnect_reason: String;
 
             loop {
@@ -476,13 +484,20 @@ impl DshDesktopBridge {
                                             .filter(|s| !s.trim().is_empty())
                                             .unwrap_or("desktop-bridge")
                                             .to_string();
-                                        let home = frame["hostHome"]
+                                        let home = if home_explicit {
+                                            home_arc.read().await.clone()
+                                        } else if let Some(explicit) = frame["hostHome"]
                                             .as_str()
                                             .filter(|s| !s.trim().is_empty())
-                                            .unwrap_or(&default_home)
-                                            .to_string();
+                                        {
+                                            home_explicit = true;
+                                            let next = explicit.to_string();
+                                            *home_arc.write().await = next.clone();
+                                            next
+                                        } else {
+                                            default_home.clone()
+                                        };
                                         *cid_arc.write().await = cid.clone();
-                                        *home_arc.write().await = home.clone();
                                         ready.store(true, Ordering::Release);
                                         let _ = me.events_tx.send(DshBridgeEvent::Connected {
                                             client_id: cid.clone(),
@@ -518,9 +533,10 @@ impl DshDesktopBridge {
                                                         if !cid.trim().is_empty() {
                                                             *cid_arc.write().await = cid.clone();
                                                         }
-                                                        let home = if host.home.trim().is_empty() {
+                                                        let home = if home_explicit || host.home.trim().is_empty() {
                                                             home_arc.read().await.clone()
                                                         } else {
+                                                            home_explicit = true;
                                                             *home_arc.write().await = host.home.clone();
                                                             host.home
                                                         };
@@ -717,8 +733,14 @@ impl DshDesktopBridge {
             (rpc_id, pending, resp_rx)
         };
 
-        let seconds = if connection.is_some() && endpoint != "session/prompt" { 10 } else { 60 };
-        match tokio::time::timeout(Duration::from_secs(seconds), resp_rx).await {
+        let timeout = if endpoint == "session/cancel" {
+            Duration::from_millis(self.cancel_timeout_ms.load(Ordering::Relaxed))
+        } else if connection.is_some() && endpoint != "session/prompt" {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(60)
+        };
+        match tokio::time::timeout(timeout, resp_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => {
                 pending.lock().unwrap().remove(&rpc_id);
@@ -907,6 +929,44 @@ impl DshDesktopBridge {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .ok_or_else(|| format!("DSH 桌面端 session/create 未返回 sessionId: {val}"))
+    }
+
+    /// Live DSH `session/cancel` ignores `requestId` and cancels session-wide,
+    /// so request/turn-fenced cancellation is currently unsupported.
+    pub(super) const fn supports_fenced_cancel(&self) -> bool {
+        false
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) async fn session_cancel(
+        &self,
+        session_id: &str,
+        receipt: &super::models::DshReceipt,
+    ) -> Result<Value, String> {
+        if !receipt.accepted || receipt.reconciling || receipt.proof.is_some() {
+            return Err("未收到可核实的 DSH 受理回执，未发送远端取消。".into());
+        }
+        let gen = receipt
+            .bridge_generation
+            .ok_or("原连接已失效，未取消远端任务")?;
+        if receipt.session_id != session_id {
+            return Err("回执会话与目标会话不一致，未发送远端取消。".into());
+        }
+        let key = Connection {
+            id: gen,
+            home: receipt.host_home.clone(),
+        };
+        let value = self
+            .call_bound(
+                &key,
+                "session/cancel",
+                json!({ "request": { "sessionId": session_id, "requestId": receipt.request_id } }),
+            )
+            .await?;
+        if value["ok"] == false || value["cancelled"] == false {
+            return Err("DSH 未确认取消该轮次".into());
+        }
+        Ok(value)
     }
 
     pub(super) async fn matches_connection(&self, key: &EventKey) -> bool {
@@ -1396,7 +1456,7 @@ pub(super) async fn run_dsh_desktop_turn(
     let verified_protocol = ack["accepted"] == true && progress.is_some();
     if let Some((state, id, _, _)) = progress {
         if !verified_protocol && ack != json!({}) && ack != json!({"ok":true}) {
-            return Err("DSH 未确认接收请求。".into());
+            return Err("DSH 返回了无法识别的回执，请核对原会话状态。".into());
         }
         state.acknowledge_dsh_request(id, &attempt, verified_protocol).await?;
     }

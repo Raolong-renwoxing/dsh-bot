@@ -48,6 +48,7 @@ pub(crate) struct Targets {
     session_named: bool,
     resume_ref: Option<ResumeRef>,
     task_status: Option<Value>,
+    recent_tasks: Vec<Value>,
 }
 
 // A split instruction must start with an explicit title. Only the host's
@@ -224,7 +225,7 @@ fn without_workspace(text: &str, w: &DshWorkspaceInfo) -> String {
 }
 
 impl Targets {
-    pub(super) async fn load(st: &BackendState, text: &str, user_id: &str) -> Self {
+    pub(in crate::backend) async fn load(st: &BackendState, text: &str, user_id: &str) -> Self {
         let mut connection = st.dsh_bridge.connection().await.map(|c| c.id);
         let (spaces, sessions) = match live_workspaces(st).await {
             Ok(pair) => pair,
@@ -344,8 +345,47 @@ impl Targets {
         let task_status = next.as_ref().and_then(|f| f.task.as_ref())
             .filter(|id| state.master_scopes.get(*id)==Some(&key))
             .and_then(|id| state.tasks.iter().find(|t| &t.id==id && !t.archived))
-            .map(|t|json!({"id":t.id,"status":t.status,"review_required":t.needs_review,
-                "updated":t.updated_at,"summary":t.last_output_preview.chars().take(240).collect::<String>()}));
+            .map(|t| {
+                let ds = t.display_state();
+                json!({
+                    "id": t.id,
+                    "attempt_id": t.attempt_id,
+                    "status": t.status,
+                    "status_code": ds.code,
+                    "status_label": ds.label,
+                    "next_step": ds.next_step,
+                    "accepted": t.dsh_receipt.as_ref().map(|r| r.accepted),
+                    "reconciling": t.reconciling(),
+                    "review_required": t.needs_review,
+                    "updated": t.updated_at,
+                    "summary": t.last_output_preview.chars().take(240).collect::<String>()
+                })
+            });
+        let recent_tasks = state
+            .tasks
+            .iter()
+            .filter(|t| !t.archived && state.master_scopes.get(&t.id) == Some(&key))
+            .take(8)
+            .map(|t| {
+                let ds = t.display_state();
+                json!({
+                    "id": t.id,
+                    "attempt_id": t.attempt_id,
+                    "title": t.title,
+                    "project": t.project_name,
+                    "session_id": t.native_session_id,
+                    "status": t.status,
+                    "status_code": ds.code,
+                    "status_label": ds.label,
+                    "next_step": ds.next_step,
+                    "accepted": t.dsh_receipt.as_ref().map(|r| r.accepted),
+                    "reconciling": t.reconciling(),
+                    "review_required": t.needs_review,
+                    "updated": t.updated_at,
+                    "summary": t.last_output_preview.chars().take(160).collect::<String>()
+                })
+            })
+            .collect();
         Self {
             next,
             connection,
@@ -356,6 +396,7 @@ impl Targets {
             session_named,
             resume_ref,
             task_status,
+            recent_tasks,
         }
     }
 
@@ -408,7 +449,8 @@ impl Targets {
             .map(|s| (&s.id, &s.title, s.directory(), s.active))
             .collect::<Vec<_>>();
         json!({"connected":self.connection.is_some(),"workspaces_id_name_path":spaces,
-            "sessions_id_title_directory_running":sessions,"focus":self.next,"current_task":self.task_status,"ambiguous":self.ambiguous,
+            "sessions_id_title_directory_running":sessions,"focus":self.next,"current_task":self.task_status,
+            "recent_tasks":self.recent_tasks,"ambiguous":self.ambiguous,
             "needs_resume_instruction":self.needs_instruction(),
             "answering_resume_question":self.answering(),
             "resume_user_instruction":self.resume_ref.as_ref().map(|r| &r.body)}).to_string()
@@ -448,7 +490,6 @@ impl Targets {
                 .iter()
                 .any(|p| text.starts_with(p));
             if args["workspace"] != f.workspace
-                || args["prompt"] != text
                 || routing::denied(text)
                 || (routing::non_execution(text) && !relay)
                 || !matches!(assess_input(text), RiskAssessment::Routine)
@@ -481,6 +522,7 @@ impl Targets {
                     k.as_str(),
                     "mode"
                         | "prompt"
+                        | "plan_summary"
                         | "confidence"
                         | "workspace"
                         | "session"
@@ -542,118 +584,48 @@ impl Targets {
             }
         }
         if config {
-            if args.get("mode").is_some() || args.get("prompt").is_some() {
+            if args.get("mode").is_some()
+                || args.get("prompt").is_some()
+                || args.get("plan_summary").is_some()
+            {
                 return Err(reject.into());
             }
             if !["设置", "修改", "切换"].iter().any(|p| rest.starts_with(p)) {
                 return Err(reject.into());
             }
         } else {
-            // Only the user's own instruction can be passed on. Never trust
-            // instructions added by a model, retrieved page or transcript.
             let prompt = args["prompt"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or(reject)?;
-            let source = self.resume_ref.as_ref().map_or(text, |r| r.body.as_str());
-            let full_body = self
-                .resume_ref
-                .as_ref()
-                .map(|r| r.body.as_str())
-                .or_else(|| {
-                    routing::options(args)
-                        .is_empty()
-                        .then(|| {
-                            text.split_once(['，', ',', '：', '\n'])
-                                .map(|(_, s)| s.trim())
-                        })
-                        .flatten()
-                });
-            if full_body.is_some_and(|body| {
-                prompt != text
-                    && body.trim_end_matches(['。', '！']) != prompt.trim_end_matches(['。', '！'])
-            }) || prompt.trim_end_matches(['。', '！']).is_empty()
-                || !source
-                    .trim_end_matches(['。', '！'])
-                    .ends_with(prompt.trim_end_matches(['。', '！']))
+            if prompt.chars().count() > 2500
+                || prompt.contains("```")
+                || prompt.contains(['\0', '\r', '\u{202e}'])
             {
-                return Err(
-                    "未派单。工具给出的任务正文与本次指令不一致，请提供要转达的原文。".into(),
-                );
+                return Err("优化后指令过长或包含非法控制字符/代码围栏，未生成执行方案。".into());
             }
-            // ZeroClaw can propose a task in natural language without a
-            // dispatch verb. It may only quote the complete input and may not
-            // add options, delivery or change an explicitly requested mode.
-            if prompt == text
-                && self.resume_ref.is_none()
-                && !has_dispatch_verb(text)
-                && routing::options(args).is_empty()
-                && args["deliver_files_to_wecom"] != true
-                && matches!(assess_input(text), RiskAssessment::Routine)
+            let head_clause = text
+                .split(['，', ',', '。', '：', ':', '\n'])
+                .next()
+                .unwrap_or(text);
+            if !self.answering()
+                && (text.trim().ends_with(['?', '？', '吗', '么'])
+                    || routing::non_execution(head_clause))
             {
-                let mut target = f.clone();
-                if !resume {
-                    target.session = None;
-                }
-                return Ok(Authorization::Confirm(target));
+                return Err(reject.into());
             }
-            if resume && self.resume_ref.is_none() {
-                if !self.session_named
-                    && ![
-                        "继续",
-                        "继续原会话",
-                        "继续这个会话",
-                        "继续上个会话",
-                        "续接原会话",
-                        "续跑原会话",
-                    ]
-                    .iter()
-                    .any(|p| {
-                        rest.strip_prefix(p)
-                            .is_some_and(|s| s.is_empty() || s.starts_with(['，', ',', '：', ':']))
-                    })
-                {
-                    return Err(reject.into());
-                }
-                if !["继续", "续接", "续跑", "续发"]
-                    .iter()
-                    .any(|p| rest.starts_with(p))
-                {
-                    return Err(reject.into());
-                }
-                let detail = rest
-                    .strip_suffix(
-                        &normalize_workspace_key(prompt)
-                            .split_whitespace()
-                            .collect::<String>(),
-                    )
-                    .unwrap_or(rest);
-                if detail.contains("新建") || detail.contains("换一个") {
-                    return Err(reject.into());
-                }
-            } else if !resume {
-                let referred = [
-                    "这个目录",
-                    "该目录",
-                    "这里",
-                    "当前目录",
-                    "这个工作区",
-                    "当前工作区",
-                    "换一个",
-                ]
+            let asks_new = ["新建", "创建", "新开", "换一个"]
                 .iter()
-                .any(|p| text.contains(p));
-                let action = rest.split(['，', ',', '。', '\n']).next().unwrap_or(rest);
-                if (!self.named && !referred)
-                    || !["新建", "创建", "新开", "换一个"]
-                        .iter()
-                        .any(|p| action.starts_with(p))
-                    || !(action.contains("会话") || action.contains("任务") || action == "换一个")
-                    || action.contains("继续")
-                {
-                    return Err(reject.into());
-                }
+                .any(|p| head_clause.contains(p));
+            let asks_resume = ["继续", "续接", "续跑", "续上", "接着跑"]
+                .iter()
+                .any(|p| head_clause.contains(p));
+            if resume && asks_new && !asks_resume {
+                return Err(reject.into());
+            }
+            if !resume && asks_resume && !asks_new {
+                return Err(reject.into());
             }
         }
         for k in ["model", "permission", "reasoning_effort"] {
@@ -680,7 +652,15 @@ impl Targets {
         if args["deliver_files_to_wecom"] == true && !routing::wants_wecom_file_delivery(text) {
             return Err(reject.into());
         }
-        Ok(Authorization::Execute)
+        if config {
+            Ok(Authorization::Execute)
+        } else {
+            let mut target = f.clone();
+            if !resume {
+                target.session = None;
+            }
+            Ok(Authorization::Confirm(target))
+        }
     }
 
     pub(super) async fn verify(&self, st: &BackendState) -> Result<(&Focus, u64), String> {
@@ -753,53 +733,63 @@ pub(super) async fn dispatch_command(
     input: &MasterMessageInput,
 ) -> MasterMessageOutcome {
     let text = input.content.trim();
-    let Some(conn) = st.dsh_bridge.connection().await else {
-        return clarify_dispatch(st, "还未派单。请先连接 DSH 桌面端。".into()).await;
-    };
+    if st.dsh_bridge.connection().await.is_none() {
+        return clarify_dispatch_from(st, "还未派单。请先连接 DSH 桌面端。".into(), input.source)
+            .await;
+    }
     let list = st.dsh_bridge.workspaces_snapshot().await;
+    let deliver_files = input.source == "wecom" && routing::wants_wecom_file_delivery(text);
     let selected = explicit_workspace(&list, text, input.repo_root.as_deref());
     let Some(w) = selected else {
         remember(st, None).await;
         let note = if input.repo_root.is_none() {
             let choices = list.iter().map(Focus::workspace).collect();
+            let optimized = polish_dsh_prompt(text, None, deliver_files);
             confirm::offer(
                 st,
                 text.into(),
+                optimized,
+                "待选择目标工作区并确认新建任务".into(),
                 choices,
                 input.dsh_options.clone(),
                 false,
-                input.source == "wecom" && routing::wants_wecom_file_delivery(text),
+                deliver_files,
             )
             .await
             .unwrap_or_else(|e| e)
         } else {
             "工作目录与本次请求不一致，未派单。".into()
         };
-        return clarify_dispatch(st, note).await;
+        return clarify_dispatch_from(st, note, input.source).await;
     };
     if routing::declined(text, &without_workspace(text, w)) {
-        return clarify_dispatch(st, "未派单。请明确要执行的任务。".into()).await;
+        return clarify_dispatch_from(st, "未派单。请明确要执行的任务。".into(), input.source).await;
     }
-    match spawn_worker_task(
-        st.clone(),
-        WorkerKind::Dsh,
+    let body = text
+        .strip_prefix("派单：")
+        .or_else(|| text.strip_prefix("派单:"))
+        .or_else(|| text.strip_prefix("/new "))
+        .unwrap_or(text)
+        .trim();
+    let optimized = polish_dsh_prompt(
+        &format!(
+            "当前已处于目标工作区 {} 的新会话中（勿再新建会话），请执行以下任务：\n{body}",
+            w.path
+        ),
+        None,
+        deliver_files,
+    );
+    let preview = confirm::offer(
+        st,
         text.to_owned(),
-        w.path.clone(),
-        false,
-        None,
-        input.source,
+        optimized,
+        format!("在工作区 {} 新建会话执行", w.name),
+        vec![Focus::workspace(w)],
         input.dsh_options.clone(),
-        input.source == "wecom" && routing::wants_wecom_file_delivery(text),
-        Some((conn.id, Focus::workspace(w))),
-        None,
+        true,
+        deliver_files,
     )
     .await
-    {
-        Ok(task) => MasterMessageOutcome {
-            dispatched_task_ids: vec![task.id.clone()],
-            task: Some(task.clone()),
-            ..MasterMessageOutcome::text(format!("已派单给 DSH · {} · {}", w.name, task.id))
-        },
-        Err(err) => clarify_dispatch(st, err).await,
-    }
+    .unwrap_or_else(|e| e);
+    clarify_dispatch_from(st, preview, input.source).await
 }

@@ -445,15 +445,25 @@ async fn run_wecom_dispatch(scenario: QuestionScenario) {
                             }
                         }
                     }
-                    let probe=receive(&mut dsh_ws).await;
-                    assert_eq!(probe["endpoint"], "session/list");
-                    dsh_ws.send(frame(json!({"type":"rpc-result","id":probe["id"],"ok":true,
-                        "value":{"items":[{"sessionId":"dsh-sess-1","cwd":demo_repo_str,"running":false}]}
-                    }))).await.unwrap();
-                    let followup = receive(&mut dsh_ws).await;
+                    let followup = loop {
+                        let req = receive(&mut dsh_ws).await;
+                        if req["endpoint"] == "session/list" {
+                            dsh_ws.send(frame(json!({"type":"rpc-result","id":req["id"],"ok":true,
+                                "value":{"items":[{"sessionId":"dsh-sess-1","cwd":demo_repo_str,"running":false}]}
+                            }))).await.unwrap();
+                            continue;
+                        }
+                        break req;
+                    };
                     assert_eq!(followup["endpoint"], "session/prompt");
                     assert_eq!(followup["args"]["request"]["sessionId"], "dsh-sess-1");
-                    assert_eq!(followup["args"]["request"]["content"][0]["text"], "列出测试结果");
+                    assert!(
+                        followup["args"]["request"]["content"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("列出测试结果"),
+                        "{followup}"
+                    );
                     dsh_ws.send(frame(json!({
                         "type":"rpc-result","id":followup["id"],"ok":true,"value":{}
                     }))).await.unwrap();
@@ -556,14 +566,24 @@ async fn run_wecom_dispatch(scenario: QuestionScenario) {
         ("d2", "group", "进度", "还没有你的 DSH 任务"),
         ("d3", "single", "进度", "已完成"),
         ("result", "single", "结果", "单测已补全"),
-        ("d4", "single", "继续：列出测试结果", "已续接"),
+        ("d4", "single", "继续：列出测试结果", "执行方案"),
     ] {
         let body = wecom_reply(&mut wecom_ws, id, "alice", chat, text).await;
         assert!(body.contains(expected), "{body}");
+        if id == "d4" {
+            let code = body
+                .split_once("确认 ")
+                .and_then(|(_, rest)| rest.split('」').next())
+                .expect("missing confirmation code")
+                .to_string();
+            let confirmed = wecom_reply(&mut wecom_ws, "d4-ok", "alice", "single", &format!("确认 {code}")).await;
+            assert!(confirmed.contains("已登记任务") && confirmed.contains("续接会话"), "{confirmed}");
+        }
     }
     let result = receive_alice_push(&mut wecom_ws).await;
     assert!(result.contains("第二轮结果：全部通过") && !result.contains("单测已补全"), "{result}");
-    assert_eq!(st.state.read().await.tasks.len(), 1);
+    assert_eq!(st.state.read().await.tasks.len(), 2);
+    assert!(st.state.read().await.tasks.iter().all(|t| t.native_session_id.as_deref() == Some("dsh-sess-1")));
     dsh_mock.await.unwrap();
     timeout(Duration::from_secs(4), async {
         loop {
@@ -1004,7 +1024,7 @@ async fn wecom_resumes_existing_dsh_session_by_title_with_agent_context() {
         }
     });
 
-    let outcome = server::handle_master_message(
+    let proposal = server::handle_master_message(
         st.clone(),
         MasterMessageInput {
             content: "给调研本周末体育比赛继续问一下明天的赛程".into(),
@@ -1016,8 +1036,28 @@ async fn wecom_resumes_existing_dsh_session_by_title_with_agent_context() {
         },
     )
     .await;
+    assert!(proposal.dispatched_task_id().is_none(), "{}", proposal.reply);
+    assert!(proposal.reply.contains("执行方案") && proposal.reply.contains("sess-sports"), "{}", proposal.reply);
+    let code = proposal
+        .reply
+        .split_once("确认 ")
+        .and_then(|(_, rest)| rest.split('」').next())
+        .expect("missing confirmation code")
+        .to_string();
+    let outcome = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: format!("确认 {code}"),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
     assert!(outcome.dispatched_task_id().is_some(), "{}", outcome.reply);
-    assert!(outcome.reply.contains("续接原会话"), "{}", outcome.reply);
+    assert!(outcome.reply.contains("续接会话"), "{}", outcome.reply);
     let task_id = outcome.dispatched_task_id().unwrap().to_string();
 
     dsh_mock.await.unwrap();
@@ -1237,7 +1277,7 @@ async fn conversational_dsh_options_query_and_dispatch_apply_options() {
     assert!(opts_reply.reply.contains("智能体团队"), "{}", opts_reply.reply);
 
     // 2) Dispatch with model, reasoning effort, permission, and agent teams
-    let dispatch = server::handle_master_message(
+    let proposal = server::handle_master_message(
         st.clone(),
         MasterMessageInput {
             content: "继续 sess-sports，用 gpt-6-luna 推理强度 high 权限 workspace-write 开启智能体团队，调研今天天气".into(),
@@ -1249,9 +1289,27 @@ async fn conversational_dsh_options_query_and_dispatch_apply_options() {
         },
     )
     .await;
+    assert!(proposal.dispatched_task_id().is_none(), "{}", proposal.reply);
+    assert!(proposal.reply.contains("auto/gpt-6-luna") && proposal.reply.contains("workspace-write"), "{}", proposal.reply);
+    let code = proposal
+        .reply
+        .split_once("确认 ")
+        .and_then(|(_, rest)| rest.split('」').next())
+        .expect("missing confirmation code")
+        .to_string();
+    let dispatch = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: format!("确认 {code}"),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
     assert!(dispatch.dispatched_task_id().is_some(), "{}", dispatch.reply);
-    assert!(dispatch.reply.contains("auto/gpt-6-luna"), "{}", dispatch.reply);
-    assert!(dispatch.reply.contains("workspace-write"), "{}", dispatch.reply);
     let task_id = dispatch.dispatched_task_id().unwrap().to_string();
 
     dsh_mock.await.unwrap();
@@ -1564,11 +1622,19 @@ async fn wecom_polishes_prompt_strips_action_card_and_uploads_file_natively() {
         .await
         .unwrap();
 
-    // Opening stream + final ack stream
+    // Opening stream + confirmation plan card
     let opening = receive(&mut wecom_ws).await;
     wecom_ws.send(frame(json!({"headers": opening["headers"], "errcode": 0}))).await.unwrap();
-    let ack_stream = receive(&mut wecom_ws).await;
-    assert!(ack_stream["body"]["stream"]["content"].as_str().unwrap().contains("完成后自动回传文件"),"{ack_stream}");
+    let card_stream = receive(&mut wecom_ws).await;
+    let card_text = card_stream["body"]["stream"]["content"].as_str().unwrap().to_string();
+    assert!(card_text.contains("完成后将文件发送到原企微聊天"), "{card_text}");
+    let code = card_text
+        .split_once("确认 ")
+        .and_then(|(_, rest)| rest.split('」').next())
+        .expect("missing confirmation code")
+        .to_string();
+    let confirmed = wecom_reply(&mut wecom_ws, "file-req-confirm", "alice", "single", &format!("确认 {code}")).await;
+    assert!(confirmed.contains("已登记任务"), "{confirmed}");
 
     let mut saw_markdown = false;
     let mut saw_init = false;
@@ -1676,8 +1742,8 @@ async fn supervisor_uses_zeroclaw_memory_and_session_search_tools() {
                 if n == 0 {
                     // First supervisor turn: invoke ZeroClaw native tools (memory_store + session_search)
                     assert!(
-                        body["tools"].as_array().is_some_and(|t| t.len() == 10),
-                        "expected 10 unified DSH/WeCom/ZeroClaw tools: {body}"
+                        body["tools"].as_array().is_some_and(|t| t.len() == 12),
+                        "expected 12 unified DSH/WeCom/ZeroClaw tools: {body}"
                     );
                     Json(json!({
                         "choices": [{"finish_reason":"tool_calls",
@@ -1967,7 +2033,7 @@ async fn supervisor_chat_tool_loop_configures_and_dispatches_dsh_on_followup() {
         }
     });
 
-    let outcome = server::handle_master_message(
+    let proposal = server::handle_master_message(
         st.clone(),
         MasterMessageInput {
             content: "在 WANGZI 继续 sess-wangzi，用 workbuddy-ai/hy4.1-flash 权限 workspace-write 检查赛程更新".into(),
@@ -1979,8 +2045,27 @@ async fn supervisor_chat_tool_loop_configures_and_dispatches_dsh_on_followup() {
         },
     )
     .await;
+    assert!(proposal.dispatched_task_id().is_none(), "{}", proposal.reply);
+    assert!(proposal.reply.contains("workbuddy-ai/hy4.1-flash"), "{}", proposal.reply);
+    let code = proposal
+        .reply
+        .split_once("确认 ")
+        .and_then(|(_, rest)| rest.split('」').next())
+        .expect("missing confirmation code")
+        .to_string();
+    let outcome = server::handle_master_message(
+        st.clone(),
+        MasterMessageInput {
+            content: format!("确认 {code}"),
+            source: "wecom",
+            repo_root: None,
+            force_dispatch: false,
+            dsh_options: None,
+            worker: None,
+        },
+    )
+    .await;
     assert!(outcome.dispatched_task_id().is_some(), "{}", outcome.reply);
-    assert!(outcome.reply.contains("workbuddy-ai/hy4.1-flash"), "{}", outcome.reply);
     dsh_mock.await.unwrap();
     let _ = std::fs::remove_dir_all(&demo_repo);
     let _ = std::fs::remove_dir_all(&st.data_dir);
@@ -2254,7 +2339,14 @@ async fn wecom_timed_question_cancel_race_and_multi_question_batch() {
         .await
         .unwrap();
 
-    let ack = wecom_reply(&mut wecom_ws, "t-dispatch", "alice", "single", "派单：在 timed-ws 核对发布方案").await;
+    let plan = wecom_reply(&mut wecom_ws, "t-dispatch", "alice", "single", "派单：在 timed-ws 核对发布方案").await;
+    assert!(plan.contains("执行方案") && plan.contains("timed-ws"), "{plan}");
+    let code = plan
+        .split_once("确认 ")
+        .and_then(|(_, rest)| rest.split('」').next())
+        .expect("missing confirmation code")
+        .to_string();
+    let ack = wecom_reply(&mut wecom_ws, "t-dispatch-ok", "alice", "single", &format!("确认 {code}")).await;
     assert!(ack.contains("t-101"), "{ack}");
 
     let q1_push = timeout(Duration::from_secs(4), receive_alice_push(&mut wecom_ws))
@@ -2432,7 +2524,14 @@ async fn wecom_dsh_reconnect_invalidates_pending_question_without_redispatch() {
         .await
         .unwrap();
 
-    let ack = wecom_reply(&mut wecom_ws, "rc-dispatch", "alice", "single", "派单：在 reconnect-ws 验证断线重连").await;
+    let plan = wecom_reply(&mut wecom_ws, "rc-dispatch", "alice", "single", "派单：在 reconnect-ws 验证断线重连").await;
+    assert!(plan.contains("执行方案") && plan.contains("reconnect-ws"), "{plan}");
+    let code = plan
+        .split_once("确认 ")
+        .and_then(|(_, rest)| rest.split('」').next())
+        .expect("missing confirmation code")
+        .to_string();
+    let ack = wecom_reply(&mut wecom_ws, "rc-dispatch-ok", "alice", "single", &format!("确认 {code}")).await;
     assert!(ack.contains("t-101"), "{ack}");
     let q_push = timeout(Duration::from_secs(4), receive_alice_push(&mut wecom_ws))
         .await

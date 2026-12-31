@@ -482,12 +482,18 @@ impl Delivery {
         if self.blocker.as_deref() == Some(updated) {
             return;
         }
-        let note = match status {
-            TaskStatus::WaitingApproval => "需要在 DSH 桌面端确认，企微回复不会放行。",
-            TaskStatus::WaitingInput => "正在等你回答。请在 DSH 桌面端查看问题。",
-            TaskStatus::Paused => "已暂停，请在 ChaoBot 桌面端查看并处理。",
-            TaskStatus::Cancelled => "已取消。",
+        let code = match status {
+            TaskStatus::WaitingApproval => "waiting_approval",
+            TaskStatus::WaitingInput => "waiting_input",
+            TaskStatus::Paused => "paused",
+            TaskStatus::Cancelled => "cancelled",
             _ => return,
+        };
+        let ds = super::models::task_display_state(code, false, false, "", false, false, false, false);
+        let note = if ds.next_step.is_empty() {
+            ds.label.to_owned()
+        } else {
+            format!("{} · {}", ds.label, ds.next_step)
         };
         self.blocker = (status != TaskStatus::Cancelled).then(|| updated.to_owned());
         self.queue(&format!("任务 {task} {note}"));
@@ -639,7 +645,7 @@ impl ConversationState {
             self.notices.get(&n.id).is_none_or(|(_,at,attempts)| {
                 *attempts < 3 && at.elapsed() >= Duration::from_secs(30 * u64::from(*attempts))
             })
-        }).min_by_key(|(key, n)| (self.notices.contains_key(&n.id), !key.starts_with("apr-")));
+        }).min_by_key(|(key, n)| (self.notices.contains_key(&n.id), !key.starts_with("apr-"), n.seq));
         let Some((key, notice)) = ready else {return Ok(())};
         let key = key.clone();
         let notice = notice.clone();
@@ -945,7 +951,60 @@ async fn answer_inner(
                 return ("请在「继续：」后面写上要追问的内容。".into(), Vec::new(), Vec::new());
             }
             if let Some((id, _)) = recent_target {
-                super::server::continue_dsh_task(&st, &id, prompt.to_owned(), "wecom", None).await
+                let archived = st.dsh_bridge.archived_session_ids().await;
+                let task = st.state.read().await.tasks.iter().find(|t| {
+                    t.id == id
+                        && t.worker == crate::backend::models::WorkerKind::Dsh
+                        && !t.archived
+                        && !t.native_session_id.as_ref().is_some_and(|sid| archived.contains(sid))
+                }).cloned();
+                let Some(task) = task else {
+                    return ("上次任务已归档或不存在，未续接。".into(), Vec::new(), Vec::new());
+                };
+                if task.needs_review || task.active() {
+                    return (
+                        format!("任务 `{}` 尚未结束或待核对，未生成续接方案。", task.id),
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                }
+                let Some(sid) = task.native_session_id.clone() else {
+                    return ("原任务缺少会话 ID，未生成续接方案。".into(), Vec::new(), Vec::new());
+                };
+                let (workspaces, _) = super::server::effective_workspaces(&st).await;
+                let Some(ws) = workspaces.iter().find(|w| super::dsh_bridge::same_path(&w.path, &task.repo_root)) else {
+                    return ("原工作区已断开或变化，未生成续接方案。".into(), Vec::new(), Vec::new());
+                };
+                let focus = super::routing::Focus {
+                    workspace: ws.id.clone(),
+                    path: ws.path.clone(),
+                    session: Some(sid.clone()),
+                    task: Some(task.id.clone()),
+                };
+                let optimized = format!(
+                    "续接会话 {sid}（工作区 {}），请完成以下要求：\n{}",
+                    ws.path, prompt
+                );
+                match super::server::confirm::offer(
+                    &st,
+                    msg.content.clone(),
+                    optimized,
+                    format!("在 {} 续接会话 {sid}", ws.name),
+                    vec![focus],
+                    None,
+                    true,
+                    false,
+                )
+                .await
+                {
+                    Ok(preview) => {
+                        let mut card = ChatMessage::assistant("chaobot", preview.clone());
+                        card.source = Some("wecom".into());
+                        st.append_message(card).await;
+                        return (preview, Vec::new(), Vec::new());
+                    }
+                    Err(err) => return (err, Vec::new(), Vec::new()),
+                }
             } else {
                 return ("当前聊天还没有你的 DSH 任务，请先指定工作区发起任务。".into(), Vec::new(), vec![]);
             }
@@ -979,19 +1038,7 @@ async fn answer_inner(
                     return (result_page(reply, page), Vec::new(), Vec::new());
                 }
             }
-            let status = match task.status {
-                _ if task.needs_review => "执行结果待核对",
-                TaskStatus::Running if task.reconciling() => "正在核对 DSH 原请求，未重发",
-                TaskStatus::Running => "执行中",
-                TaskStatus::Queued => "排队中",
-                TaskStatus::WaitingApproval => "等待桌面审批",
-                TaskStatus::WaitingInput if task.reconciling() => "请在 DSH 桌面端回答",
-                TaskStatus::WaitingInput => "等待回答，请在原聊天或 DSH 桌面端查看",
-                TaskStatus::Paused => "已暂停",
-                TaskStatus::Completed => "已完成",
-                TaskStatus::Failed => "执行失败",
-                TaskStatus::Cancelled => "已取消",
-            };
+            let status = super::server::task_status_label(task);
             return (
                 format!(
                     "{} · {id} · {status}\n{}",

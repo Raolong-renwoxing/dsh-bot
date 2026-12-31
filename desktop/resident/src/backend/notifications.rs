@@ -118,16 +118,14 @@ impl Notice {
     }
 
     fn milestone(task: &WorkerTask) -> Self {
-        let label = match task.status {
-            _ if task.needs_review => "结果待核对",
-            TaskStatus::Failed => "执行失败",
-            TaskStatus::WaitingInput => "等待回答",
-            TaskStatus::WaitingApproval => "等待 DSH 审批",
-            _ => "已完成",
-        };
+        let ds = task.display_state();
         Self {
-            title: format!("ChaoBot 任务 {} {label}", task.id),
-            body: task.title.clone(),
+            title: format!("ChaoBot 任务 {} {}", task.id, ds.label),
+            body: if ds.next_step.is_empty() {
+                task.title.clone()
+            } else {
+                format!("{} · {}", task.title, ds.next_step)
+            },
             session: task.id.clone(),
         }
     }

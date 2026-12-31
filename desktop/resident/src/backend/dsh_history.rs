@@ -263,13 +263,23 @@ fn validate(
                     || message["source"]["callId"] != id
                     || e["surfaceOp"] != "append"
                     || e["sourceEventSeqs"] != json!([seq])
-                    || !data["error"].is_null()
+                    || (!data["error"].is_null() && !is_error)
                 {
                     return Err("DSH 工具执行报错或回执不一致".into());
                 }
                 if is_error {
                     tool_errors += 1;
-                    tail.push(format!("DSH 第 {turn} 轮 · 工具调用 {id} 返回错误后继续"));
+                    let code = data["error"]["code"]
+                        .as_str()
+                        .or_else(|| data["error"]["name"].as_str())
+                        .filter(|s| !s.is_empty());
+                    if let Some(code) = code {
+                        tail.push(format!(
+                            "DSH 第 {turn} 轮 · 工具调用 {id} 返回错误（{code}）后继续"
+                        ));
+                    } else {
+                        tail.push(format!("DSH 第 {turn} 轮 · 工具调用 {id} 返回错误后继续"));
+                    }
                 }
                 results += 1;
             }

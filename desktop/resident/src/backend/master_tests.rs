@@ -185,10 +185,18 @@ async fn quoted_resume_only_accepts_the_next_instruction_for_the_verified_sessio
         "他最擅长什么？",
     ] {
         ask().await;
-        assert!(
-            send(invalid).await.dispatched_task_id().is_none(),
-            "{invalid}"
-        );
+        let reply = send(invalid).await;
+        assert!(reply.dispatched_task_id().is_none(), "{invalid}");
+        if invalid == "问问他的特长" {
+            // Optimized wording may be proposed only as a confirmation card, never executed directly.
+            assert!(
+                reply.reply.contains("执行方案") && reply.reply.contains("他的特长"),
+                "{}",
+                reply.reply
+            );
+            assert!(send("取消").await.dispatched_task_id().is_none());
+            send("/sessions wangzi").await;
+        }
         assert!(
             st.state.read().await.pending_dispatches.is_empty(),
             "{invalid}"
@@ -229,7 +237,20 @@ async fn quoted_resume_only_accepts_the_next_instruction_for_the_verified_sessio
     assert!(cancel.dispatched_task_id().is_none());
     send("/sessions wangzi").await;
     ask().await;
-    let result = send(BODY).await;
+    let proposal = send(BODY).await;
+    assert!(proposal.dispatched_task_id().is_none(), "{}", proposal.reply);
+    assert!(
+        proposal.reply.contains("执行方案") && proposal.reply.contains("s-ai"),
+        "{}",
+        proposal.reply
+    );
+    let code = proposal
+        .reply
+        .split_once("确认 ")
+        .and_then(|(_, rest)| rest.split('」').next())
+        .expect("missing confirmation code")
+        .to_string();
+    let result = send(&format!("确认 {code}")).await;
     assert!(result.dispatched_task_id().is_some(), "{}", result.reply);
     let prompt = timeout(Duration::from_secs(4), writes.recv())
         .await
@@ -246,7 +267,7 @@ async fn quoted_resume_only_accepts_the_next_instruction_for_the_verified_sessio
         .flatten()
         .find(|s| s.tool == "dsh_dispatch_or_resume")
         .unwrap();
-    assert_eq!(step.status, "done");
+    assert_eq!(step.status, "pending");
     assert!(writes.try_recv().is_err() && !worker.is_finished());
     worker.abort();
 }
@@ -310,7 +331,20 @@ async fn resume_by_visible_title_fragment_after_listing_and_reading() {
         "no workspace focus"
     );
     assert!(send("看下chaobot下的会话").await.reply.contains("触发远程"));
-    let result = send(ask).await;
+    let proposal = send(ask).await;
+    assert!(proposal.dispatched_task_id().is_none(), "{}", proposal.reply);
+    assert!(
+        proposal.reply.contains("执行方案") && proposal.reply.contains("native-action"),
+        "{}",
+        proposal.reply
+    );
+    let code = proposal
+        .reply
+        .split_once("确认 ")
+        .and_then(|(_, rest)| rest.split('」').next())
+        .expect("missing confirmation code")
+        .to_string();
+    let result = send(&format!("确认 {code}")).await;
     assert!(result.dispatched_task_id().is_some(), "{}", result.reply);
     let prompt = timeout(Duration::from_secs(4), writes.recv())
         .await
@@ -548,8 +582,28 @@ async fn exercise_wecom(exe: Option<std::path::PathBuf>) {
     .iter()
     .enumerate()
     {
-        let reply = wecom_reply(&mut ws, &format!("task-{n}"), "alice", "single", text).await;
-        assert!(reply.contains("已真实派发"), "{reply}");
+        let proposal = wecom_reply(&mut ws, &format!("task-{n}"), "alice", "single", text).await;
+        assert!(
+            proposal.contains("执行方案") && proposal.contains("尚未派单"),
+            "{proposal}"
+        );
+        let code = proposal
+            .split_once("确认 ")
+            .and_then(|(_, rest)| rest.split('」').next())
+            .expect("missing confirmation code")
+            .to_string();
+        let reply = wecom_reply(
+            &mut ws,
+            &format!("task-{n}-ok"),
+            "alice",
+            "single",
+            &format!("确认 {code}"),
+        )
+        .await;
+        assert!(
+            reply.contains("已登记任务") && reply.contains("正在等待 DSH 确认"),
+            "{reply}"
+        );
         let done = receive_alice_push(&mut ws).await;
         assert!(done.contains("检查完成"), "{done}");
         if n < 2 {
@@ -590,7 +644,10 @@ async fn exercise_wecom(exe: Option<std::path::PathBuf>) {
             text,
         )
         .await;
-        assert!(!reply.contains("已真实派发"), "{reply}");
+        assert!(
+            !reply.contains("已登记任务") && !reply.contains("已真实派发"),
+            "{reply}"
+        );
         if n == 1 {
             assert!(reply.contains("请明确指定工作目录"), "{reply}");
             if exe.is_some() {

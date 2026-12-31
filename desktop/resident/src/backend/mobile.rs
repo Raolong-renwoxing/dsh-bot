@@ -12,6 +12,8 @@ pub(super) struct Notice {
     pub scope: String,
     pub id: String,
     pub body: String,
+    #[serde(default)]
+    pub seq: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,13 +62,19 @@ fn preview(a: &ApprovalRequest) -> Option<String> {
 }
 
 impl PersistedState {
-    fn queue_mobile(&mut self, key: &str, scope: String, body: String) {
+    pub(super) fn queue_mobile(&mut self, key: &str, scope: String, mut body: String) {
+        if body.len() > 3600 {
+            body.truncate(body.floor_char_boundary(3600));
+            body.push_str("…\n完整内容已保存在电脑端。");
+        }
+        let seq = self.mobile_outbox.values().map(|n| n.seq).max().unwrap_or(0) + 1;
         self.mobile_outbox.insert(
             key.to_owned(),
             Notice {
                 scope,
                 id: Uuid::new_v4().simple().to_string(),
                 body,
+                seq,
             },
         );
     }
@@ -122,10 +130,14 @@ impl PersistedState {
         }
         let key = format!("{}:{}", task.id, task.attempt_id);
         let note = match task.status {
-            TaskStatus::WaitingApproval => "请在 DSH 桌面端确认权限",
-            TaskStatus::WaitingInput => "等待回答，请在 DSH 桌面端查看问题",
-            TaskStatus::Paused => "已暂停",
-            TaskStatus::Cancelled => "已取消",
+            TaskStatus::WaitingApproval | TaskStatus::WaitingInput | TaskStatus::Paused | TaskStatus::Cancelled => {
+                let ds = task.display_state();
+                if ds.next_step.is_empty() {
+                    ds.label.to_owned()
+                } else {
+                    format!("{} · {}", ds.label, ds.next_step)
+                }
+            }
             TaskStatus::Completed | TaskStatus::Failed => {
                 // A durable report follows in this same transaction.
                 return;
@@ -175,12 +187,31 @@ impl PersistedState {
                         let Some(task) = self.tasks.iter().find(|t| t.id == id) else {
                             continue;
                         };
-                        let mut text = message.content.clone();
-                        if text.len() > 3600 {
-                            text.truncate(text.floor_char_boundary(3600));
-                            text.push_str("…\n完整结果已保存在电脑端。");
-                        }
-                        self.queue_mobile(&format!("{id}:{}", task.attempt_id), scope, text);
+                        self.queue_mobile(
+                            &format!("{id}:{}", task.attempt_id),
+                            scope,
+                            message.content.clone(),
+                        );
+                    } else if message.session_id == "chaobot"
+                        && message.approval_id.is_none()
+                        && message.source.as_deref() == Some("desktop")
+                        && matches!(message.role.as_str(), "user" | "assistant")
+                        && !message.content.trim().is_empty()
+                    {
+                        let Some(scope) = self
+                            .master_scopes
+                            .get(&message.id)
+                            .filter(|s| s.starts_with("master/paired/"))
+                            .cloned()
+                        else {
+                            continue;
+                        };
+                        let body = if message.role == "user" {
+                            format!("【桌面】{}", message.content)
+                        } else {
+                            message.content.clone()
+                        };
+                        self.queue_mobile(&format!("chat:{}", message.id), scope, body);
                     }
                 }
                 _ => {}

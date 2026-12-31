@@ -279,10 +279,11 @@ impl BackendState {
             let task = state.current_attempt(id, attempt)?;
             task.native_session_id = Some(session.to_owned());
             task.status = status;
-            task.last_output_preview = match status {
-                TaskStatus::WaitingApproval => "请在 DSH 桌面端处理审批",
-                TaskStatus::WaitingInput => "等待回答，可在 DSH 桌面端查看问题",
-                _ => "DSH 执行中",
+            let ds = task.display_state();
+            task.last_output_preview = if ds.next_step.is_empty() {
+                ds.label
+            } else {
+                ds.next_step
             }
             .into();
             task.updated_at = Utc::now().to_rfc3339();
