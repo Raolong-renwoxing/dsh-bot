@@ -478,25 +478,21 @@ impl Delivery {
         }
     }
 
-    fn queue_status(&mut self, task: &str, status: TaskStatus, updated: &str) {
-        if self.blocker.as_deref() == Some(updated) {
+    fn queue_status(&mut self, task: &super::models::WorkerTask) {
+        if self.blocker.as_deref() == Some(&task.updated_at)
+            || !matches!(task.status, TaskStatus::WaitingApproval | TaskStatus::WaitingInput
+                | TaskStatus::Paused | TaskStatus::Cancelled)
+        {
             return;
         }
-        let code = match status {
-            TaskStatus::WaitingApproval => "waiting_approval",
-            TaskStatus::WaitingInput => "waiting_input",
-            TaskStatus::Paused => "paused",
-            TaskStatus::Cancelled => "cancelled",
-            _ => return,
-        };
-        let ds = super::models::task_display_state(code, false, false, "", false, false, false, false);
+        let ds = task.display_state();
         let note = if ds.next_step.is_empty() {
             ds.label.to_owned()
         } else {
             format!("{} · {}", ds.label, ds.next_step)
         };
-        self.blocker = (status != TaskStatus::Cancelled).then(|| updated.to_owned());
-        self.queue(&format!("任务 {task} {note}"));
+        self.blocker = (task.status != TaskStatus::Cancelled).then(|| task.updated_at.clone());
+        self.queue(&format!("任务 {} {note}", task.id));
     }
 
     fn next_frame(&mut self) -> Option<Value> {
@@ -736,7 +732,7 @@ impl ConversationState {
                             delivery.queue(&prompt);
                         }
                     } else if active.status != TaskStatus::WaitingInput || delivery.route.is_none() || active.reconciling() {
-                        if !delivery.shared { delivery.queue_status(&task, active.status, &active.updated_at); }
+                        if !delivery.shared { delivery.queue_status(active); }
                         else if !active.active() { finished.push(key.clone()); }
                     }
                 }
@@ -884,11 +880,10 @@ async fn answer_inner(
     let status_query = status_request(&msg.content);
     let has_choice = st.state.read().await.pending_dispatches.contains_key(&super::routing::scope());
     // A reply to a pending dispatch must not be taken as the answer to a DSH question.
-    let decides = has_choice
-        && matches!(
-            super::routing::command(&msg.content),
-            Some(super::routing::Command::Confirm | super::routing::Command::Cancel)
-        );
+    let command = super::routing::command(&msg.content);
+    let decides = matches!(command, Some(super::routing::Command::Confirm))
+        || (has_choice && (matches!(command, Some(super::routing::Command::Cancel))
+            || msg.content.bytes().all(|c| c.is_ascii_digit())));
     if !msg.content.starts_with("工作区 ") && !msg.content.starts_with("确认 ") && !decides {
         let action = context.inbox.lock().unwrap().respond(&msg.content, status_query, has_choice);
         if let Some(action) = action {
@@ -944,6 +939,16 @@ async fn answer_inner(
             });
         drop(snapshot);
         if let Some(prompt) = followup {
+            // This shortcut bypasses the main turn handler. A new instruction
+            // supersedes the old offer even when resolving the new target fails.
+            if has_choice {
+                if let Err(err) = st.commit(|s, _| {
+                    s.pending_dispatches.remove(&scope);
+                    Ok(())
+                }).await {
+                    return (err, vec![], vec![]);
+                }
+            }
             if super::routing::non_execution(prompt) {
                 return ("未续接。请明确要发送到原会话的指令。".into(),Vec::new(),vec![]);
             }
@@ -997,6 +1002,10 @@ async fn answer_inner(
                 )
                 .await
                 {
+                    Ok(preview) if super::routing::scope().starts_with("master/paired/") => {
+                        // The paired shortcut wrapper records the reply exactly once.
+                        return (preview, Vec::new(), Vec::new());
+                    }
                     Ok(preview) => {
                         let mut card = ChatMessage::assistant("chaobot", preview.clone());
                         card.source = Some("wecom".into());
@@ -1312,14 +1321,25 @@ mod tests {
         };
         let msg = incoming(&frame, &cfg).unwrap();
         let mut delivery = Delivery::new(&msg, "t-1".into(), 0);
-        delivery.queue_status("t-1", TaskStatus::WaitingApproval, "update1");
+        let mut task: super::super::models::WorkerTask = serde_json::from_value(json!({
+            "id":"t-1","worker":"dsh","title":"demo","projectName":"demo","repoRoot":"demo",
+            "workingDir":"demo","status":"waiting_approval","archived":false,"unread":false,
+            "lastPrompt":"demo","lastOutputPreview":"","createdAt":"then","updatedAt":"update1"
+        })).unwrap();
+        delivery.queue_status(&task);
         let notice = delivery.next_frame().unwrap();
         let mut conversation = ConversationState::default();
         conversation.deliveries.insert("t-1".into(), delivery);
         conversation.acknowledge(notice["headers"]["req_id"].as_str().unwrap());
         let delivery = conversation.deliveries.get_mut("t-1").unwrap();
-        delivery.queue_status("t-1", TaskStatus::WaitingApproval, "update1");
+        delivery.queue_status(&task);
         assert!(delivery.next_frame().is_none());
+        task.status = TaskStatus::Cancelled;
+        task.updated_at = "update2".into();
+        task.needs_review = true;
+        delivery.queue_status(&task);
+        let body = delivery.chunks.pop_front().unwrap();
+        assert!(body.contains("已停止本机跟踪") && body.contains("远端状态未知") && !body.contains("已取消"));
         let text = "完整回复".repeat(500);
         delivery.blocker = None;
         delivery.queue(&text);

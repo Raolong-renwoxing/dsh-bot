@@ -242,11 +242,10 @@ async fn repeated_restart_preserves_completed_work_and_only_live_local_approvals
     })
     .await
     .unwrap();
-    assert!(
-        server::continue_dsh_task(&st, "local", "git push".into(), "desktop", None)
-            .await
-            .intercepted
-    );
+    let cfg = st.config.read().await.clone();
+    assert!(crate::backend::approval::maybe_intercept_high_risk(
+        &st, &cfg, "local", "git push", None, None
+    ).await.is_some());
     let st = reopen(st).await;
     let saved = disk(&st);
     let local = saved.approvals.values().next().unwrap();
@@ -276,12 +275,7 @@ async fn repeated_restart_preserves_completed_work_and_only_live_local_approvals
             .status(),
         StatusCode::CONFLICT
     );
-    assert!(
-        server::continue_dsh_task(&st, "running", "继续".into(), "wecom", None)
-            .await
-            .dispatched_task_id()
-            .is_none()
-    );
+    assert!(disk(&st).check_session(Some("session-running"), "").is_err());
     assert!(control(&st, "running", "acknowledge", Some(""))
         .await
         .status()
@@ -621,6 +615,20 @@ async fn repeated_mutation_and_round_limit_stop_without_claiming_completion() {
     assert!(result.reply.contains("上限") && !result.reply.contains("已执行完毕"), "{}", result.reply);
 }
 
+pub(super) async fn resume_card(st: &Arc<BackendState>, prompt: &str) -> MasterMessageInput {
+    let path = st.data_dir.to_string_lossy().to_string();
+    let focus = routing::Focus {
+        workspace: format!("cwd:{}", path.replace('\\', "/").to_ascii_lowercase()),
+        path,
+        task: Some("t-1".into()),
+        session: Some("session-t-1".into()),
+    };
+    let preview = server::confirm::offer(st, prompt.into(), prompt.into(), "续接".into(),
+        vec![focus], None, true, false).await.unwrap();
+    st.append_message(ChatMessage::assistant("chaobot", preview.clone())).await;
+    input(preview.split_once("回复「").unwrap().1.split('」').next().unwrap())
+}
+
 #[tokio::test]
 async fn restart_and_review_continue_only_the_new_instruction_in_the_original_session() {
     let st = fixture().await;
@@ -649,8 +657,7 @@ async fn restart_and_review_continue_only_the_new_instruction_in_the_original_se
         .await
         .unwrap()
         .unwrap();
-    let blocked = server::continue_dsh_task(&st, "t-1", "old work".into(), "desktop", None).await;
-    assert!(blocked.dispatched_task_id().is_none());
+    assert!(disk(&st).check_session(Some("session-t-1"), "").is_err());
     assert!(control(&st, "t-1", "acknowledge", Some("old"))
         .await
         .status()
@@ -659,9 +666,20 @@ async fn restart_and_review_continue_only_the_new_instruction_in_the_original_se
         .await
         .is_err());
 
-    let (a, b) = tokio::join!(
-        server::continue_dsh_task(&st, "t-1", "only next step".into(), "desktop", None),
-        server::continue_dsh_task(&st, "t-1", "only next step".into(), "desktop", None)
+    let confirmation = resume_card(&st, "only next step").await;
+    let duplicate = input(&confirmation.content);
+    let (a, b, _) = tokio::join!(
+        server::handle_master_message(st.clone(), confirmation),
+        server::handle_master_message(st.clone(), duplicate),
+        async {
+            for _ in 0..2 {
+                let list = receive(&mut ws).await;
+                assert_eq!(list["endpoint"], "session/list");
+                ws.send(frame(json!({"type":"rpc-result","id":list["id"],"ok":true,
+                    "value":{"items":[{"sessionId":"session-t-1","cwd":st.data_dir,"running":false}]}
+                }))).await.unwrap();
+            }
+        }
     );
     assert_ne!(
         a.dispatched_task_id().is_some(),
@@ -717,7 +735,7 @@ async fn restart_and_review_continue_only_the_new_instruction_in_the_original_se
     .unwrap();
     let state = disk(&st);
     assert_eq!(state.tasks[0].status, TaskStatus::Completed);
-    assert_eq!(state.messages["t-1"].last().unwrap().content, "new answer");
+    assert_eq!(state.messages[&task.id].last().unwrap().content, "new answer");
     assert!(state.messages["chaobot"]
         .last()
         .unwrap()
@@ -1276,6 +1294,7 @@ async fn list_tasks_and_stop_task_enforce_scope_and_reconciling_safety() {
             submitted_at_ms: 0,
             bridge_generation: None,
             accepted: false,
+            started: false,
             reconciling: true,
             proof: None,
         });
@@ -1421,6 +1440,7 @@ async fn cancel_rejects_wrong_task_id_stale_attempt_and_ambiguous_target() {
                 submitted_at_ms: 0,
                 bridge_generation: Some(conn_id),
                 accepted: true,
+                started: false,
                 reconciling: false,
                 proof: None,
             });
@@ -1511,6 +1531,7 @@ async fn cancel_without_ack_or_with_same_session_conflict_stops_local_only() {
             submitted_at_ms: 0,
             bridge_generation: Some(conn_id),
             accepted: false,
+            started: false,
             reconciling: false,
             proof: None,
         });
@@ -1528,6 +1549,7 @@ async fn cancel_without_ack_or_with_same_session_conflict_stops_local_only() {
             submitted_at_ms: 0,
             bridge_generation: Some(conn_id),
             accepted: true,
+            started: false,
             reconciling: false,
             proof: None,
         });
@@ -1604,6 +1626,7 @@ async fn cancel_degrades_to_local_only_when_dsh_lacks_fenced_cancel() {
             submitted_at_ms: 0,
             bridge_generation: Some(conn_id),
             accepted: true,
+            started: false,
             reconciling: false,
             proof: None,
         });
@@ -1643,7 +1666,7 @@ async fn cancel_degrades_to_local_only_when_dsh_lacks_fenced_cancel() {
     let t = state.tasks.iter().find(|t| t.id == "t-20").unwrap();
     assert_eq!(t.status, TaskStatus::Cancelled);
     assert!(t.needs_review);
-    assert_eq!(t.display_state().label, "送达/结果待核对");
+    assert_eq!(t.display_state().label, "已停止本机跟踪");
     assert!(state.messages["chaobot"]
         .iter()
         .any(|m| m.content.contains("t-20") && m.content.contains("远端状态未知")));
@@ -1666,6 +1689,7 @@ async fn cancel_rpc_timeout_cleans_pending_and_never_fakes_success() {
         submitted_at_ms: 0,
         bridge_generation: Some(conn_id),
         accepted: true,
+        started: false,
         reconciling: false,
         proof: None,
     };
@@ -1708,11 +1732,12 @@ async fn hello_host_home_is_not_overwritten_by_later_ready_home() {
 fn task_display_state_is_consistent_across_receipt_lifecycle() {
     use crate::backend::models::task_display_state;
     let ds = |status, archived, review, attempt, has_r, acc, rec, local| {
-        task_display_state(status, archived, review, attempt, has_r, acc, rec, local)
+        task_display_state(status, archived, review, attempt, has_r, acc, false, rec, local)
     };
     assert_eq!(ds("running", false, false, "a", false, false, false, false).code, "registered");
     assert_eq!(ds("running", false, false, "a", true, false, false, false).code, "awaiting_ack");
-    assert_eq!(ds("running", false, false, "a", true, true, false, false).code, "executing");
+    assert_eq!(ds("running", false, false, "a", true, true, false, false).code, "accepted");
+    assert_eq!(task_display_state("running", false, false, "a", true, true, true, false, false).code, "executing");
     assert_eq!(ds("running", false, false, "a", true, false, true, false).code, "reconciling");
     assert_eq!(ds("queued", false, false, "a", false, false, false, false).code, "queued");
     assert_eq!(ds("queued", false, false, "a", true, true, false, false).code, "dsh_queued");
@@ -1728,7 +1753,7 @@ fn task_display_state_is_consistent_across_receipt_lifecycle() {
 }
 
 #[tokio::test]
-async fn continue_and_acknowledge_sync_to_master_and_paired_outbox() {
+async fn acknowledge_syncs_to_master_and_paired_outbox() {
     let st = fixture().await;
     let paired = "master/paired/[\"bot\",\"alice\"]".to_string();
     st.commit(|s, _| {
@@ -1738,9 +1763,7 @@ async fn continue_and_acknowledge_sync_to_master_and_paired_outbox() {
         s.tasks.push(review);
         s.master_scopes.insert("t-rev".into(), paired.clone());
 
-        let ok = legacy_task("t-ok", "completed", &st.data_dir);
-        s.tasks.push(ok);
-        s.master_scopes.insert("t-ok".into(), paired.clone());
+
         Ok(())
     })
     .await
@@ -1758,20 +1781,6 @@ async fn continue_and_acknowledge_sync_to_master_and_paired_outbox() {
         .mobile_outbox
         .contains_key("ack-review:t-rev:att-rev"));
 
-    let out = routing::CONVERSATION
-        .scope(
-            paired.clone(),
-            server::continue_dsh_task(&st, "t-ok", "跑剩余测试".into(), "desktop", None),
-        )
-        .await;
-    assert_eq!(out.dispatched_task_ids, vec!["t-ok"]);
-    let state = disk(&st);
-    assert!(state.messages["chaobot"].iter().any(|m| {
-        m.id.starts_with("ack-")
-            && m.dispatch_task_id.as_deref() == Some("t-ok")
-            && m.source.as_deref() == Some("desktop")
-            && m.content.contains("本机已登记，正在等待 DSH 受理")
-    }));
 }
 
 #[tokio::test]
@@ -1817,6 +1826,7 @@ async fn plan_confirmation_binding_rejects_modification_expiry_replay_and_tamper
             .await
             .unwrap();
             assert!(preview.contains("执行方案") && preview.contains("优化后指令"), "{preview}");
+            st.append_message(ChatMessage::assistant("chaobot", preview.clone())).await;
             preview
                 .split_once("确认 ")
                 .and_then(|(_, rest)| rest.split('」').next())
@@ -1862,8 +1872,34 @@ async fn plan_confirmation_binding_rejects_modification_expiry_replay_and_tamper
     assert!(expired.dispatched_task_id().is_none() && expired.reply.contains("已过期"), "{}", expired.reply);
     assert!(disk(&st).tasks.is_empty());
 
+    // A failed replacement must retire the old code. This card fit the previous
+    // 4000-byte cap but would be cut short by the paired mobile outbox.
+    let old = offer_plan("有效方案", "仅查看目录").await;
+    let too_long = server::confirm::offer(
+        &st, "大方案".into(), "长".repeat(1120), "列出文件".into(),
+        vec![focus.clone()], None, true, false
+    ).await.unwrap_err();
+    assert!(too_long.contains("缩短"), "{too_long}");
+    assert!(disk(&st).pending_dispatches.is_empty());
+    assert!(server::handle_master_message(st.clone(), input(&format!("确认 {old}"))).await.dispatched_task_id().is_none());
+
+    // A card absent from history, including one truncated before the code,
+    // must never yield executable authority, even for an exact code.
+    let unpublished = server::confirm::offer(
+        &st, "读取".into(), "检查目录".into(), "".into(), vec![focus.clone()], None, true, false
+    ).await.unwrap();
+    let (prefix, rest) = unpublished.split_once("回复「").unwrap();
+    st.append_message(ChatMessage::assistant("chaobot", prefix.to_owned())).await;
+    let denied = server::handle_master_message(st.clone(), input(rest.split('」').next().unwrap())).await;
+    assert!(denied.reply.contains("校验不一致") && disk(&st).tasks.is_empty());
+
     // Valid confirm executes once; replay fails safely.
     let code4 = offer_plan("只读列出文件", "在当前新会话只读列出顶层文件并回复 OK").await;
+    for stale in ["确认".to_owned(), "/confirm".into(), "1".into(), "工作区 1".into(), format!("确认 {code1}")] {
+        let out = server::handle_master_message(st.clone(), input(&stale)).await;
+        assert!(out.dispatched_task_id().is_none(), "{}", out.reply);
+        assert_eq!(disk(&st).pending_dispatches["master/desktop"].code, code4);
+    }
     let first = server::handle_master_message(st.clone(), input(&format!("确认 {code4}"))).await;
     assert!(first.dispatched_task_id().is_some(), "{}", first.reply);
     assert!(first.reply.contains("已登记任务") && first.reply.contains("等待 DSH 确认"), "{}", first.reply);
@@ -1871,6 +1907,77 @@ async fn plan_confirmation_binding_rejects_modification_expiry_replay_and_tamper
     assert!(replay.dispatched_task_id().is_none() && replay.reply.contains("没有对应的待确认任务"), "{}", replay.reply);
     assert_eq!(disk(&st).tasks.len(), 1);
     assert_eq!(disk(&st).tasks[0].last_prompt, "在当前新会话只读列出顶层文件并回复 OK");
+}
+
+#[tokio::test]
+async fn paired_phone_can_confirm_only_the_complete_current_desktop_plan_once() {
+    let st = fixture().await;
+    let scope = {
+        let mut cfg = st.config.write().await;
+        cfg.wecom.enabled = true;
+        cfg.wecom.share_desktop = true;
+        cfg.wecom.bot_id = "testbot".into();
+        cfg.wecom.allowed_user_id = "alice".into();
+        cfg.wecom.desktop_scope()
+    };
+    let path = st.data_dir.to_string_lossy().to_string();
+    let (mut bridge, _) = connect_cancel_bridge(&st, &path).await;
+    bridge.send(frame(json!({
+        "type":"stream-item","streamId":"$workspaces",
+        "value":{"type":"baseline","value":{"items":[
+            {"id":"ws-1","name":"demo","path":path,"sessionIds":[]}
+        ]}}
+    }))).await.unwrap();
+    wait_for_workspace(&st, 1).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let state = st.clone();
+    let listener_job = tokio::spawn(async move {
+        let ws = wecom::connect(&url, "testbot", "fake").await.unwrap();
+        let cfg = state.config.read().await.wecom.clone();
+        wecom::listen(state, ws, &cfg, &mut Default::default()).await
+    });
+    let mut phone = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+    let auth = receive(&mut phone).await;
+    phone.send(frame(json!({"headers":auth["headers"],"errcode":0}))).await.unwrap();
+
+    let mut codes = Vec::new();
+    for suffix in ["最初要求", "修改后的要求"] {
+        let mut request = input(&format!("派单：在 demo 工作区列出文件，{}，{suffix}", "细".repeat(900)));
+        request.repo_root = Some(path.clone());
+        let card = server::handle_master_message(st.clone(), request).await;
+        assert!(receive_alice_push(&mut phone).await.starts_with("【桌面】"));
+        let mobile = receive_alice_push(&mut phone).await;
+        assert_eq!(mobile, card.reply);
+        assert!(mobile.contains(suffix) && mobile.len() <= crate::backend::mobile::NOTICE_BYTES);
+        codes.push(mobile.split_once("回复「").unwrap().1.split('」').next().unwrap().to_owned());
+    }
+    let plan = disk(&st).pending_dispatches[&scope].clone();
+    assert_ne!(plan.compute_hash("master/desktop"), plan.plan_hash);
+    let mut changed = plan.clone();
+    changed.options = Some(serde_json::from_value(json!({"permission":"other"})).unwrap());
+    assert_ne!(plan.plan_hash, changed.compute_hash(&scope));
+    for (id, chat, text) in [
+        ("bare", "single", "确认"), ("old", "single", &codes[0]), ("other", "group", &codes[1])
+    ] {
+        let reply = wecom_reply(&mut phone, id, "alice", chat, text).await;
+        assert!(reply.contains("未派单"), "{reply}");
+        assert!(disk(&st).tasks.is_empty());
+    }
+    let reply = wecom_reply(&mut phone, "ok", "alice", "single", &codes[1]).await;
+    assert!(reply.contains("已登记任务"), "{reply}");
+    let replay = server::handle_master_message(st.clone(), input(&codes[1])).await;
+    assert!(replay.dispatched_task_id().is_none());
+    let state = disk(&st);
+    assert_eq!(state.tasks.len(), 1);
+    assert_eq!(state.tasks[0].last_prompt, plan.prompt);
+    assert_eq!(state.master_scopes[&state.tasks[0].id], scope);
+    assert!(state.messages["chaobot"].iter().any(|m|
+        m.id.starts_with("ack-") && m.source.as_deref() == Some("wecom")
+        && m.content.contains("本机已登记，正在等待 DSH 受理")
+    ));
+    listener_job.abort();
 }
 
 #[tokio::test]

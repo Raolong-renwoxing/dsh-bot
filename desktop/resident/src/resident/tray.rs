@@ -53,6 +53,32 @@ fn icon(hwnd: HWND, operation: u32, host: &Host) -> io::Result<()> {
     }
 }
 
+// Unpackaged Windows installations can reject WinRT toasts. Reuse the
+// existing tray icon and the same deduplicated milestone in that case.
+pub(super) fn balloon(host: &Host, title: &str, body: &str) -> io::Result<()> {
+    fn copy_text(dst: &mut [u16], text: &str) {
+        let mut offset = 0;
+        for ch in text.chars() {
+            if offset + ch.len_utf16() >= dst.len() {
+                break;
+            }
+            offset += ch.encode_utf16(&mut dst[offset..]).len();
+        }
+    }
+    let mut data = NOTIFYICONDATAW::default();
+    data.cbSize = std::mem::size_of_val(&data) as u32;
+    data.hWnd = host.hwnd as HWND;
+    data.uID = 1;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    copy_text(&mut data.szInfoTitle, title);
+    copy_text(&mut data.szInfo, body);
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn refresh(hwnd: HWND, host: &Host) {
     let ok = icon(hwnd, NIM_MODIFY, host)
         .or_else(|_| icon(hwnd, NIM_ADD, host))
@@ -113,7 +139,7 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         return DefWindowProcW(hwnd, msg, w, l);
     };
     match msg {
-        CALLBACK if l as u32 == WM_LBUTTONUP => host.open(None),
+        CALLBACK if matches!(l as u32, WM_LBUTTONUP | NIN_BALLOONUSERCLICK) => host.open(None),
         CALLBACK if l as u32 == WM_RBUTTONUP => menu(hwnd, host),
         WM_TIMER if w == RETRY => refresh(hwnd, host),
         SUMMARY => refresh(hwnd, host),

@@ -7,6 +7,9 @@ use super::routing;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+// Shared with dispatch previews. An executable plan must fit in a single notice.
+pub(super) const NOTICE_BYTES: usize = 3600;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Notice {
     pub scope: String,
@@ -63,8 +66,8 @@ fn preview(a: &ApprovalRequest) -> Option<String> {
 
 impl PersistedState {
     pub(super) fn queue_mobile(&mut self, key: &str, scope: String, mut body: String) {
-        if body.len() > 3600 {
-            body.truncate(body.floor_char_boundary(3600));
+        if body.len() > NOTICE_BYTES {
+            body.truncate(body.floor_char_boundary(NOTICE_BYTES - "…\n完整内容已保存在电脑端。".len()));
             body.push_str("…\n完整内容已保存在电脑端。");
         }
         let seq = self.mobile_outbox.values().map(|n| n.seq).max().unwrap_or(0) + 1;

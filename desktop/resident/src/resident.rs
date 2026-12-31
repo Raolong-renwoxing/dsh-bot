@@ -134,7 +134,7 @@ async fn accept(app: Arc<Host>, mut server: NamedPipeServer) -> io::Result<()> {
     }
 }
 
-fn notify(app: &Arc<Host>, notice: backend::notifications::Notice) -> windows::core::Result<()> {
+fn notify(app: &Arc<Host>, notice: &backend::notifications::Notice) -> windows::core::Result<()> {
     use windows::{
         core::{h, HSTRING},
         Foundation::TypedEventHandler,
@@ -186,8 +186,10 @@ fn background(profile: Profile) -> Result<(), String> {
                 *handle.summary.lock().unwrap() = update.summary;
                 handle.refresh();
                 for notice in update.notices {
-                    if let Err(error) = notify(&handle, notice) {
-                        eprintln!("系统通知失败：{error}");
+                    if let Err(error) = notify(&handle, &notice) {
+                        if let Err(tray_error) = tray::balloon(&handle, &notice.title, &notice.body) {
+                            eprintln!("系统通知失败：{error}，托盘提醒失败：{tray_error}");
+                        }
                     }
                 }
             }

@@ -175,7 +175,7 @@ impl Inbox {
                     .collect::<Vec<_>>()
                     .join("，");
                 let hint = if workspace {
-                    "。选工作区请回复「工作区 编号」"
+                    "。选工作区请回复「确认 本次确认码 编号」"
                 } else {
                     ""
                 };

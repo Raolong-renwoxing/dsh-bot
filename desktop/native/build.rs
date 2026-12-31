@@ -4,7 +4,12 @@ fn main(){
                  "../../LICENSE-APACHE", "../../LICENSE-MIT", "../../NOTICE", "README.md"] {
         println!("cargo:rerun-if-changed={path}");
     }
-    embed_resource::compile_for("chaobot.rc", ["chaobot-native"], embed_resource::NONE)
+    let version = env!("CARGO_PKG_VERSION");
+    let macros = [
+        format!("CHAOBOT_VERSION={version}"),
+        format!("CHAOBOT_VERSION_NUM={},0", version.replace('.', ",")),
+    ];
+    embed_resource::compile_for("chaobot.rc", ["chaobot-native"], &macros)
         .manifest_required()
         .unwrap();
     println!("cargo:rerun-if-changed=assets");

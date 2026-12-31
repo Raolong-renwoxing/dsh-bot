@@ -1336,8 +1336,8 @@ pub(super) async fn run_dsh_desktop_turn(
     existing_session_id: Option<&str>,
     timeout_secs: u64,
     options: Option<&crate::backend::models::DshOptions>,
-    progress: Option<(&super::state::BackendState, &str, &str, Option<&Route>)>,
-    binding: Option<&(u64, super::routing::Focus)>,
+    progress: (&super::state::BackendState, &str, &str, Option<&Route>),
+    binding: &(u64, super::routing::Focus),
 ) -> Result<DshTurnOutcome, String> {
     if !bridge.is_connected() {
         return Err(
@@ -1360,9 +1360,11 @@ pub(super) async fn run_dsh_desktop_turn(
         return Err("目标路径对应多个工作区，未执行。".into());
     }
 
-    if let Some((id, focus)) = binding {
+    {
+        let (id, focus) = binding;
         let discovered = matched_ws_id.is_none() && focus.workspace.starts_with("cwd:");
         if *id != connection.id
+            || focus.session.as_deref() != existing_session_id
             || !same_path(&focus.path, working_dir)
             || (!discovered && matched_ws_id.as_ref() != Some(&focus.workspace))
         {
@@ -1389,9 +1391,7 @@ pub(super) async fn run_dsh_desktop_turn(
             let s = live.next().ok_or("原会话已归档或不存在。")?;
             if live.next().is_some()
                 || s.active
-                || !(s.directory().is_some_and(|p| same_path(p, working_dir))
-                    || (binding.is_none()
-                        && s.cwd.as_deref().is_some_and(|p| same_path(p, working_dir))))
+                || !s.directory().is_some_and(|p| same_path(p, working_dir))
             {
                 return Err("原会话忙碌或目录不一致，未执行。".into());
             }
@@ -1417,16 +1417,15 @@ pub(super) async fn run_dsh_desktop_turn(
     {
         return Err("该 DSH 会话正在执行另一轮任务，请等待本轮完成。".into());
     }
+    let (state, task_id, attempt, route) = progress;
     let mut turn = ActiveTurn {
         bridge,
         session: &session_id,
-        route: progress.and_then(|(_, _, _, route)| route),
+        route,
         questions: HashSet::new(),
         approvals: HashSet::new(),
     };
-    if let Some((state, task_id, attempt, _)) = progress {
-        state.update_dsh_progress(task_id, attempt, &session_id, TaskStatus::Running).await?;
-    }
+    state.update_dsh_progress(task_id, attempt, &session_id, TaskStatus::Running).await?;
     if let Some(options) = options {
         bridge.apply_options(&connection,&session_id, options).await?;
     }
@@ -1439,12 +1438,8 @@ pub(super) async fn run_dsh_desktop_turn(
         session_id
     )];
 
-    let attempt = progress.map(|(_, _, id, _)| id.to_owned())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let request_id = format!("chaobot-{attempt}");
-    if let Some((state, id, _, _)) = progress {
-        state.prepare_dsh_request(id, &attempt, &session_id, &connection, &request_id).await?;
-    }
+    state.prepare_dsh_request(task_id, attempt, &session_id, &connection, &request_id).await?;
     let ack = bridge.call_bound(&connection, "session/prompt", json!({
         "request": {
             "requestId": request_id,
@@ -1453,13 +1448,11 @@ pub(super) async fn run_dsh_desktop_turn(
             "content": [{ "type": "text", "text": prompt }]
         }
     })).await?;
-    let verified_protocol = ack["accepted"] == true && progress.is_some();
-    if let Some((state, id, _, _)) = progress {
-        if !verified_protocol && ack != json!({}) && ack != json!({"ok":true}) {
-            return Err("DSH 返回了无法识别的回执，请核对原会话状态。".into());
-        }
-        state.acknowledge_dsh_request(id, &attempt, verified_protocol).await?;
+    let verified_protocol = ack["accepted"] == true;
+    if !verified_protocol && ack != json!({}) && ack != json!({"ok":true}) {
+        return Err("DSH 返回了无法识别的回执，请核对原会话状态。".into());
     }
+    state.acknowledge_dsh_request(task_id, attempt, verified_protocol).await?;
 
     let dur = if timeout_secs == 0 {
         Duration::from_secs(1800)
@@ -1468,6 +1461,7 @@ pub(super) async fn run_dsh_desktop_turn(
     };
 
     let wait_res = tokio::time::timeout(dur, async {
+        let mut in_turn = false;
         let mut accumulated = String::new();
         let mut thinking_chunks = Vec::<String>::new();
         let mut seen = HashSet::new();
@@ -1495,7 +1489,6 @@ pub(super) async fn run_dsh_desktop_turn(
                 Ok(DshBridgeEvent::Waterfall { event, agent_id, key, request })
                     if agent_id == session_id && !key.event.is_empty() =>
                 {
-                    let Some((state, task_id, attempt, route)) = progress else { continue };
                     if !seen.insert(key.clone()) {
                         continue;
                     }
@@ -1524,9 +1517,7 @@ pub(super) async fn run_dsh_desktop_turn(
                     } else if !turn.approvals.remove(&key) {
                         continue;
                     }
-                    if let Some((state, task_id, attempt, _)) = progress {
-                        state.update_dsh_progress(task_id, attempt, &session_id, turn.status()).await?;
-                    }
+                    state.update_dsh_progress(task_id, attempt, &session_id, turn.status()).await?;
                 }
                 Ok(DshBridgeEvent::StreamItem { stream_id, value })
                     if stream_id == follow_stream_id =>
@@ -1548,6 +1539,19 @@ pub(super) async fn run_dsh_desktop_turn(
                         .unwrap_or("");
 
                     if verified_protocol && kind != "turn/end" {
+                        // A queue ACK or another turn on the same session is not evidence
+                        // that DSH has started processing the approved instruction.
+                        if kind == "turn/start" {
+                            in_turn = inner["data"]["turn"].is_u64();
+                        } else if in_turn && kind == "user/message"
+                            && inner["surfaceOp"] == "append"
+                            && inner["data"]["source"]["kind"] == "user"
+                            && inner["data"]["source"]["rpcId"] == request_id
+                            && inner["data"]["content"] == json!([{"type":"text","text":prompt}])
+                        {
+                            state.mark_dsh_started(task_id, attempt, &request_id).await?;
+                            in_turn = false;
+                        }
                         continue;
                     }
                     match kind {
@@ -1780,16 +1784,18 @@ fn bundled_plugin() -> String {
     static PLUGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PLUGIN
         .get_or_init(|| {
-            let dir = super::state::resolve_data_dir().join("chaobot-bridge-0.2.0");
+            // Keep prior installations intact. Derive the directory from the
+            // same manifest shipped in the EXE and the stand-alone package.
+            const MANIFEST: &str = include_str!("../../../../packages/dsh-desktop-bridge/package.json");
+            let package: Value = serde_json::from_str(MANIFEST).expect("bundled bridge manifest");
+            let version = package["version"].as_str().expect("bundled bridge version");
+            let dir = super::state::resolve_data_dir().join(format!("chaobot-bridge-{version}"));
             let files = [
                 (
                     "index.js",
                     include_str!("../../../../packages/dsh-desktop-bridge/index.js"),
                 ),
-                (
-                    "package.json",
-                    include_str!("../../../../packages/dsh-desktop-bridge/package.json"),
-                ),
+                ("package.json", MANIFEST),
                 (
                     "cordis.patch.yml",
                     include_str!("../../../../packages/dsh-desktop-bridge/cordis.patch.yml"),

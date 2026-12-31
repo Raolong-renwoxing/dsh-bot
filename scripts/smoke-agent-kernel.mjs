@@ -147,7 +147,11 @@ try {
   assert.equal((await send(chain)).content,'六次回执均收到');
   const last=requests.at(-1);
   assert.ok(JSON.stringify(last).includes('OLD-8427'));
-  assert.equal(last.tools.length,10);
+  assert.deepEqual(last.tools.map(t=>t.function.name).sort(),[
+    'chaobot_list_tasks','chaobot_stop_task','dsh_configure_session','dsh_dispatch_or_resume',
+    'dsh_list_options','dsh_list_sessions','dsh_list_workspaces','dsh_read_session',
+    'memory_recall','memory_store','session_search','wecom_send_file'
+  ]);
   assert.deepEqual(last.messages.filter(m=>m.role==='tool').map(m=>m.tool_call_id),Array.from({length:6},(_,i)=>'chain-'+i));
   const trace=state().daemonLogs.find(l=>l.includes('zeroclaw_kernel::Agent::turn')&&l.includes('requests=7 tools=6'));
   assert.ok(trace);

@@ -81,6 +81,7 @@ pub fn task_display_state(
     attempt_id: &str,
     has_receipt: bool,
     receipt_accepted: bool,
+    receipt_started: bool,
     receipt_reconciling: bool,
     has_local_approval: bool,
 ) -> TaskDisplayState {
@@ -91,6 +92,14 @@ pub fn task_display_state(
             label: "已归档",
             next_step: "",
             tone: Muted,
+        };
+    }
+    if status == "cancelled" && !attempt_id.starts_with("apr-") {
+        return TaskDisplayState {
+            code: if needs_review { "needs_review" } else { "cancelled" },
+            label: "已停止本机跟踪",
+            next_step: if needs_review { "远端状态未知，请在 DSH 核对原会话" } else { "" },
+            tone: if needs_review { Amber } else { Muted },
         };
     }
     if needs_review {
@@ -118,6 +127,12 @@ pub fn task_display_state(
             code: "awaiting_ack",
             label: "已提交 · 等待 DSH 确认",
             next_step: "尚未收到 DSH 受理回执，请勿重复派单",
+            tone: Mist,
+        },
+        "running" if !receipt_started => TaskDisplayState {
+            code: "accepted",
+            label: "DSH 已受理",
+            next_step: "等待 DSH 确认开始执行，请勿重复派单",
             tone: Mist,
         },
         "running" => TaskDisplayState {
@@ -220,6 +235,7 @@ impl WorkerTask {
             &self.attempt_id,
             has_receipt,
             accepted,
+            self.dsh_receipt.as_ref().is_some_and(|r| r.started),
             reconciling,
             false,
         )
@@ -583,6 +599,8 @@ pub struct DshReceipt {
     #[serde(skip)]
     pub bridge_generation: Option<u64>,
     pub accepted: bool,
+    #[serde(default)]
+    pub started: bool,
     pub reconciling: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<DshProof>,

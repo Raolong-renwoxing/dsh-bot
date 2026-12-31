@@ -62,7 +62,6 @@ async function until(check, what) {
 }
 function follow(value) {ws.send(JSON.stringify({type:'stream-item',streamId:'$workspaces',value}));}
 async function connect(archivedSessionIds) {
-  const initialPulls = pulls;
   ws = new WebSocket('ws://127.0.0.1:8787/bridge?token=workspace-fixture');
   await once(ws,'open',{signal:AbortSignal.timeout(5000)});
   ws.onmessage = ({data}) => {
@@ -83,7 +82,17 @@ async function connect(archivedSessionIds) {
   ws.send(JSON.stringify({type:'hello',clientId:'workspace-fixture'}));
   follow({type:'baseline',value:{items:spaces,archivedSessionIds,pinnedSessionIds:[]}});
   await until(async()=> (await get('status')).workspaceCount>0,'workspace baseline');
-  await until(()=>pulls>initialPulls,'window refreshing sessions after connection');
+  await until(async()=>JSON.stringify((await get('status')).archivedSessionIds)===JSON.stringify(archivedSessionIds),'archive baseline');
+}
+// The single-column window requests sessions from chat, on demand.
+async function ask(text){
+  const history=()=>JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).messages.chaobot;
+  const before=history().length;
+  const edit=ps('edits',String(testWindows(dir)[0].Id)).split(/\s+/)[0];
+  ps('settext',edit,text);
+  ps('postkey',edit,'','13');
+  await until(()=>history().slice(before).some(m=>m.role==='assistant'),'reply to '+text);
+  return history().at(-1).content;
 }
 async function capture(name) {
   await delay(500);
@@ -112,13 +121,14 @@ try {
   await launch();
   await connect([]);
   await capture('initial');
-  click(365,340);
+  const initial=await ask('/sessions');
+  assert.ok(initial.includes('北区清单')&&initial.includes('南区回归测试')&&initial.includes('更新说明'));
   await capture('details');
-  click(365,340);
-  await delay(250);
   const count = pulls;
   follow({type:'archived',archivedSessionIds:['a']});
-  await until(()=>pulls>count,'window refreshing sessions after archive');
+  await until(async()=> (await get('status')).archivedSessionIds.includes('a'),'archive');
+  const visible=await ask('/sessions');
+  assert.ok(!visible.includes('北区清单')&&visible.includes('南区回归测试'));
   await capture('archived');
   const refreshed = pulls>count;
   const status = await get('status');
@@ -129,20 +139,21 @@ try {
   assert.equal(rows.sessions[0].cwd,spaces[1].path);
   assert.ok(refreshed,'open window did not pick up archive change');
   // This is the only visible Downloads session after the northern one is archived.
-  click(85,264);
-  await until(()=>opened!==undefined,'selecting a native conversation from the sidebar');
+  const south=await ask('/read b');
+  assert.ok(south.includes('已核对南区清单')&&!south.includes('PRIVATE_FIXTURE'),south);
   assert.equal(opened,'b');
   await capture('south');
-  click(85,68);
-  await delay(600);
   const archivedPulls = pulls;
   follow({type:'archived',archivedSessionIds:[]});
-  await until(()=>pulls>archivedPulls,'window refreshing sessions after restore');
+  await until(async()=> !(await get('status')).archivedSessionIds.length,'restore');
+  assert.ok((await ask('/sessions')).includes('北区清单') && pulls>archivedPulls);
   await capture('restored');
   assert.deepEqual((await get('sessions')).sessions.map(s=>s.id),['a','b','c']);
   ws.close();
   await until(async()=>!(await get('status')).connected,'disconnect');
   await connect(['b']);
+  const reconnected=await ask('/sessions');
+  assert.ok(!reconnected.includes('南区回归测试')&&reconnected.includes('更新说明'));
   await capture('reconnected');
   assert.deepEqual((await get('sessions')).sessions.map(s=>s.id),['a','c']);
   await close();
@@ -157,7 +168,7 @@ try {
   await capture('restarted');
   assert.deepEqual((await get('sessions')).sessions.map(s=>s.id),['b','c']);
   const approval=()=>JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).approvals.ap;
-  click(503,364);
+  click(400,330);
   await until(()=>approval().status==='rejected','native rejection');
   assert.ok(!approval().execution);
   await capture('rejected');
@@ -189,7 +200,7 @@ try {
   await capture('pending');
   const echo=()=>JSON.parse(readFileSync(join(dir,'state.json'),'utf8')).approvals['echo-only'];
   assert.equal(echo().commandPreview,'echo chaobot-smoke');
-  click(870,364);
+  click(754,330);
   await until(()=>echo().execution==='succeeded','native approval of echo');
   await capture('approved');
   const edit=ps('edits',String(testWindows(dir)[0].Id)).split(/\s+/)[0];

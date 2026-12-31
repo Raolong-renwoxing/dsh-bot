@@ -176,10 +176,24 @@ impl ResumeRef {
     }
 }
 
+const DISPATCH_VERBS: &[&str] = &["新建", "创建", "新开", "换一个", "继续", "续接", "续跑"];
+
 fn has_dispatch_verb(text: &str) -> bool {
-    ["新建", "创建", "新开", "换一个", "继续", "续接", "续跑"]
-        .iter()
-        .any(|verb| text.contains(verb))
+    DISPATCH_VERBS.iter().any(|verb| text.contains(verb))
+}
+
+// An explicit but unresolved destination must not inherit the last workspace.
+// This guard only removes a fallback, it never authorizes a new target.
+fn unresolved_destination(subject: &str) -> bool {
+    let Some(at) = DISPATCH_VERBS.iter().filter_map(|verb| subject.find(verb)).min() else {
+        return false;
+    };
+    let Some((_, place)) = subject[..at].rsplit_once(['在', '到']) else {
+        return false;
+    };
+    let place = place.trim().trim_end_matches(['里', '下']).trim();
+    !matches!(place, "" | "这里" | "这" | "当前" | "这个" | "这个目录" | "当前目录"
+        | "原目录" | "该目录" | "这个工作区" | "当前工作区" | "原工作区" | "原会话" | "当前会话")
 }
 
 fn previous_question<'a>(
@@ -313,10 +327,11 @@ impl Targets {
             || (resume_ref.is_some() && session.is_none())
             || (selected.is_none()
                 && session.is_none()
-                && text.contains("目录")
-                && !["这个目录", "该目录", "原目录", "当前目录"]
-                    .iter()
-                    .any(|s| text.contains(s)))
+                && (unresolved_destination(subject)
+                    || (text.contains("目录")
+                        && !["这个目录", "该目录", "原目录", "当前目录"]
+                            .iter()
+                            .any(|s| text.contains(s)))))
         {
             next = None;
         }
@@ -355,6 +370,7 @@ impl Targets {
                     "status_label": ds.label,
                     "next_step": ds.next_step,
                     "accepted": t.dsh_receipt.as_ref().map(|r| r.accepted),
+                    "started": t.dsh_receipt.as_ref().map(|r| r.started),
                     "reconciling": t.reconciling(),
                     "review_required": t.needs_review,
                     "updated": t.updated_at,
@@ -379,6 +395,7 @@ impl Targets {
                     "status_label": ds.label,
                     "next_step": ds.next_step,
                     "accepted": t.dsh_receipt.as_ref().map(|r| r.accepted),
+                    "started": t.dsh_receipt.as_ref().map(|r| r.started),
                     "reconciling": t.reconciling(),
                     "review_required": t.needs_review,
                     "updated": t.updated_at,

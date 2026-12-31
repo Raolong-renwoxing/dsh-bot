@@ -1,6 +1,6 @@
 {
   "name": "dsh-bot-desktop-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Thin Cordis host bridge plugin connecting a running DeepSeek Harness Desktop instance to the standalone DSH Bot desktop app.",
   "type": "module",
   "main": "./index.js",

@@ -1,5 +1,30 @@
 #include "../quick/quick.rc"
 
+#define STRINGIFY_INNER(x) #x
+#define STRINGIFY(x) STRINGIFY_INNER(x)
+1 VERSIONINFO
+FILEVERSION CHAOBOT_VERSION_NUM
+PRODUCTVERSION CHAOBOT_VERSION_NUM
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "FileDescription", "ChaoBot"
+            VALUE "ProductName", "ChaoBot"
+            VALUE "OriginalFilename", "ChaoBot.exe"
+            VALUE "FileVersion", STRINGIFY(CHAOBOT_VERSION)
+            VALUE "ProductVersion", STRINGIFY(CHAOBOT_VERSION)
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
+
 32512 ICON "../resident/icon.ico"
 LICENSE_APACHE RCDATA "../../LICENSE-APACHE"
 LICENSE_MIT RCDATA "../../LICENSE-MIT"

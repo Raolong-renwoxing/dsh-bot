@@ -564,7 +564,6 @@ pub(super) struct MasterMessageOutcome {
     pub reply: String,
     pub intercepted: bool,
     pub dispatched_task_ids: Vec<String>,
-    pub task: Option<WorkerTask>,
     pub outbound_files: Vec<std::path::PathBuf>,
 }
 
@@ -579,7 +578,6 @@ impl MasterMessageOutcome {
             reply,
             intercepted: false,
             dispatched_task_ids: Vec::new(),
-            task: None,
             outbound_files: Vec::new(),
         }
     }
@@ -715,7 +713,6 @@ async fn run_master_message(
                         reply: msg,
                         intercepted: true,
                         dispatched_task_ids: Vec::new(),
-                        task: None,
                         outbound_files: Vec::new(),
                     };
                 }
@@ -818,7 +815,6 @@ async fn run_master_message(
                         reply: reply.content,
                         intercepted: reply.intercepted,
                         dispatched_task_ids: reply.dispatched_task_ids,
-                        task: None,
                         outbound_files: reply.outbound_files,
                     }
                 }
@@ -908,160 +904,6 @@ pub(super) async fn post_session_message(
             .await
     });
     Json(json!({ "ok": true })).into_response()
-}
-
-pub(super) async fn continue_dsh_task(
-    st: &Arc<BackendState>,
-    session_id: &str,
-    content: String,
-    source: &'static str,
-    options: Option<DshOptions>,
-) -> MasterMessageOutcome {
-    let reject = |reason: String| async move {
-        if source == "desktop" {
-            MasterMessageOutcome::text(reason)
-        } else {
-            clarify_dispatch(st, reason).await
-        }
-    };
-    let archived = st.dsh_bridge.archived_session_ids().await;
-    let task = st
-        .state
-        .read()
-        .await
-        .tasks
-        .iter()
-        .find(|t| {
-            t.id == session_id
-                && t.worker == WorkerKind::Dsh
-                && !t.archived
-                && !t
-                    .native_session_id
-                    .as_ref()
-                    .is_some_and(|id| archived.contains(id))
-        })
-        .cloned();
-    let Some(mut task) = task else {
-        return reject("会话已归档或不存在，请重新派单。".into()).await;
-    };
-    if let Err(err) = task.check_start() {
-        return reject(err).await;
-    }
-    if source == "desktop" && st.state.read().await.master_scopes.get(session_id)
-        .is_some_and(|owner|owner.starts_with("master/paired/") && owner != &routing::scope())
-    {
-        return reject("此任务属于另一个绑定的私聊，请在原账号继续。".into()).await;
-    }
-    if task.status == TaskStatus::Paused && !task.attempt_id.starts_with("apr-") {
-        return reject(format!(
-            "任务 {} 尚未结束，未重复派单。{}",
-            task.id, task.last_output_preview
-        ))
-        .await;
-    }
-    let mut binding = None;
-    if source == "wecom" {
-        let scope = routing::scope();
-        let state = st.state.read().await;
-        let focus = state.focus.get(&scope).filter(|_| state.master_scopes.get(session_id)==Some(&scope)).cloned();
-        drop(state);
-        let conn = st.dsh_bridge.connection().await;
-        if let (Some(f), Some(c)) = (focus, conn) {
-            if f.task.as_deref() == Some(session_id) && f.session.as_ref().is_none_or(|s| Some(s)==task.native_session_id.as_ref())
-                && super::dsh_bridge::same_path(&f.path, &task.repo_root)
-            {
-                binding = Some((c.id, f));
-            }
-        }
-    }
-    if task
-        .native_session_id
-        .as_deref()
-        .is_none_or(|id| id.trim().is_empty() || id.starts_with("dsh_t-"))
-        || (source == "wecom" && binding.is_none())
-    {
-        return reject("未能连接原会话。请检查 DSH 桌面端和桥接，未新建任务。".into()).await;
-    }
-    let now = Utc::now().to_rfc3339();
-    let user = ChatMessage {
-        id: format!("u-{}", Uuid::new_v4().simple()),
-        session_id: session_id.to_owned(),
-        role: "user".into(),
-        source: Some(source.into()),
-        content: content.clone(),
-        thinking: None,
-        created_at: now,
-        streaming: None,
-        steps: None,
-        dispatch_task_id: None,
-        approval_id: None,
-        error_card: None,
-    };
-
-    let cfg = st.config.read().await.clone();
-    if let Some(reply) =
-        maybe_intercept_high_risk(st, &cfg, session_id, &content, None, Some(&user)).await
-    {
-        return MasterMessageOutcome {
-            reply,
-            intercepted: true,
-            dispatched_task_ids: Vec::new(),
-            task: None,
-            outbound_files: vec![],
-        };
-    }
-    let deliver_files =
-        source == "wecom" && crate::backend::routing::wants_wecom_file_delivery(&content);
-    if deliver_files && cfg.wecom.shared_scope().is_some_and(|s|s != routing::scope()) {
-        return reject("请在已绑定的企微私聊中请求文件。".into()).await;
-    }
-    let polished = polish_dsh_prompt(&content, Some(&task.title), deliver_files);
-    let previous = task.attempt_id.clone();
-    task.begin_attempt();
-    task.last_prompt = polished.clone();
-    task.deliver_files_to_wecom = deliver_files;
-    task.last_output_preview = "正在 DSH 桌面端继续执行…".into();
-    let reply = format!(
-        "已续接并登记任务 `{}` · 工作区 `{}`：本机已受理，正在等待 DSH 确认。完成后会在这里汇报。",
-        task.id, task.project_name
-    );
-    let mut ack = ChatMessage::assistant(
-        "chaobot",
-        format!(
-            "任务 `{}` · 工作区 `{}`（续接原会话）：本机已登记，正在等待 DSH 受理。",
-            task.id, task.project_name
-        ),
-    );
-    ack.id = format!("ack-{}", Uuid::new_v4().simple());
-    ack.source = Some(source.into());
-    ack.dispatch_task_id = Some(task.id.clone());
-    if let Err(err) = st
-        .commit(|state, events| {
-            state.check_session(task.native_session_id.as_deref(), &task.id)?;
-            let current = state
-                .tasks
-                .iter_mut()
-                .find(|t| t.id == task.id && t.attempt_id == previous)
-                .ok_or("任务已更新，未重复派单。")?;
-            current.check_start()?;
-            *current = task.clone();
-            state.record_message(user, events);
-            state.record_message(ack, events);
-            events.push(WsServerEvent::TaskUpdated { task: task.clone() });
-            Ok(())
-        })
-        .await
-    {
-        return reject(err).await;
-    }
-    start_worker(st.clone(), task.clone(), polished, options, binding);
-    MasterMessageOutcome {
-        reply,
-        intercepted: false,
-        dispatched_task_ids: vec![session_id.to_owned()],
-        task: Some(task),
-        outbound_files: vec![],
-    }
 }
 
 fn normalize_workspace_key(raw: &str) -> String {
@@ -2584,26 +2426,23 @@ fn conflict(message: impl Into<String>) -> Response {
         .into_response()
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn spawn_worker_task(
     st: Arc<BackendState>,
-    worker: WorkerKind,
-    prompt: String,
-    repo_root: String,
-    isolate: bool,
-    native_session_id: Option<String>,
     source: &str,
-    options: Option<DshOptions>,
-    deliver_files_to_wecom: bool,
-    binding: Option<(u64, Focus)>,
-    confirmation: Option<(&str, &str)>,
+    bridge: u64,
+    plan: &routing::PendingDispatch,
+    index: usize,
 ) -> Result<WorkerTask, String> {
+    // Derive all execution arguments from the very plan consumed below.
+    let focus = plan.choices.get(index).ok_or("未找到已确认的目标。")?;
+    let worker = WorkerKind::Dsh;
+    let prompt = plan.prompt.clone();
+    let repo_root = focus.path.clone();
+    let bound_session = focus.session.clone();
+    let deliver_files_to_wecom = plan.deliver_files;
     if deliver_files_to_wecom && st.config.read().await.wecom.shared_scope().is_some_and(|s|s != routing::scope()) {
         return Err("请在已绑定的企微私聊中请求文件。".into());
     }
-    let bound_session = native_session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
     if let Some(sid) = &bound_session {
         if st.dsh_bridge.archived_session_ids().await.contains(sid) {
             return Err("会话已归档，请先在 DSH 恢复会话。".into());
@@ -2628,7 +2467,7 @@ async fn spawn_worker_task(
         .await?;
 
     let (working_dir, worktree_path, branch_name) =
-        prepare_workspace(&repo_root, &id, isolate && bound_session.is_none()).await;
+        prepare_workspace(&repo_root, &id, false).await;
     let project_name = repo_root
         .split(['/', '\\'])
         .rfind(|s| !s.is_empty())
@@ -2658,11 +2497,11 @@ async fn spawn_worker_task(
         archived: false,
         unread: false,
         last_prompt: prompt.clone(),
-        last_output_preview: format!("正在通过 {} 桥接执行任务…", worker.display_name()),
+        last_output_preview: "本机已登记，等待 DSH 受理。".into(),
         diff_summary: None,
         diff_patch: None,
         terminal_tail: Some(vec![format!(
-            "[{}] 已派发 {} 至工作区 {}{}",
+            "[{}] 本机已登记 {} 任务，工作区 {}{}",
             chrono::Local::now().format("%H:%M:%S"),
             worker.display_name(),
             working_dir,
@@ -2719,8 +2558,7 @@ async fn spawn_worker_task(
         role: "assistant".into(),
         source: Some(source.into()),
         content: format!(
-            "任务 `{id}` · 工作区 `{project_name}`{session_note}{branch_note}：本机已登记，正在等待 {}受理。",
-            worker.display_name(),
+            "任务 `{id}` · 工作区 `{project_name}`{session_note}{branch_note}：本机已登记，正在等待 DSH 受理。",
         ),
         thinking: None,
         created_at: now,
@@ -2731,42 +2569,16 @@ async fn spawn_worker_task(
         error_card: None,
     };
     let scope = routing::scope();
-    let mut focus = binding.as_ref().map(|(_,f)|f.clone());
-    if focus.is_none() && scope.starts_with("master/paired/") {
-        let spaces = st.dsh_bridge.workspaces_snapshot().await;
-        focus = match_workspace(&spaces,&task.repo_root).map(Focus::workspace);
-    }
     st.commit(|state, events| {
         state.check_session(bound_session.as_deref(), "")?;
         if bound_session.is_some() && state.tasks.iter().any(|t| {
             t.native_session_id == bound_session && state.master_scopes.get(&t.id)
-                .is_some_and(|owner| owner != &scope && (owner.starts_with("master/paired/") || scope.starts_with("master/paired/")))
+                .is_some_and(|owner| owner != &scope)
         }) {
             return Err("会话属于另一个对话，未续接。".into());
         }
-        if let Some((code, plan_hash)) = confirmation {
-            // Consume the exact plan offer and create its task in a single durable commit.
-            if !state.pending_dispatches.get(&scope).is_some_and(|p| {
-                p.code == code
-                    && !plan_hash.is_empty()
-                    && p.plan_hash == plan_hash
-                    && p.plan_hash == p.compute_hash()
-                    && (0..300).contains(&Utc::now().timestamp().saturating_sub(p.created))
-            }) {
-                return Err("确认已处理、方案已变更或已过期，未重复派单。".into());
-            }
-            state.pending_dispatches.remove(&scope);
-        }
-        if let Some(f) = &focus {
-            state.focus.insert(
-                routing::scope(),
-                Focus {
-                    session: bound_session.clone(),
-                    task: Some(id.clone()),
-                    ..f.clone()
-                },
-            );
-        }
+        plan.consume(state, &scope)?;
+        state.focus.insert(scope, Focus { task: Some(id.clone()), ..focus.clone() });
         state.tasks.insert(0, task.clone());
         events.push(WsServerEvent::TaskUpdated { task: task.clone() });
         state.record_activity(activity, events);
@@ -2776,7 +2588,7 @@ async fn spawn_worker_task(
     })
     .await?;
 
-    start_worker(st, task.clone(), prompt, options, binding);
+    start_worker(st, task.clone(), prompt, plan.options.clone(), (bridge, focus.clone()));
     Ok(task)
 }
 
@@ -2785,7 +2597,7 @@ fn start_worker(
     task: WorkerTask,
     prompt: String,
     options: Option<DshOptions>,
-    binding: Option<(u64, Focus)>,
+    binding: (u64, Focus),
 ) {
     let route = super::questions::ORIGIN.try_with(Clone::clone).ok();
     tokio::spawn(run_worker_in_background(
@@ -2799,7 +2611,7 @@ async fn run_worker_in_background(
     prompt: String,
     options: Option<DshOptions>,
     route: Option<super::questions::Route>,
-    binding: Option<(u64, Focus)>,
+    binding: (u64, Focus),
 ) {
     let cfg = st.config.read().await.clone();
 
@@ -2811,8 +2623,8 @@ async fn run_worker_in_background(
         task.native_session_id.as_deref(),
         cfg.safety.turn_timeout_secs,
         options.as_ref(),
-        Some((&st, &task.id, &task.attempt_id, route.as_ref())),
-        binding.as_ref(),
+        (&st, &task.id, &task.attempt_id, route.as_ref()),
+        &binding,
     )
     .await;
     let elapsed_ms = started.elapsed().as_millis() as u64;

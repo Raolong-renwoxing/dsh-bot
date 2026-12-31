@@ -802,6 +802,7 @@ impl Chat {
                         task.attempt_id.as_deref().unwrap_or_default(),
                         has_receipt,
                         accepted,
+                        task.dsh_receipt.as_ref().is_some_and(|r| r["started"] == true),
                         reconciling,
                         has_local_approval,
                     );

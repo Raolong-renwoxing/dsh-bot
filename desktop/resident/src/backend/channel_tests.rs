@@ -510,16 +510,15 @@ async fn run_wecom_dispatch(scenario: QuestionScenario) {
         .await
         .unwrap();
 
-    for (id, text, expected) in [
-        ("choose", "派单：补单测", "demo-ws"),
-        ("invalid", "0", "编号不在列表里"),
-    ] {
+    let preview = wecom_reply(&mut wecom_ws, "choose", "alice", "single", "派单：补单测").await;
+    assert!(preview.contains("demo-ws"), "{preview}");
+    let code = preview.rsplit_once("确认 ").unwrap().1.split_once(" 序号").unwrap().0;
+    for (id, text) in [("invalid", "0"), ("bare", "1"), ("old", "工作区 1"), ("late-confirm", "确认")] {
         let body = wecom_reply(&mut wecom_ws, id, "alice", "single", text).await;
-        assert!(body.contains(expected), "{body}");
+        assert!(body.contains("确认码"), "{body}");
         assert!(st.state.read().await.tasks.is_empty());
     }
-
-    let ack_text = wecom_reply(&mut wecom_ws, "d1", "alice", "single", "1").await;
+    let ack_text = wecom_reply(&mut wecom_ws, "d1", "alice", "single", &format!("确认 {code} 1")).await;
     assert!(ack_text.contains("demo-ws") && ack_text.contains("t-101"));
 
     if scenario != QuestionScenario::None {

@@ -74,9 +74,11 @@ impl BackendState {
                 submitted_at_ms: Utc::now().timestamp_millis(),
                 bridge_generation: Some(connection.id),
                 accepted: false,
+                started: false,
                 reconciling: false,
                 proof: None,
             });
+            task.last_output_preview = task.display_state().next_step.into();
             events.push(WsServerEvent::TaskUpdated { task: task.clone() });
             Ok(())
         })
@@ -93,14 +95,34 @@ impl BackendState {
             let task = state.current_attempt(id, attempt)?;
             if accepted {
                 task.dsh_receipt.as_mut().ok_or("缺少派单记录")?.accepted = true;
+                task.last_output_preview = task.display_state().next_step.into();
             } else {
                 // Legacy bridges only support tracking the live stream.
                 task.dsh_receipt = None;
+                task.last_output_preview = "旧版 DSH 桥接未提供受理回执，正在等待结果。".into();
             }
             events.push(WsServerEvent::TaskUpdated { task: task.clone() });
             Ok(())
         })
         .await
+    }
+
+    pub(super) async fn mark_dsh_started(
+        &self, id: &str, attempt: &str, request: &str,
+    ) -> Result<(), String> {
+        self.commit(|state, events| {
+            let task = state.current_attempt(id, attempt)?;
+            let receipt = task.dsh_receipt.as_mut()
+                .filter(|r| r.request_id == request && r.accepted && !r.reconciling)
+                .ok_or("执行事件与受理回执不符")?;
+            if !receipt.started {
+                receipt.started = true;
+                task.last_output_preview = task.display_state().next_step.into();
+                task.updated_at = Utc::now().to_rfc3339();
+                events.push(WsServerEvent::TaskUpdated { task: task.clone() });
+            }
+            Ok(())
+        }).await
     }
 }
 

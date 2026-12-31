@@ -105,6 +105,14 @@ async function stop(){
   await until(()=>!testWindows(dir).length,'GPUI exit');cli('--quit');
   await until(()=>fetch('http://127.0.0.1:8787/api/dsh/status').then(()=>false,()=>true),'resident exit');
 }
+async function sendText(text,label){
+  const before=state().messages.chaobot.length;
+  ps('settext',edit,text);ps('postkey',edit,'','13');
+  await until(()=>state().messages.chaobot.slice(before).some(m=>m.role!=='user'),label);
+  return state().messages.chaobot.slice(before).find(m=>m.role!=='user');
+}
+const expectedPlans=new Set([1,2,3,8,12,16,17]);
+let lastConfirmation;
 console.log(dir);
 try{
   await launch();
@@ -117,10 +125,32 @@ try{
     }
     if(i===13){archived=['created-4'];sync();await delay(250)}
     if(i===15){await stop();await launch()}
-    const before=state().messages.chaobot.length;
-    ps('settext',edit,text);ps('postkey',edit,'','13');
-    await until(()=>state().messages.chaobot.slice(before).some(m=>m.role!=='user'&&!m.dispatchTaskId),'answer '+i);
-    await until(()=>state().tasks.every(t=>!['running','queued'].includes(t.status)),'tasks '+i);
+    const count=state().tasks.length;
+    const reply=await sendText(text,'answer '+i);
+    const confirm=reply.content.match(/回复「(确认 [a-f0-9]+)」/)?.[1];
+    assert.equal(Boolean(confirm),expectedPlans.has(i),'turn '+i+' '+reply.content.slice(0,150));
+    if(confirm){
+      assert.equal(state().tasks.length,count);
+      assert.ok(Buffer.byteLength(reply.content)<=3600);
+      const plan=state().pendingDispatches['master/desktop'];
+      assert.ok(reply.content.includes(plan.prompt));
+      if(i===2){
+        for(const stale of ['确认','1',lastConfirmation]){
+          const refusal=await sendText(stale,'late confirmation');
+          assert.match(refusal.content,/未派单/);
+          assert.equal(state().tasks.length,count);
+        }
+      }
+      await sendText(confirm,'confirm '+i);
+      await until(()=>state().tasks.length===count+1 && state().tasks[0].status==='completed','tasks '+i);
+      assert.equal(state().tasks[0].lastPrompt,plan.prompt);
+      if(i===3){
+        const replay=await sendText(confirm,'replay');
+        assert.match(replay.content,/未派单/);
+        assert.equal(state().tasks.length,count+1);
+      }
+      lastConfirmation=confirm;
+    }
     console.log(i,state().messages.chaobot.at(-1).content.slice(0,76),JSON.stringify(calls));
   }
   assert.deepEqual(calls,[['create','ws-1',undefined],['prompt','created-1'],['create','ws-1',undefined],['prompt','created-2'],['prompt','created-2'],

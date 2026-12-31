@@ -144,7 +144,18 @@ async function send(text){
   const r=await fetch(api+'sessions/chaobot/messages',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({content:text,stream:true})});
   assert.equal((await r.json()).ok,true);
   await until(()=>history().length>=n+2&&state().tasks.every(t=>!['queued','running'].includes(t.status)),'finish '+text);
-  return history().slice(n).find(m=>m.role==='assistant'&&!m.dispatchTaskId);
+  return history().slice(n).find(m=>m.role==='assistant');
+}
+async function confirmResume(card){
+  const plan=state().pendingDispatches?.['master/desktop'];
+  assert.equal(plan?.prompt,body,card.content);
+  assert.equal(plan.choices.length,1);
+  assert.equal(plan.choices[0].session,target);
+  assert.ok(card.content.includes(body)&&card.content.includes(target));
+  const confirmation=card.content.match(/回复「(确认 [a-f0-9]+)」/)?.[1];
+  assert.ok(confirmation);
+  const ack=await send(confirmation);
+  assert.ok(ack.dispatchTaskId,ack.content);
 }
 try {
   await launch(manual);
@@ -158,8 +169,10 @@ try {
   const inputs=history().filter(m=>m.role==='user').map(m=>m.content);
   assert.deepEqual(inputs,[list,original]);
   assert.deepEqual(reads,[target]);
+  assert.equal(calls.length,0);
+  await confirmResume(history().at(-1));
   assert.deepEqual(calls,[[target,body]],history().at(-1).content);
-  assert.deepEqual(history().find(m=>m.steps?.length===2).steps.map(s=>s.status),['done','done']);
+  assert.deepEqual(history().find(m=>m.steps?.length===2).steps.map(s=>s.status),['done','pending']);
   console.log('PASS original',JSON.stringify(inputs));
   if(manual)await delay(14000);
   await stop();await launch();
@@ -175,7 +188,17 @@ try {
     const msg=await send(text);
     assert.equal(calls.length,1,kind);
     assert.equal(state().tasks.length,1,kind);
-    assert.equal(msg.steps.at(-1).status,'error',kind);
+    if(kind==='changed-prompt' && msg.steps?.at(-1).status==='pending'){
+      // An optimized instruction is only a proposal. It must be fully visible
+      // and an old or bare confirmation cannot approve the changed prompt.
+      assert.ok(msg.content.includes('改为修改仓库并发布'));
+      const denied=await send('确认');
+      assert.match(denied.content,/未派单/);
+      await send('取消');
+      assert.equal(calls.length,1);
+    }else{
+      assert.equal(msg.steps.at(-1).status,'error',kind);
+    }
     console.log('BLOCKED',kind,msg.content);
   }
   scenario='retry';afterRead=false;
@@ -183,7 +206,9 @@ try {
   for(const text of ['请帮我把触发远程那个会话续上，'+body,'继续触发远程那个会话，'+body,
     '在 ChaoBot 把触发远程那个会话续上，'+body,original]){
     const before=calls.length;
-    await send(text);
+    const card=await send(text);
+    assert.equal(calls.length,before);
+    await confirmResume(card);
     assert.equal(calls.length,before+1,history().at(-1).content);
     assert.deepEqual(calls.at(-1),[target,body]);
   }

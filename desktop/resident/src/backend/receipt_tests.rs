@@ -154,9 +154,12 @@ async fn verify_pages(ws: &mut Socket, st: &BackendState, events: &[Value]) {
 }
 
 async fn dispatch(st: &Arc<BackendState>, ws: &mut Socket) -> (Value, Value) {
-    let response =
-        server::continue_dsh_task(st, "t-1", "next instruction".into(), "desktop", None).await;
-    assert!(response.dispatched_task_id().is_some());
+    let answer = recovery_tests::resume_card(st, "next instruction").await;
+    let (response, _) = tokio::join!(
+        server::handle_master_message(st.clone(), answer),
+        rpc(ws, "session/list", sessions(st))
+    );
+    assert!(response.dispatched_task_id().is_some(), "{}", response.reply);
     rpc(ws,"session/list",sessions(st)).await;
     let follow = receive(ws).await;
     assert_eq!(follow["endpoint"], "session/follow");
@@ -182,14 +185,14 @@ async fn assert_done(st: &BackendState, ws: &mut Socket) {
     assert!(r.accepted && !r.reconciling && !task.needs_review);
     assert_eq!(r.proof.unwrap().tool_results, 2);
     let state = disk(st);
-    let steps = state.messages["t-1"]
+    let steps = state.messages[&task.id]
         .last()
         .unwrap()
         .steps
         .as_ref()
         .unwrap();
     assert!(steps[0].summary.contains(&r.request_id));
-    for thread in ["t-1", "chaobot"] {
+    for thread in [task.id.as_str(), "chaobot"] {
         let messages = &state.messages[thread];
         assert_eq!(
             messages
@@ -236,6 +239,12 @@ async fn modern_stream_text_and_duplicated_end_cannot_bypass_history() {
     let mut ws = connect(&st, HOME).await;
     let (follow, prompt) = dispatch(&st, &mut ws).await;
     respond(&mut ws, &prompt, json!({"accepted":true})).await;
+    let accepted = wait(&st, |t| t.display_state().code == "accepted").await;
+    let live = history(&accepted.dsh_receipt.unwrap().request_id, &accepted.last_prompt);
+    for e in &live[..2] {
+        ws.send(frame(json!({"type":"stream-item","streamId":follow["streamId"],"value":{"type":"event","event":e}}))).await.unwrap();
+    }
+    wait(&st, |t| t.display_state().code == "executing").await;
     for e in [
         json!({"type":"assistant/message","message":{"content":"wrong turn"}}),
         json!({"type":"turn/end"}),
