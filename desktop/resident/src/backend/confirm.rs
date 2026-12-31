@@ -96,15 +96,16 @@ pub(super) async fn answer(
     let tagged = text.strip_prefix("确认 ");
     let number = text.strip_prefix("工作区 ").unwrap_or(text).trim();
     let numeric = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    let bare_confirm = matches!(routing::command(text), Some(Command::Confirm));
     let Some(p) = pending else {
-        if tagged.is_some() || (numeric && text.starts_with("工作区 ")) {
+        if tagged.is_some() || bare_confirm || (numeric && text.starts_with("工作区 ")) {
             return Err("没有对应的待确认任务，未派单。".into());
         }
         return Ok(None);
     };
     let cancel = matches!(routing::command(text), Some(Command::Cancel));
     let expired = !(0..300).contains(&Utc::now().timestamp().saturating_sub(p.created));
-    let choosing = tagged.is_some() || numeric;
+    let choosing = tagged.is_some() || numeric || bare_confirm;
     let mut selected = None;
     if choosing && !expired {
         let index = if let Some(rest) = tagged {
@@ -116,6 +117,12 @@ pub(super) async fn answer(
                 "1"
             } else {
                 n
+            }
+        } else if bare_confirm {
+            if p.choices.len() == 1 {
+                "1"
+            } else {
+                return Err("有多个可选目录，请按提示回复「工作区 序号」或「确认 码 序号」，未派单。".into());
             }
         } else if !p.proposal && !key.starts_with("master/paired/") {
             number

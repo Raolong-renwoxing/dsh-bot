@@ -111,11 +111,17 @@ pub(crate) async fn start_loopback_server(
     axum::serve(listener, app).await
 }
 
-async fn start_dsh_bridge_listener(state: Arc<BackendState>, port: u16) {
-    let bridge_app = Router::new()
+/// DSH's Node plugin sends no Origin header. A web page always does.
+pub(super) fn bridge_router(state: Arc<BackendState>) -> Router {
+    Router::new()
         .route("/bridge", get(ws_dsh_bridge))
         .route("/health", get(get_bridge_health))
-        .with_state(state.clone());
+        .layer(middleware::from_fn(loopback_cors_middleware))
+        .with_state(state)
+}
+
+async fn start_dsh_bridge_listener(state: Arc<BackendState>, port: u16) {
+    let bridge_app = bridge_router(state.clone());
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     match tokio::net::TcpListener::bind(addr).await {
@@ -831,7 +837,7 @@ async fn run_master_message(
                 reason
             }
         },
-        Some(Command::Cancel) => unreachable!(),
+        Some(Command::Confirm | Command::Cancel) => unreachable!(),
         Some(Command::Dispatch) => return dispatch_command(&st, &input).await,
         None => {
             if cfg.model.api_key.trim().is_empty() {

@@ -877,7 +877,13 @@ async fn answer_inner(
     }
     let status_query = status_request(&msg.content);
     let has_choice = st.state.read().await.pending_dispatches.contains_key(&super::routing::scope());
-    if !msg.content.starts_with("工作区 ") && !msg.content.starts_with("确认 ") {
+    // A reply to a pending dispatch must not be taken as the answer to a DSH question.
+    let decides = has_choice
+        && matches!(
+            super::routing::command(&msg.content),
+            Some(super::routing::Command::Confirm | super::routing::Command::Cancel)
+        );
+    if !msg.content.starts_with("工作区 ") && !msg.content.starts_with("确认 ") && !decides {
         let action = context.inbox.lock().unwrap().respond(&msg.content, status_query, has_choice);
         if let Some(action) = action {
             let reply = match action {

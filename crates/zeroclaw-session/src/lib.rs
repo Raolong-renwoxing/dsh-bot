@@ -1,15 +1,15 @@
 //! Trimmed ZeroClaw session engine:
-//! 1. SQLite FTS5 session transcript store + full-text search across historical sessions.
+//! 1. SQLite session transcript store + keyword search across historical sessions.
 //! 2. Whole-turn history trimming (never splits a user/assistant turn in half).
 //! 3. Turn-end rolling summary compaction (reusing ZeroClaw's structured summary slot).
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use std::path::Path;
 use std::sync::Arc;
-use zeroclaw_api::{estimate_tokens, ChatMessage, ChatRequest, ModelProvider};
+use zeroclaw_api::{estimate_tokens, search_terms, ChatMessage, ChatRequest, ModelProvider};
 
 pub const SUMMARY_OPEN: &str = "<conversation-summary>";
 pub const SUMMARY_CLOSE: &str = "</conversation-summary>";
@@ -94,6 +94,8 @@ impl SessionStore {
              );
              CREATE INDEX IF NOT EXISTS idx_session_messages_sid_seq
                  ON session_messages(session_id, seq);
+             -- Search no longer reads this index. Keep it in sync for older builds
+             -- that may reopen the same database after a rollback.
              CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
                  session_id,
                  content,
@@ -203,34 +205,37 @@ impl SessionStore {
         Ok(rows.flatten().collect())
     }
 
-    /// unicode61 treats an unsegmented Chinese sentence as one token. Union
-    /// literal matches with FTS by row id before applying the result limit.
+    /// Search historical sessions. Messages matching the most query terms come
+    /// first, then the newest.
     pub fn search(
         &self,
         query: &str,
         session_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionSearchHit>> {
-        let query = query.trim();
-        if query.is_empty() { return Ok(vec![]); }
-        let tokens = query.split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty()).take(10)
-            .map(|t| format!("\"{t}\"")).collect::<Vec<_>>();
-        let fts = if tokens.is_empty() { "\"\"".into() } else { tokens.join(" OR ") };
+        let terms = search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hits = (0..terms.len())
+            .map(|i| format!("(instr(lower(content), ?{}) > 0)", i + 3))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let limit = limit.clamp(1, 20) as i64;
+        let mut values: Vec<&dyn ToSql> = vec![&session_filter, &limit];
+        values.extend(terms.iter().map(|term| term as &dyn ToSql));
+
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "WITH candidates(seq) AS (
-                 SELECT rowid FROM session_messages_fts WHERE session_messages_fts MATCH ?1
-                 UNION
-                 SELECT seq FROM session_messages
-                 WHERE (?2 IS NULL OR session_id = ?2) AND instr(lower(content),lower(?3)) > 0
-             )
-             SELECT m.session_id, m.role, m.content, m.created_at
-             FROM candidates JOIN session_messages m USING(seq)
-             WHERE (?2 IS NULL OR m.session_id = ?2)
-             ORDER BY (instr(lower(content),lower(?3)) > 0) DESC, seq DESC LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(params![fts, session_filter, query, limit.clamp(1, 20) as i64], |r| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT session_id, role, content, created_at FROM (
+                 SELECT seq, session_id, role, content, created_at, {hits} AS hits
+                 FROM session_messages
+                 WHERE ?1 IS NULL OR session_id = ?1)
+             WHERE hits > 0
+             ORDER BY hits DESC, seq DESC
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(values.as_slice(), |r| {
             Ok(SessionSearchHit {
                 session_id: r.get(0)?,
                 role: r.get(1)?,
@@ -238,18 +243,8 @@ impl SessionStore {
                 created_at: r.get(3)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(rows.flatten().collect())
     }
-}
-
-#[test]
-fn chinese_literal_and_token_matches_are_merged_inside_scope() {
-    let db = SessionStore::open_in_memory().unwrap();
-    for (id, scope, text) in [("1","a","继续做中文检索测试"),("2","a","中文检索"),("3","b","中文检索")] {
-        db.append(id, scope, "user", text, None, "now").unwrap();
-    }
-    assert_eq!(db.search("中文检索", Some("a"), 10).unwrap().len(), 2);
-    assert!(db.search("%", Some("a"), 10).unwrap().is_empty());
 }
 
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
@@ -468,6 +463,16 @@ mod tests {
         assert_eq!(current.compacted_up_to_seq, 14);
     }
 
+    #[test]
+    fn chinese_literal_and_token_matches_are_merged_inside_scope() {
+        let db = SessionStore::open_in_memory().unwrap();
+        for (id, scope, text) in [("1", "a", "继续做中文检索测试"), ("2", "a", "中文检索"), ("3", "b", "中文检索")] {
+            db.append(id, scope, "user", text, None, "now").unwrap();
+        }
+        assert_eq!(db.search("中文检索", Some("a"), 10).unwrap().len(), 2);
+        assert!(db.search("%", Some("a"), 10).unwrap().is_empty());
+    }
+
     struct MockSummarizer;
     #[async_trait]
     impl ModelProvider for MockSummarizer {
@@ -510,6 +515,8 @@ mod tests {
 
         let hits = store.search("体育比赛方案", Some("chaobot"), 5).unwrap();
         assert!(!hits.is_empty());
+        let hits = store.search("上次的体育比赛怎么样了", Some("chaobot"), 5).unwrap();
+        assert!(hits.iter().all(|hit| hit.content.contains("体育比赛")) && !hits.is_empty());
 
         let outcome = maybe_compact_session(&store, &MockSummarizer, "chaobot", 100, 80).await;
         assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));

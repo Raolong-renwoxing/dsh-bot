@@ -11,7 +11,7 @@ impl Focus {
             task: None,
         }
     }
-    fn matches(&self, w: &DshWorkspaceInfo) -> bool {
+    pub(super) fn matches(&self, w: &DshWorkspaceInfo) -> bool {
         self.workspace == w.id && super::super::dsh_bridge::same_path(&self.path, &w.path)
     }
 }
@@ -131,6 +131,17 @@ pub(super) enum Authorization {
     Confirm(Focus),
 }
 
+fn without_workspace(text: &str, w: &DshWorkspaceInfo) -> String {
+    let mut directive = normalize_workspace_key(text);
+    for word in [&w.path, &w.id, &w.name, &workspace_basename(&w.path)] {
+        let word = normalize_workspace_key(word);
+        if !word.is_empty() {
+            directive = directive.replace(&word, " ");
+        }
+    }
+    directive
+}
+
 impl Targets {
     pub(super) async fn load(st: &BackendState, text: &str) -> Self {
         let mut connection = st.dsh_bridge.connection().await.map(|c| c.id);
@@ -173,7 +184,8 @@ impl Targets {
                 }
             }
         }
-        let resume_ref = ResumeRef::parse(text, selected).filter(|_| !routing::non_execution(text));
+        let head = text.split(['，', ',', '：', '\n']).next().unwrap_or(text);
+        let resume_ref = ResumeRef::parse(text, selected).filter(|_| !routing::non_execution(head));
         let scoped = selected.or_else(|| old.and_then(|f| spaces.iter().find(|w| f.matches(w))));
         let mut matching = sessions.iter().filter(|s| {
             if let Some(reference) = &resume_ref {
@@ -271,9 +283,6 @@ impl Targets {
         if self.ambiguous {
             return Err("未执行。目标不唯一或相互冲突，请提供完整路径或会话 ID。".into());
         }
-        if routing::non_execution(text) {
-            return Err(reject.into());
-        }
         if self.resume_ref.is_some() {
             if !self.session_named || self.next.is_none() {
                 return Err(
@@ -289,6 +298,13 @@ impl Targets {
             .filter(|w| f.matches(w))
             .ok_or("目标与当前对话不一致或存在同名目录。请提供完整路径。")?;
         let config = name == "dsh_configure_session";
+        let mut directive = without_workspace(text, w);
+        // Settings change at once. A dispatch still waits for the user's confirmation.
+        if config && routing::non_execution(text)
+            || !config && routing::declined(text, &directive)
+        {
+            return Err(reject.into());
+        }
         let resume = config || args["mode"] == "resume";
         if !args["confidence"]
             .as_f64()
@@ -317,13 +333,6 @@ impl Targets {
             .is_some_and(|v| !v.is_boolean())
         {
             return Err(reject.into());
-        }
-        let mut directive = normalize_workspace_key(text);
-        for word in [&w.path, &w.id, &w.name, &workspace_basename(&w.path)] {
-            let word = normalize_workspace_key(word);
-            if !word.is_empty() {
-                directive = directive.replace(&word, " ");
-            }
         }
         if resume {
             let sid = f.session.as_deref().ok_or(reject)?;
@@ -579,9 +588,6 @@ pub(super) async fn dispatch_command(
     input: &MasterMessageInput,
 ) -> MasterMessageOutcome {
     let text = input.content.trim();
-    if routing::non_execution(text) {
-        return clarify_dispatch(st, "未派单。请明确要执行的任务。".into()).await;
-    }
     let Some(conn) = st.dsh_bridge.connection().await else {
         return clarify_dispatch(st, "还未派单。请先连接 DSH 桌面端。".into()).await;
     };
@@ -606,6 +612,9 @@ pub(super) async fn dispatch_command(
         };
         return clarify_dispatch(st, note).await;
     };
+    if routing::declined(text, &without_workspace(text, w)) {
+        return clarify_dispatch(st, "未派单。请明确要执行的任务。".into()).await;
+    }
     match spawn_worker_task(
         st.clone(),
         WorkerKind::Dsh,

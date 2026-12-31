@@ -828,6 +828,18 @@ async fn browser_origin_checked_before_reading_state_or_making_a_decision() {
             .status();
         assert_eq!(status.as_u16(), 403, "{path} must reject browser origin");
     }
+    // The dedicated bridge port must apply the same check as the main one.
+    let bridge = serve(server::bridge_router(fixture().await)).await;
+    for path in ["/bridge", "/health"] {
+        for (origin, rejected) in [(Some("http://evil.example.invalid"), true), (None, false)] {
+            let mut req = client.get(format!("http://{bridge}{path}"));
+            if let Some(origin) = origin {
+                req = req.header("origin", origin);
+            }
+            let status = req.send().await.unwrap().status().as_u16();
+            assert_eq!(status == 403, rejected, "{path} {origin:?}");
+        }
+    }
     let bridge_without_origin = client
         .get(format!("http://{addr}/bridge"))
         .send()
